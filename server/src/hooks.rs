@@ -809,17 +809,8 @@ pub fn count_active_bots(c: &Connection) -> i64 {
 }
 
 pub fn count_saved_widgets(c: &Connection) -> i64 {
-    let islands: i64 = c
-        .query_row("SELECT COUNT(*) FROM islands", [], |r| r.get(0))
-        .unwrap_or(0);
-    let reply_cards: i64 = c
-        .query_row(
-            "SELECT COALESCE(json_array_length(json_extract(value,'$.replyCards')),0) FROM app_settings WHERE key='desktop_workbench_preferences'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    islands.saturating_add(reply_cards)
+    c.query_row("SELECT COUNT(*) FROM islands", [], |r| r.get(0))
+        .unwrap_or(0)
 }
 
 pub trait ServerHooks: Any + Send + Sync + 'static {
@@ -1045,10 +1036,6 @@ pub trait LifecycleHooks: Send + Sync {
 
     fn configure_remote_host(&self, _a: &mut App) {}
 
-    fn recover_primary_move<'a>(&'a self, _a: &'a App, _data: &'a FsPath) -> BoxFuture<'a, ()> {
-        Box::pin(async {})
-    }
-
     fn verify_desktop_primary<'a>(&'a self, _a: &'a mut App) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
@@ -1064,10 +1051,6 @@ pub trait LifecycleHooks: Send + Sync {
             }
             Ok(())
         })
-    }
-
-    fn is_replaced_headless<'a>(&'a self, _a: &'a App) -> BoxFuture<'a, bool> {
-        Box::pin(async { false })
     }
 
     fn start_background_tasks(&self, _a: &App, _replaced: bool) -> rusqlite::Result<()> {
@@ -1092,10 +1075,6 @@ pub trait LifecycleHooks: Send + Sync {
         Box::new(|| false)
     }
 
-    fn primary_move_status(&self, _a: &App) -> Value {
-        json!({"state": "idle"})
-    }
-
     fn primary_move<'a>(
         &'a self,
         a: &'a App,
@@ -1118,14 +1097,6 @@ pub trait LifecycleHooks: Send + Sync {
                 Box::pin(async { Err(ApiError(StatusCode::NOT_FOUND, "没有找到".into())) })
             }
         }
-    }
-
-    fn primary_move_take_place<'a>(
-        &'a self,
-        _a: &'a App,
-        _body: Value,
-    ) -> BoxFuture<'a, Result<tokio::task::JoinHandle<Result<(), ApiError>>, ApiError>> {
-        Box::pin(async { Err(ApiError(StatusCode::NOT_FOUND, "没有找到".into())) })
     }
 
     fn genmu_access<'a>(&'a self, _a: &'a App) -> BoxFuture<'a, Result<Option<String>, ApiError>> {

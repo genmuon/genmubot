@@ -343,12 +343,9 @@ fn last_reply_filtered(
 }
 
 fn is_ask_user_call(name: &str, input: &Value) -> bool {
-    name == "ask_user"
-        || name.ends_with("__ask_user")
-        || (name == "call_mcp_tool"
-            && input["ToolName"]
-                .as_str()
-                .is_some_and(|tool| tool == "ask_user" || tool.ends_with("__ask_user")))
+    let unwrapped = run_results::unwrap_mcp_call(name, input);
+    let name = unwrapped.as_ref().map_or(name, |(name, _)| name);
+    name == "ask_user" || name.ends_with("__ask_user")
 }
 
 /// Preserves pre-`ask_user` deliverables across engines whose final `result` event only contains a
@@ -543,22 +540,6 @@ pub(crate) fn recovery(c: &Connection, tasks: &[String]) -> rusqlite::Result<Str
     Ok(format!("上轮进度（仅作记录，计划不代表执行成功）。继续时先核对回执，更新未完成的步骤，不要重复提交或重试结果不明的写入。\n{}\n", clip(&snapshot.to_string(), 6144)))
 }
 
-fn unwrap_shell_command(command: &str) -> &str {
-    let command = command.trim();
-    for prefix in ["/bin/zsh -lc ", "/bin/bash -lc ", "zsh -lc ", "bash -lc "] {
-        if let Some(rest) = command.strip_prefix(prefix) {
-            if let Some(inner) = rest
-                .strip_prefix('\'')
-                .and_then(|s| s.strip_suffix('\''))
-                .or_else(|| rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
-            {
-                return inner.trim();
-            }
-        }
-    }
-    command
-}
-
 fn has_sensitive_command_token(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     for needle in [
@@ -661,13 +642,6 @@ fn sanitize_handoff_arg(raw: &str, max_chars: usize, keep_tail: bool) -> Option<
     })
 }
 
-fn parse_tool_input(raw: &Value) -> Value {
-    match raw {
-        Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
-        other => other.clone(),
-    }
-}
-
 fn push_unique_call(calls: &mut Vec<String>, seen: &mut HashSet<String>, entry: String) {
     if seen.insert(entry.clone()) {
         calls.push(entry);
@@ -680,6 +654,9 @@ fn collect_tool_call_entries(
     calls: &mut Vec<String>,
     seen: &mut HashSet<String>,
 ) {
+    if let Some((name, args)) = run_results::unwrap_mcp_call(raw_name, input) {
+        return collect_tool_call_entries(&name, &args, calls, seen);
+    }
     let Some(name) = sanitize_handoff_tool_name(raw_name) else {
         return;
     };
@@ -720,40 +697,18 @@ fn collect_tool_call_entries(
         return;
     }
 
-    for key in [
-        "file_path",
-        "filePath",
-        "notebook_path",
-        "path",
-        "AbsolutePath",
-        "TargetFile",
-    ] {
-        if let Some(raw_path) = text(key) {
-            push_unique_call(
-                calls,
-                seen,
-                format_arg(raw_path, HANDOFF_TOOL_ARG_CHARS, true),
-            );
-            return;
-        }
+    if let Some(raw_path) = run_results::input_path(input) {
+        push_unique_call(
+            calls,
+            seen,
+            format_arg(raw_path, HANDOFF_TOOL_ARG_CHARS, true),
+        );
+        return;
     }
 
-    let raw_cmd = match &input["command"] {
-        Value::Array(words) => Some(
-            words
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(" "),
-        ),
-        other => other
-            .as_str()
-            .or_else(|| text("CommandLine"))
-            .or_else(|| text("cmd"))
-            .map(str::to_owned),
-    };
-    if let Some(cmd) = raw_cmd.filter(|c| !c.trim().is_empty()) {
-        let unwrapped = unwrap_shell_command(&cmd);
+    let command = run_results::extract_command(input).or_else(|| text("cmd").map(str::to_owned));
+    if let Some(cmd) = command {
+        let unwrapped = run_results::unwrapped(&cmd).unwrap_or(&cmd);
         let item = if has_sensitive_command_token(unwrapped) {
             let exe = unwrapped.split_whitespace().next().unwrap_or("");
             match sanitize_handoff_arg(exe, 32, false) {
@@ -767,9 +722,11 @@ fn collect_tool_call_entries(
         return;
     }
 
-    for key in ["pattern", "query", "repo", "url", "bot", "topic", "target"] {
+    for key in [
+        "pattern", "query", "Query", "repo", "url", "Url", "bot", "topic", "target",
+    ] {
         if let Some(val) = text(key) {
-            let val = if key == "url" {
+            let val = if key.eq_ignore_ascii_case("url") {
                 if has_sensitive_command_token(val) {
                     continue;
                 }
@@ -813,7 +770,7 @@ fn turn_tool_summary(c: &Connection, task: &str) -> rusqlite::Result<String> {
                     for b in blocks {
                         if matches!(b["type"].as_str(), Some("tool_use" | "server_tool_use")) {
                             let name = b["name"].as_str().unwrap_or("");
-                            let input = parse_tool_input(&b["input"]);
+                            let input = run_results::parsed_input(&b["input"]);
                             collect_tool_call_entries(name, &input, &mut calls, &mut seen_calls);
                         }
                     }
@@ -877,7 +834,7 @@ fn turn_tool_summary(c: &Connection, task: &str) -> rusqlite::Result<String> {
                     Some("mcp_tool_call") => {
                         if first_time_item {
                             let name = item["tool"].as_str().unwrap_or("");
-                            let args = parse_tool_input(&item["arguments"]);
+                            let args = run_results::parsed_input(&item["arguments"]);
                             collect_tool_call_entries(name, &args, &mut calls, &mut seen_calls);
                         }
                         if is_completed && (item["status"] == "failed" || !item["error"].is_null())
@@ -1327,7 +1284,7 @@ fn plan(
                 {} AS claimed
          FROM tasks t
          LEFT JOIN bot_messages m ON m.task_id=t.id
-         LEFT JOIN events e ON e.task_id=t.id AND e.kind='running'
+         LEFT JOIN events e INDEXED BY events_task_cursor ON e.task_id=t.id AND e.kind='running'
            AND json_extract(e.data,'$.ephemeral_cli')=1
          WHERE t.bot_id=?1 AND t.id<>?2 AND t.status NOT IN ('queued','running')
          AND (t.status<>'usage' OR e.id IS NOT NULL)
@@ -1632,7 +1589,7 @@ pub fn ephemeral_cli(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<
     let tx = c.unchecked_transaction()?;
     let plan = plan_without_cli_session(&tx, bot, task)?;
     tx.execute(
-        "UPDATE events SET data=json_set(data,'$.ephemeral_cli',json('true'))
+        "UPDATE events INDEXED BY events_task_cursor SET data=json_set(data,'$.ephemeral_cli',json('true'))
          WHERE task_id=?1 AND kind='running'",
         [task],
     )?;
@@ -1683,14 +1640,17 @@ pub fn personal_chat(c: &Connection, task: &str) -> rusqlite::Result<Option<Stri
 }
 
 // Keep the report in its existing queue slot while its parent asks a human.
-// An answer can be queued *after* the report. Give that answer the first turn.
-const READY: &str = "t.status='queued' AND NOT EXISTS (
+// An answer can be queued *after* the report. Give that answer the first turn, also when it was
+// given in a chat app (`approvals::channel_approval_request_id`).
+pub(crate) const READY: &str = "t.status='queued' AND NOT EXISTS (
     SELECT 1 FROM bot_messages m WHERE m.task_id=t.id AND (
         m.continuation_reason='held' OR (m.origin='report' AND EXISTS (
             SELECT 1 FROM delegations d JOIN connector_actions a ON a.task_id=d.parent_task
             WHERE d.task_id=t.id AND (a.status IN ('pending','approved') OR EXISTS (
                 SELECT 1 FROM bot_messages reply JOIN tasks r ON r.id=reply.task_id
-                WHERE reply.bot_id=t.bot_id AND reply.request_id='action:'||a.id
+                WHERE reply.bot_id=t.bot_id AND (reply.request_id='action:'||a.id
+                    OR (reply.request_id>='action:ch:' AND reply.request_id<'action:ch;'
+                      AND substr(reply.request_id,-length(a.id)-1)=':'||a.id))
                   AND r.status IN ('queued','running')
             ))
         ))
@@ -1774,8 +1734,28 @@ pub(super) fn next_run(a: &App, c: &Connection, bot_id: &str) -> Result<Option<S
         a.hooks.policy().shared(a),
     )?)
 }
+/// Ends the processes of turns stopped in a transaction that has since been committed
+/// (`messages::steer_as`).
+fn signal_stopped(a: &App) -> rusqlite::Result<()> {
+    let registered: Vec<String> = a.stops.lock().unwrap().keys().cloned().collect();
+    if registered.is_empty() {
+        return Ok(());
+    }
+    let c = a.db();
+    let mut stopped = c.prepare_cached(
+        "SELECT id FROM tasks WHERE id IN (SELECT value FROM json_each(?1)) AND status='stopped'",
+    )?;
+    let mut rows = stopped.query([json!(registered).to_string()])?;
+    while let Some(row) = rows.next()? {
+        crate::signal_stop(a, row.get_ref(0)?.as_str()?);
+    }
+    Ok(())
+}
 /// Starts queued chats until every available conversation has a worker.
 pub fn drain(a: &App, bot_id: &str) {
+    if let Err(e) = signal_stopped(a) {
+        eprintln!("could not signal stopped turns: {e}");
+    }
     // Whatever just ended may be the last thing a held report waited for.
     fleet::release(a);
     // Check-then-launch must be one step, or two callers could start two runs.
@@ -1804,6 +1784,7 @@ pub fn drain(a: &App, bot_id: &str) {
 }
 
 pub fn resume_waiting(a: &App) -> rusqlite::Result<()> {
+    bot_config::resume_purges(a)?;
     rooms::recover(a)?;
     fleet::release(a);
     let bots = {
@@ -1816,6 +1797,43 @@ pub fn resume_waiting(a: &App) -> rusqlite::Result<()> {
         drain(a, &bot);
     }
     Ok(())
+}
+
+#[test]
+fn a_handoff_names_what_antigravitys_wrapped_tools_worked_on() {
+    let c = Connection::open_in_memory().unwrap();
+    crate::init_db(&c).unwrap();
+    c.execute_batch(
+        "INSERT INTO bots(id,name,provider,project) VALUES('b','Bot','antigravity','');
+         INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','','completed','t');",
+    )
+    .unwrap();
+    for (name, input) in [
+        (
+            "call_mcp_tool",
+            json!({"ServerName":"genmubot","ToolName":"connector_get",
+                "Arguments":"{\"connector\":\"github\",\"path\":\"/user/repos?page=2\"}"}),
+        ),
+        ("list_dir", json!({"DirectoryPath":"/work/src"})),
+        ("search_web", json!({"Query":"tokio watch"})),
+    ] {
+        let block = json!([{"type":"tool_use","name":name,"input":input}]);
+        event(
+            &c,
+            "t",
+            "output",
+            json!({"type":"assistant","message":{"content":block}}),
+        )
+        .unwrap();
+    }
+    let summary = turn_tool_summary(&c, "t").unwrap();
+    for shown in [
+        "connector_get(github /user/repos)",
+        "list_dir(/work/src)",
+        "search_web(tokio watch)",
+    ] {
+        assert!(summary.contains(shown), "{summary}");
+    }
 }
 
 #[test]

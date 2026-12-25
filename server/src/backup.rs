@@ -21,6 +21,8 @@ pub const KEEP: usize = 7;
 const KEEP_DAILY: usize = if cfg!(target_os = "macos") { KEEP } else { 3 };
 /// Keep manual backups bounded so repeated manual snapshots cannot exhaust disk space.
 pub const MAX_MANUAL_BACKUPS: usize = 20;
+/// Copies of the data that imports replaced. Nothing lists them, so nobody would delete them.
+const KEEP_REPLACED: usize = 5;
 const MIN_FREE_HEADROOM: u64 = 16 * 1024 * 1024;
 const MAX_DIR_DEPTH: usize = 64;
 const DIR_SIZE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -45,13 +47,16 @@ const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const SAME_UPGRADE: Duration = Duration::from_secs(60 * 60);
 const FILES: [&str; 1] = ["genmubot.sqlite3"];
 const PARTIAL: &str = ".partial-";
+/// Folders an import works in: where a backup is unpacked, and beside what it replaces.
+const IMPORTING: &str = ".import-";
+/// In the data folder until an import is over (`Import`).
+const UNFINISHED: &str = "import-unfinished";
 
 /// Usage records: a moved primary keeps them, a daily copy can do without.
 const USAGE: &str = "usage.sqlite3";
 const WORKSPACES: &str = "bot-workspaces";
 const CREDENTIALS: &str = "credentials.json";
-const MOVE_FILES: &[&str] = &[FILES[0], USAGE];
-const LIVE_FILES: &[&str] = &[FILES[0], USAGE];
+const LIVE_FILES: [&str; 2] = [FILES[0], USAGE];
 const SPACE: &str = "space";
 const MANUAL_LABEL: &str = "manual";
 const MANUAL_FULL_LABEL: &str = "manual-full";
@@ -59,6 +64,8 @@ const MANUAL_FULL_LABEL: &str = "manual-full";
 const SPACE_KEEP: &str = "space-keep";
 /// Where the copied Bot folders were, so a restore can point their Bots at the new place.
 const WORKSPACES_AT: &str = "workspaces-at";
+/// The names of the Bots' folders a daily copy could not read, for `prune`.
+const LEFT_OUT: &str = "left-out";
 /// Sign-ins that belong to this computer, not to the data: the GenmuID session, this
 /// computer's host and device keys, its primary role and its team entry. They stay put.
 pub const MACHINE: [&str; 12] = [
@@ -217,7 +224,7 @@ fn take_locked(
     // Left by a copy that was killed or lost power half way; safe to sweep while holding the lock.
     for entry in fs::read_dir(into).into_iter().flatten().flatten() {
         if entry.file_name().to_string_lossy().starts_with(PARTIAL) {
-            let _ = fs::remove_dir_all(entry.path());
+            let _ = remove_tree(&entry.path());
         }
     }
     let stamp = local_stamp()?;
@@ -250,7 +257,17 @@ fn take_locked(
             return Ok(());
         }
         copy_personal_vault(data, &partial)?;
-        copy_tree(workspaces, &partial.join(WORKSPACES))?;
+        copy_tree_with(
+            workspaces,
+            &partial.join(WORKSPACES),
+            matches!(scope, Scope::Daily),
+        )?;
+        let left_out: Vec<_> = folder_names(workspaces)
+            .filter(|name| !present(&partial.join(WORKSPACES).join(name)))
+            .collect();
+        if !left_out.is_empty() {
+            fs::write(partial.join(LEFT_OUT), serde_json::to_vec(&left_out)?)?;
+        }
         if (matches!(scope, Scope::Daily) || is_manual_label(label)) && !workspaces.try_exists()? {
             fs::create_dir(partial.join(WORKSPACES))?;
         }
@@ -313,13 +330,16 @@ fn take_locked(
         Ok(())
     })();
     if let Err(e) = copied {
-        let _ = fs::remove_dir_all(&partial);
+        let _ = remove_tree(&partial);
         return Err(e);
     }
     let target = into.join(&name);
     fs::rename(&partial, &target)?;
     invalidate_size_cache(&target);
-    prune(into)?;
+    // An import prunes once it worked: one that fails must not push out an older copy.
+    if !matches!(scope, Scope::BeforeMove) {
+        prune(into);
+    }
     Ok(target)
 }
 
@@ -374,17 +394,23 @@ fn space_directory(path: &Path) -> std::io::Result<bool> {
 }
 
 /// Copies a folder with everything in it; links are copied as links. Nothing to copy is fine.
-/// macOS clones files, so even a large folder takes little time and room there.
+/// macOS clones files, so even a large folder takes little time and room there. Sockets, pipes
+/// and devices hold nothing to copy and are left out.
 pub fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    copy_tree_with(from, to, false)
+}
+
+/// `skip_unreadable` leaves out what this account may not read, with its path in the log. Never
+/// for a copy whose source is then replaced or removed.
+fn copy_tree_with(from: &Path, to: &Path, skip_unreadable: bool) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     if workspace_fs::shared_fs() {
         let target = workspace_fs::PinnedPath::entry(to)?;
-        return copy_tree_to_pinned(from, target.as_path());
+        return copy_to_pinned(from, target.as_path(), skip_unreadable);
     }
     let meta = match fs::symlink_metadata(from) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
+        Err(e) => return left_out(from, e, skip_unreadable),
     };
     let kind = meta.file_type();
     if workspace_fs::is_link(&meta) {
@@ -394,48 +420,91 @@ pub fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
         }
         return Ok(());
     }
-    if !kind.is_dir() {
-        return fs::copy(from, to).map(drop);
+    if workspace_fs::is_special(kind) {
+        return Ok(());
     }
+    if !kind.is_dir() {
+        return match fs::File::open(from) {
+            Ok(_) => fs::copy(from, to).map(drop),
+            Err(e) => left_out(from, e, skip_unreadable),
+        };
+    }
+    let entries = match fs::read_dir(from) {
+        Ok(entries) => entries,
+        Err(e) => return left_out(from, e, skip_unreadable),
+    };
     fs::create_dir_all(to)?;
-    for entry in fs::read_dir(from)? {
+    for entry in entries {
         let entry = entry?;
-        copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+        copy_tree_with(&entry.path(), &to.join(entry.file_name()), skip_unreadable)?;
     }
     fs::set_permissions(to, meta.permissions())
 }
 
+/// `error` opening `from` for a copy: deleted meanwhile is as good as never there.
+fn left_out(from: &Path, error: io::Error, skip_unreadable: bool) -> io::Result<()> {
+    match error.kind() {
+        io::ErrorKind::NotFound => Ok(()),
+        io::ErrorKind::PermissionDenied if skip_unreadable => {
+            eprintln!("backup: left out {}: {error}", from.display());
+            Ok(())
+        }
+        _ => Err(error),
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub fn copy_tree_to_pinned(from: &Path, target: &Path) -> std::io::Result<()> {
+    copy_to_pinned(from, target, false)
+}
+
+#[cfg(target_os = "linux")]
+fn copy_to_pinned(from: &Path, target: &Path, skip_unreadable: bool) -> std::io::Result<()> {
     use std::io::ErrorKind;
     let source = match workspace_fs::PinnedPath::entry(from) {
         Ok(source) => source,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
+        Err(e) => return left_out(from, e, skip_unreadable),
     };
     let meta = match fs::symlink_metadata(source.as_path()) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
+        Err(e) => return left_out(from, e, skip_unreadable),
     };
     if meta.is_dir() {
-        let source = workspace_fs::PinnedPath::directory(from)?;
+        // Not through `directory`, which says "not found" for one that may not be read.
+        let source = match workspace_fs::PinnedPath::open_pinned_directory(source.as_path()) {
+            Ok(source) => source,
+            Err(e) => return left_out(from, e, skip_unreadable),
+        };
+        let entries = match fs::read_dir(source.as_path()) {
+            Ok(entries) => entries,
+            Err(e) => return left_out(from, e, skip_unreadable),
+        };
         match fs::create_dir(target) {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
         let destination = workspace_fs::PinnedPath::open_pinned_directory(target)?;
-        for entry in fs::read_dir(source.as_path())? {
+        for entry in entries {
             let name = entry?.file_name();
-            copy_tree_to_pinned(&from.join(&name), &destination.as_path().join(&name))?;
+            copy_to_pinned(
+                &from.join(&name),
+                &destination.as_path().join(&name),
+                skip_unreadable,
+            )?;
         }
         return fs::set_permissions(destination.as_path(), meta.permissions());
     }
     if meta.is_symlink() {
         return std::os::unix::fs::symlink(fs::read_link(source.as_path())?, target);
     }
-    let mut input = workspace_fs::open_pinned_regular(source.as_path())?;
+    if workspace_fs::is_special(meta.file_type()) {
+        return Ok(());
+    }
+    let mut input = match workspace_fs::open_pinned_regular(source.as_path()) {
+        Ok(input) => input,
+        Err(e) => return left_out(from, e, skip_unreadable),
+    };
     let mut output =
         tempfile::NamedTempFile::new_in(target.parent().ok_or(ErrorKind::InvalidInput)?)?;
     std::io::copy(&mut input, output.as_file_mut())?;
@@ -446,167 +515,324 @@ pub fn copy_tree_to_pinned(from: &Path, target: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// What `restore` replaced, so `put_back` can undo it if the switch is refused.
-pub struct Kept {
-    files: &'static [&'static str],
-    /// The copy made before replacing this computer's databases and workspaces, if any existed.
-    pub copy: Option<PathBuf>,
-    /// A newly installed vault has no archived payload for `put_back` to restore.
-    /// The value records whether its key was already there before the move.
-    new_vault_had_key: Option<bool>,
-    /// Whether `restore` wrote a new space folder, and what was there before.
-    space_replaced: bool,
-    aside_space: Option<PathBuf>,
-    had_empty_space: bool,
-    /// Whether `restore` replaced `space-keep`, and where this computer's own was set aside.
-    space_keep_replaced: bool,
-    aside_space_keep: Option<PathBuf>,
+/// One thing an import replaces. What comes in waits in `staging` on the same disk, so both ways
+/// are renames, and which of them happened shows on disk: `undo` works from any point and may
+/// run again.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct Swap {
+    live: PathBuf,
+    staging: PathBuf,
+    aside: PathBuf,
+    /// Whether anything comes in. It has left `waiting` exactly while it is the live one.
+    incoming: bool,
+}
+
+impl Swap {
+    fn waiting(&self) -> PathBuf {
+        staged(&self.staging, "new", &self.live)
+    }
+
+    fn run(&self) -> io::Result<()> {
+        if present(&self.live) {
+            rename(&self.live, &self.aside)?;
+        }
+        if self.incoming {
+            rename(&self.waiting(), &self.live)?;
+        }
+        Ok(())
+    }
+
+    fn undo(&self) -> io::Result<()> {
+        let (waiting, replaced) = (self.waiting(), present(&self.aside));
+        let waits = present(&waiting);
+        if !replaced && (waits || !self.incoming) {
+            return Ok(()); // Never replaced, or back already.
+        }
+        // The replaced database was moved as one file (`fold`), so these are the new one's.
+        if LIVE_FILES.iter().any(|file| self.live.ends_with(file)) {
+            remove_side_files(&self.live)?;
+        }
+        if present(&self.live) {
+            let out = if waits {
+                waiting.with_file_name(uuid::Uuid::new_v4().to_string())
+            } else {
+                waiting
+            };
+            rename(&self.live, &out)?;
+        }
+        if replaced {
+            rename(&self.aside, &self.live)?;
+        }
+        Ok(())
+    }
+}
+
+/// An import under way, as kept in the data folder (`UNFINISHED`). It is written before anything
+/// is staged and again before the first rename. Without swaps the folders in `staging` are only
+/// left to delete.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct Import {
+    staging: Vec<PathBuf>,
+    swaps: Vec<Swap>,
+    /// Whether the server has started without the disk that holds `swaps`. Once that is back,
+    /// what came in may be written to before it is undone (`keep_used`).
+    #[serde(default)]
+    used: bool,
+}
+
+impl Import {
+    fn read(data: &Path) -> io::Result<Self> {
+        match fs::read(data.join(UNFINISHED)) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn write(&self, data: &Path) -> io::Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(data)?;
+        serde_json::to_writer(&mut file, self)?;
+        file.as_file().sync_all()?;
+        file.persist(data.join(UNFINISHED)).map_err(|e| e.error)?;
+        sync_dir(data);
+        Ok(())
+    }
+
+    /// Puts back all it can reach, and returns what is on a disk that is away.
+    fn undo(&self) -> io::Result<Vec<Swap>> {
+        let (mut away, mut failed) = (Vec::new(), None);
+        for swap in self.swaps.iter().rev() {
+            if !present(&swap.staging) {
+                eprintln!("backup: {} is not reachable", swap.live.display());
+                away.insert(0, swap.clone());
+            } else if let Err(e) = swap.undo() {
+                eprintln!("backup: could not put back {}: {e}", swap.live.display());
+                failed = failed.or(Some(e));
+            }
+        }
+        failed.map_or(Ok(away), Err)
+    }
+
+    /// From here on what is live stays: no later start undoes it.
+    fn settle(&self, data: &Path) -> io::Result<()> {
+        for swap in &self.swaps {
+            sync_dir(swap.live.parent().unwrap_or(data));
+        }
+        let left = Self {
+            staging: self.staging.clone(),
+            ..Self::default()
+        };
+        // On a full disk the list of what to delete is given up, never the outcome.
+        left.write(data)
+            .or_else(|_| fs::remove_file(data.join(UNFINISHED)))?;
+        sync_dir(data);
+        Ok(())
+    }
+
+    /// After `settle`, with the staging folders of `swaps` no longer listed, so that nothing
+    /// deletes them: what undoing took out of use stays, dated, beside what is back.
+    fn keep_used(&self) {
+        for swap in &self.swaps {
+            let new = swap.staging.join("new");
+            for entry in fs::read_dir(&new).into_iter().flatten().flatten() {
+                let kept = dated(&swap.live).and_then(|to| Ok(rename(&entry.path(), &to)?));
+                if let Err(e) = kept {
+                    eprintln!("backup: {} was left: {e}", entry.path().display());
+                }
+            }
+            // Only empty ones go.
+            for dir in [&new, &swap.staging.join("old"), &swap.staging] {
+                let _ = fs::remove_dir(dir);
+            }
+        }
+    }
+
+    /// After `settle`. A folder that will not go stays listed for the next start.
+    fn clean(mut self, data: &Path) -> io::Result<()> {
+        self.swaps.clear();
+        self.staging.retain(|dir| match remove_tree(dir) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                eprintln!("backup: could not remove {}: {e}", dir.display());
+                true
+            }
+            _ => false,
+        });
+        if !self.staging.is_empty() {
+            return self.write(data);
+        }
+        match fs::remove_file(data.join(UNFINISHED)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn staged(staging: &Path, side: &str, live: &Path) -> PathBuf {
+    staging
+        .join(side)
+        .join(live.file_name().unwrap_or_default())
+}
+
+fn present(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many more renames succeed: a test's stand-in for the process being killed.
+    static RENAMES_LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    RENAMES_LEFT.with(|left| {
+        left.set(
+            left.get()
+                .checked_sub(1)
+                .ok_or(io::ErrorKind::Interrupted)?,
+        );
+        io::Result::Ok(())
+    })?;
+    fs::rename(from, to)
+}
+
+/// Best effort: some file systems cannot, and Windows does not need it.
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    let _ = fs::File::open(dir).and_then(|dir| dir.sync_all());
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+fn remove_side_files(database: &Path) -> io::Result<()> {
+    for side in ["-wal", "-shm"] {
+        match fs::remove_file(format!("{}{side}", database.display())) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Gathers a closed database into its one file, which a single rename can then move.
+fn fold(database: &Path) -> Result<(), Box<dyn Error>> {
+    if !database.try_exists()? {
+        return Ok(());
+    }
+    let conn = Connection::open(database)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    if busy != 0 {
+        return Err("the database is still in use".into());
+    }
+    conn.close().map_err(|(_, e)| e)?;
+    Ok(remove_side_files(database)?)
+}
+
+/// Whether an import was cut off while it was replacing things (`recover`).
+pub(crate) fn unfinished(data: &Path) -> bool {
+    Import::read(data).map_or(true, |import| !import.swaps.is_empty())
+}
+
+/// At start, before the database is opened: puts back what an import that was cut off had
+/// replaced. What is on a disk that is away stays noted and goes back at a start that has it.
+pub(crate) fn recover(data: &Path) -> io::Result<()> {
+    let mut import = Import::read(data)?;
+    let away = import.undo()?;
+    if !away.is_empty() {
+        (import.swaps, import.used) = (away, true);
+        return import.write(data);
+    }
+    if import.used {
+        let swaps = &import.swaps;
+        import
+            .staging
+            .retain(|dir| !swaps.iter().any(|swap| swap.staging == *dir));
+    }
+    import.settle(data)?;
+    if import.used {
+        import.keep_used();
+    }
+    Ok(())
+}
+
+/// Deletes what interrupted imports left, in the background. They are listed here, before a new
+/// import can begin.
+pub(crate) fn sweep_imports(data: PathBuf, into: PathBuf) -> std::thread::JoinHandle<()> {
+    let unpacked: Vec<PathBuf> = fs::read_dir(&into)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(IMPORTING))
+        .map(|e| e.path())
+        .collect();
+    std::thread::spawn(move || {
+        for dir in unpacked {
+            if let Err(e) = remove_tree(&dir) {
+                eprintln!("backup: could not remove {}: {e}", dir.display());
+            }
+        }
+        let _lock = lock_backup(&into);
+        if !unfinished(&data) {
+            if let Err(e) = Import::read(&data).and_then(|import| import.clean(&data)) {
+                eprintln!("backup: could not clean up after an import: {e}");
+            }
+        }
+    })
+}
+
+/// What `restore` replaced, so `put_back` can undo it if the import fails later.
+#[derive(Debug)]
+struct Kept {
+    /// Whether `restore` made the vault's key here.
+    new_vault_key: bool,
+    /// The copy of what was replaced, of no use once that is back.
+    copy: Option<PathBuf>,
+    import: Import,
+}
+
+/// Puts back what `restore` replaced. If that fails, the next start tries again (`recover`).
+fn put_back(kept: Kept, data: &Path) -> Result<(), Box<dyn Error>> {
+    if !kept.import.undo()?.is_empty() {
+        return Err("a disk went away during the import".into());
+    }
+    if kept.new_vault_key && regular_vault_file(data, "bin")?.is_none() {
+        if let Some(key) = regular_vault_file(data, "key")? {
+            fs::remove_file(key)?;
+        }
+    }
+    kept.import.settle(data)?;
+    kept.import.clean(data)?;
+    if let Some(Err(e)) = kept.copy.map(|copy| remove_tree(&copy)) {
+        eprintln!("backup: a copy of what is back in place was left: {e}");
+    }
+    Ok(())
 }
 
 /// Puts the data in the copy at `from` in place of this computer's, which a copy labelled
-/// `before-move` under `backups` keeps first; what was replaced is returned for `put_back`. Bot
-/// folders under the old data folder are pointed at this one's. Sign-ins are left to the caller,
-/// which holds the credentials store (`credentials`).
-pub fn restore(
-    from: &Path,
-    data: &Path,
-    space: &Path,
-    workspaces: &Path,
-    backups: &Path,
-) -> Result<Kept, Box<dyn Error>> {
-    restore_into(from, data, space, workspaces, Some(backups))
-}
-
-/// Puts back what `restore` kept, or clears what it wrote when this computer had no local data.
-pub fn put_back(
-    kept: &Kept,
-    data: &Path,
-    space: &Path,
-    workspaces: &Path,
-) -> Result<(), Box<dyn Error>> {
-    let restore_space = || -> Result<(), Box<dyn Error>> {
-        if kept.space_replaced {
-            match fs::remove_dir_all(space) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
-            }
-            if let Some(aside) = &kept.aside_space {
-                fs::rename(aside, space)?;
-            } else if kept.had_empty_space {
-                fs::create_dir(space)?;
-            }
-        }
-        Ok(())
-    };
-    match &kept.copy {
-        // Put the space back before restoring workspaces, which may live under `space` (`Bot/`).
-        Some(copy) => {
-            restore_space()?;
-            restore_into_with_lock(copy, data, space, workspaces, None, kept.files)?;
-            // It had none of its own: the incoming ones go.
-            if !copy.join(WORK_ELSEWHERE).exists() {
-                remove_elsewhere(data)?;
-            }
-        }
-        // Clear restored files before putting back any pre-existing `space` folder.
-        None => {
-            remove_restored_files(data, workspaces, kept.files)?;
-            restore_space()?;
-        }
-    }
-    if let Some(had_key) = kept.new_vault_had_key {
-        let extensions: &[_] = if had_key { &["bin"] } else { &["bin", "key"] };
-        for extension in extensions {
-            if let Some(path) = regular_vault_file(data, extension)? {
-                fs::remove_file(path)?;
-            }
-        }
-    }
-    if kept.space_keep_replaced {
-        let keep = data.join(SPACE_KEEP);
-        match fs::remove_dir_all(&keep) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
-        }
-        if let Some(aside) = &kept.aside_space_keep {
-            fs::rename(aside, &keep)?;
-        }
-    }
-    Ok(())
-}
-
-fn remove_elsewhere(data: &Path) -> Result<(), Box<dyn Error>> {
-    match fs::remove_dir_all(data.join(WORK_ELSEWHERE)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-        _ => Ok(()),
-    }
-}
-
-fn remove_restored_files(
-    data: &Path,
-    workspaces: &Path,
-    files: &[&str],
-) -> Result<(), Box<dyn Error>> {
-    for file in files {
-        let target = data.join(file);
-        for leftover in ["", "-wal", "-shm"] {
-            match fs::remove_file(format!("{}{leftover}", target.display())) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
-            }
-        }
-    }
-    remove_elsewhere(data)?;
-    match fs::remove_dir_all(workspaces) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
-    }
-    Ok(())
-}
-
-fn restore_into(
-    from: &Path,
-    data: &Path,
-    space: &Path,
-    workspaces: &Path,
-    backups: Option<&Path>,
-) -> Result<Kept, Box<dyn Error>> {
-    match backups {
-        Some(into) => {
-            let guard = lock_backup(into);
-            restore_into_with_lock(
-                from,
-                data,
-                space,
-                workspaces,
-                Some((&guard, into)),
-                MOVE_FILES,
-            )
-        }
-        None => restore_into_with_lock(from, data, space, workspaces, None, MOVE_FILES),
-    }
-}
-
-fn restore_into_with_lock(
+/// `before-move` under `backups` keeps first; what was replaced is returned for `put_back`, or
+/// for the caller to settle once the new data works. Bot folders under the old data folder are
+/// pointed at this one's. Sign-ins are left to the caller, which holds the credentials store
+/// (`archived_credentials`).
+fn restore(
     from: &Path,
     data: &Path,
     space: &Path,
     workspaces: &Path,
     backups: Option<(&BackupGuard, &Path)>,
-    files: &'static [&'static str],
 ) -> Result<Kept, Box<dyn Error>> {
     let vault = incoming_personal_vault(from)?;
+    let new_vault_key = vault.is_some() && regular_vault_file(data, "key")?.is_none();
     let has_local_vault = vault.is_some() && regular_vault_file(data, "bin")?.is_some();
-    let new_vault_had_key = if vault.is_some() {
-        let had_key = regular_vault_file(data, "key")?.is_some();
-        (!has_local_vault).then_some(had_key)
-    } else {
-        None
-    };
-    let incoming_space = from.join(SPACE);
-    let has_space = space_directory(&incoming_space)?;
+    let has_space = space_directory(&from.join(SPACE))?;
     // Check both ends before replacing any local databases or workspaces.
-    let has_local_space = has_space && space_directory(space)?;
+    if has_space {
+        space_directory(space)?;
+    }
+    let import = Import::read(data)?;
+    if !import.swaps.is_empty() {
+        return Err("an earlier import is not undone yet".into());
+    }
     let mut copy = None;
     if let Some((lock, backups)) = backups {
         if has_local_vault || data.join(FILES[0]).try_exists()? || data.join(USAGE).try_exists()? {
@@ -620,162 +846,183 @@ fn restore_into_with_lock(
             )?);
         }
     }
-    let vault = if let Some(vault) = vault {
-        service::private_dir(fs::DirBuilder::new().recursive(true)).create(data)?;
-        Some(
-            vault
-                .prepare_personal_restore(data)
-                .map_err(|_| io::Error::other("Cannot restore personal vault backup"))?,
-        )
-    } else {
-        None
-    };
     let mut kept = Kept {
-        files,
+        new_vault_key,
         copy,
-        new_vault_had_key,
-        space_replaced: false,
-        aside_space: None,
-        had_empty_space: false,
-        space_keep_replaced: false,
-        aside_space_keep: None,
+        import,
     };
-    let installed = install_backup_files(
+    let installed = stage(
         from,
         data,
         space,
         workspaces,
         has_space,
-        has_local_space,
-        &mut kept,
+        vault,
+        &mut kept.import,
     )
-    .and_then(|()| {
-        if let Some(vault) = vault {
-            vault
-                .persist(crate::vault::personal_path(data).with_extension("bin"))
-                .map_err(|error| error.error)?;
-        }
-        Ok(())
-    });
+    .and_then(|()| Ok(kept.import.swaps.iter().try_for_each(Swap::run)?));
     if let Err(err) = installed {
-        if backups.is_some() {
-            put_back(&kept, data, space, workspaces)?;
+        if let Err(e) = put_back(kept, data) {
+            eprintln!("backup: the import was not all undone: {e}");
         }
         return Err(err);
     }
     Ok(kept)
 }
 
-fn install_backup_files(
+/// Makes everything that comes in ready beside what it replaces, and notes in `import` and on
+/// disk what the renames will be. Nothing live is touched.
+fn stage(
     from: &Path,
     data: &Path,
     space: &Path,
     workspaces: &Path,
     has_space: bool,
-    has_local_space: bool,
-    kept: &mut Kept,
+    vault: Option<crate::vault::Vault>,
+    import: &mut Import,
 ) -> Result<(), Box<dyn Error>> {
-    for file in kept.files {
-        let target = data.join(file);
-        for leftover in ["", "-wal", "-shm"] {
-            match fs::remove_file(format!("{}{leftover}", target.display())) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
-            }
-        }
-        let source = from.join(Path::new(file).file_name().unwrap_or_default());
-        if source.exists() {
-            fs::create_dir_all(target.parent().unwrap_or(data))?;
-            fs::copy(source, &target)?;
-        }
+    let private =
+        |dir: &Path| service::private_dir(fs::DirBuilder::new().recursive(true)).create(dir);
+    let name = format!("{IMPORTING}{}", uuid::Uuid::new_v4());
+    let beside = |live: &Path| live.with_file_name(&name);
+    let coming = |live: &Path| staged(&beside(live), "new", live);
+    // The space may hold the Bots' folders (`space::root`): then they come in with it.
+    let inside = workspaces.strip_prefix(space).ok().filter(|_| has_space);
+    let mut places = vec![data.join(&name)];
+    places.extend(has_space.then(|| beside(space)));
+    places.extend(inside.is_none().then(|| beside(workspaces)));
+    private(data)?;
+    import.staging.extend(places.iter().cloned());
+    import.write(data)?;
+    for place in &places {
+        private(&place.join("new"))?;
+        private(&place.join("old"))?;
     }
-    let dated = |path: &Path| -> Result<PathBuf, Box<dyn Error>> {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let base = format!("{name}-{}", local_stamp()?);
-        let candidate = path.with_file_name(&base);
-        match fs::symlink_metadata(&candidate) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(candidate),
-            Err(e) => Err(e.into()),
-            Ok(_) => Ok(path.with_file_name(format!("{base}-{}", uuid::Uuid::new_v4()))),
-        }
-    };
+
     if has_space {
-        // A space already on this computer is set aside under a dated name, never mixed in.
-        if has_local_space {
-            if fs::read_dir(space)?.next().transpose()?.is_some() {
-                let aside = dated(space)?;
-                fs::rename(space, &aside)?;
-                kept.aside_space = Some(aside);
-            } else {
-                fs::remove_dir(space)?;
-                kept.had_empty_space = true;
-            }
-        }
-        kept.space_replaced = true;
-        fs::create_dir(space)?;
-        copy_tree(&from.join(SPACE), space)?;
+        copy_tree(&from.join(SPACE), &coming(space))?;
     }
-    // The space's history and trash come with it, or with the Bots' own pages when it never
-    // was; this computer's are set aside the same way, never deleted.
-    if has_space || from.join(SPACE_KEEP).exists() {
-        let keep = data.join(SPACE_KEEP);
-        if keep.exists() {
-            let aside = dated(&keep)?;
-            fs::rename(&keep, &aside)?;
-            kept.aside_space_keep = Some(aside);
-        }
-        kept.space_keep_replaced = true;
-        copy_tree(&from.join(SPACE_KEEP), &keep)?;
-    }
-    // After the space, which may hold them (`space::root`).
-    match fs::remove_dir_all(workspaces) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+    let folders = inside.map_or_else(|| coming(workspaces), |rest| coming(space).join(rest));
+    match remove_tree(&folders) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
-    copy_tree(&from.join(WORKSPACES), workspaces)?;
-    let elsewhere = from.join(WORK_ELSEWHERE);
-    if elsewhere.exists() {
-        let here = data.join(WORK_ELSEWHERE);
-        match fs::remove_dir_all(&here) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
-        }
-        copy_tree(&elsewhere, &here)?;
-    }
+    copy_tree(&from.join(WORKSPACES), &folders)?;
     // A copy fetched from the old primary has its folders made anew; Bots need them private.
     #[cfg(unix)]
-    if workspaces.exists() {
+    if folders.exists() {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(workspaces, fs::Permissions::from_mode(0o700))?;
-        for entry in fs::read_dir(workspaces)? {
+        fs::set_permissions(&folders, fs::Permissions::from_mode(0o700))?;
+        for entry in fs::read_dir(&folders)? {
             let entry = entry?;
             if entry.file_type()?.is_dir() {
                 fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o700))?;
             }
         }
     }
-    let database = data.join(FILES[0]);
-    if database.exists() {
-        let canonical = workspaces
-            .canonicalize()
-            .map(|p| PathBuf::from(crate::space::root::shown(&p)))
-            .unwrap_or_else(|_| PathBuf::from(crate::space::root::shown(workspaces)));
-        let at = fs::read_to_string(from.join(WORKSPACES_AT)).ok();
-        let conn = Connection::open(database)?;
-        conn.busy_timeout(Duration::from_secs(5))?;
-        repoint(&conn, at.as_deref().map(Path::new), &canonical)?;
+    let (keep, elsewhere) = (data.join(SPACE_KEEP), data.join(WORK_ELSEWHERE));
+    copy_tree(&from.join(SPACE_KEEP), &coming(&keep))?;
+    copy_tree(&from.join(WORK_ELSEWHERE), &coming(&elsewhere))?;
+    let vault_file = crate::vault::personal_path(data).with_extension("bin");
+    if let Some(vault) = vault {
+        vault
+            .prepare_personal_restore(data)
+            .map_err(|_| io::Error::other("Cannot restore personal vault backup"))?
+            .persist(coming(&vault_file))
+            .map_err(|error| error.error)?;
     }
-    Ok(())
+    for file in LIVE_FILES {
+        fold(&data.join(file))?;
+        if from.join(file).exists() {
+            fs::copy(from.join(file), coming(&data.join(file)))?;
+        }
+    }
+    let database = coming(&data.join(FILES[0]));
+    let mut without_folders = false;
+    if database.exists() {
+        let at = fs::read_to_string(from.join(WORKSPACES_AT)).ok();
+        let conn = Connection::open(&database)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        let canonical = crate::space::root::shown(&canonical_once_there(workspaces));
+        repoint(&conn, at.as_deref().map(Path::new), Path::new(&canonical))?;
+        // Made while the disk with the Bots' folders was away. The ones here stay.
+        without_folders = !holds_folders(from)
+            && crate::schema::table_exists(&conn, "managed_bot_workspaces")?
+            && conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM managed_bot_workspaces)",
+                [],
+                |r| r.get(0),
+            )?;
+        conn.close().map_err(|(_, e)| e)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&database)?
+            .sync_all()?;
+    }
+
+    let mut swap = |live: &Path, dated_aside: bool| -> Result<(), Box<dyn Error>> {
+        let (staging, incoming) = (beside(live), present(&coming(live)));
+        if incoming || present(live) {
+            let aside = if dated_aside {
+                dated(live)?
+            } else {
+                staged(&staging, "old", live)
+            };
+            import.swaps.push(Swap {
+                live: live.to_owned(),
+                staging,
+                aside,
+                incoming,
+            });
+        }
+        Ok(())
+    };
+    // This computer's space, with its history and trash, is set aside under a dated name, never
+    // mixed in or deleted. The history comes with the space, or with the Bots' own pages when
+    // it never was.
+    if has_space {
+        let used = present(space) && fs::read_dir(space)?.next().transpose()?.is_some();
+        swap(space, used)?;
+    }
+    if has_space || from.join(SPACE_KEEP).exists() {
+        swap(&keep, true)?;
+    }
+    if inside.is_none() && !without_folders {
+        swap(workspaces, false)?;
+    }
+    if from.join(WORK_ELSEWHERE).exists() {
+        swap(&elsewhere, false)?;
+    }
+    if present(&coming(&vault_file)) {
+        swap(&vault_file, false)?;
+    }
+    for file in LIVE_FILES.iter().rev() {
+        swap(&data.join(file), false)?;
+    }
+    Ok(import.write(data)?)
+}
+
+/// A free name beside `path`, with the time in it.
+fn dated(path: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let base = format!("{name}-{}", local_stamp()?);
+    let candidate = path.with_file_name(&base);
+    match fs::symlink_metadata(&candidate) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(candidate),
+        Err(e) => Err(e.into()),
+        Ok(_) => Ok(path.with_file_name(format!("{base}-{}", uuid::Uuid::new_v4()))),
+    }
+}
+
+/// The real path `path` will have as a folder of its own, whatever is there now.
+fn canonical_once_there(path: &Path) -> PathBuf {
+    path.ancestors()
+        .skip(1)
+        .find_map(|up| Some(up.canonicalize().ok()?.join(path.strip_prefix(up).ok()?)))
+        .unwrap_or_else(|| path.to_owned())
 }
 
 /// The sign-ins in the copy at `from`, without this computer's own.
-pub fn credentials(from: &Path) -> Result<Vec<(String, serde_json::Value)>, Box<dyn Error>> {
-    Ok(archived_credentials(from)?
-        .unwrap_or_default()
-        .into_iter()
-        .collect())
-}
-
 fn archived_credentials(
     from: &Path,
 ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, Box<dyn Error>> {
@@ -830,9 +1077,9 @@ fn repoint(c: &Connection, at: Option<&Path>, workspaces: &Path) -> rusqlite::Re
     rewrite(c, moved, true)
 }
 
-/// Every Bot folder `moved` names a new place for, in each table that keeps one. Engine sessions
-/// stay with the old path, so those Bots (or `all`) resume none: the next run takes the history
-/// over.
+/// Every Bot folder `moved` names a new place for, in each table that keeps one and in what each
+/// run changed, whose earlier contents (`checkpoints`) follow. Engine sessions stay with the old
+/// path, so those Bots (or `all`) resume none: the next run takes the history over.
 pub fn rewrite(
     c: &Connection,
     moved: impl Fn(&str) -> Option<String>,
@@ -840,6 +1087,7 @@ pub fn rewrite(
 ) -> rusqlite::Result<()> {
     let tx = c.unchecked_transaction()?;
     let mut bots = Vec::new();
+    let mut folders = HashSet::new();
     for table in ["bots", "managed_bot_workspaces", "task_context"] {
         if !crate::schema::table_exists(&tx, table)? {
             continue;
@@ -864,6 +1112,34 @@ pub fn rewrite(
                 if table == "bots" {
                     bots.push(row);
                 }
+                folders.insert((project, new));
+            }
+        }
+    }
+    crate::bot_config::move_aside_records(&tx, &moved)?;
+    if crate::schema::table_exists(&tx, "events")? {
+        let roots = tx
+            .prepare(
+                "SELECT id,CASE WHEN json_valid(data) THEN json_extract(data,'$.root') END
+                 FROM events WHERE kind='file_changes'",
+            )?
+            .query_map([], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut write =
+            tx.prepare("UPDATE events SET data=json_set(data,'$.root',?1) WHERE id=?2")?;
+        for (id, root) in roots {
+            let Some(root) = root else { continue };
+            if let Some(new) = moved(&root) {
+                // Compared with the canonical path, which has this prefix on Windows.
+                let verbatim = r"\\?\";
+                let new = if root.starts_with(verbatim) && !new.starts_with(verbatim) {
+                    format!("{verbatim}{new}")
+                } else {
+                    new
+                };
+                write.execute(rusqlite::params![new, id])?;
             }
         }
     }
@@ -883,7 +1159,14 @@ pub fn rewrite(
             )?;
         }
     }
-    tx.commit()
+    tx.commit()?;
+    let data = c.path().map(Path::new).and_then(Path::parent);
+    for (old, new) in &folders {
+        if let Some(Err(e)) = data.map(|data| crate::checkpoints::follow(data, old, new)) {
+            eprintln!("The earlier contents of {new}'s files stayed behind: {e}");
+        }
+    }
+    Ok(())
 }
 
 /// Whether no database was written after the copy at `backup` was started. Its folder is made
@@ -956,6 +1239,25 @@ fn is_real_dir(path: &Path) -> bool {
 /// Only names `take` makes count, so other folders someone put here are left alone. Copies
 /// dated ahead of the clock were made under a wrong clock, so they count as the oldest.
 fn backups(into: &Path, upgrades: bool) -> Vec<PathBuf> {
+    copies(into, |suffix| {
+        if upgrades {
+            is_upgrade_suffix(suffix)
+        } else {
+            suffix.is_empty()
+        }
+    })
+}
+
+/// Whether an import kept this copy, named `-before-move`, or `-2-before-move` within a second.
+fn is_replaced_suffix(suffix: &str) -> bool {
+    suffix.strip_suffix("-before-move").is_some_and(|n| {
+        n.is_empty()
+            || n.strip_prefix('-')
+                .is_some_and(|n| n.parse::<u32>().is_ok_and(|seq| n == seq.to_string()))
+    })
+}
+
+fn copies(into: &Path, of_kind: impl Fn(&str) -> bool) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = fs::read_dir(into)
         .into_iter()
         .flatten()
@@ -963,13 +1265,7 @@ fn backups(into: &Path, upgrades: bool) -> Vec<PathBuf> {
         .map(|e| e.path())
         .filter(|p| {
             let name = p.file_name().unwrap_or_default().to_string_lossy();
-            is_real_dir(p)
-                && stamped(&name)
-                && if upgrades {
-                    is_upgrade_suffix(&name[15..])
-                } else {
-                    name.len() == 15
-                }
+            is_real_dir(p) && stamped(&name) && of_kind(&name[15..])
         })
         .collect();
     found.sort_by_key(|p| std::cmp::Reverse(age(p).unwrap_or(Duration::MAX)));
@@ -1007,21 +1303,94 @@ fn manual_backups(into: &Path) -> Vec<PathBuf> {
     found
 }
 
-fn prune(into: &Path) -> std::io::Result<()> {
-    for upgrades in [false, true] {
-        let found = backups(into, upgrades);
-        let keep = if upgrades { KEEP } else { KEEP_DAILY };
+/// `remove_dir_all`, through folders their owner may not write to and files locked in Finder as
+/// well: a copy keeps its source's modes and flags, and Go's module cache for one is read-only.
+pub fn remove_tree(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    fn clear_flags(path: &Path) {
+        #[cfg(target_os = "macos")]
+        if let Ok(path) =
+            std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()))
+        {
+            // SAFETY: `path` is a NUL-terminated string that outlives the call.
+            unsafe { libc::lchflags(path.as_ptr(), 0) };
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = path;
+    }
+    #[cfg(unix)]
+    fn unlock(dir: &Path) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        clear_flags(dir);
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                unlock(&entry.path())?;
+            } else {
+                clear_flags(&entry.path());
+            }
+        }
+        Ok(())
+    }
+    match fs::remove_dir_all(path) {
+        #[cfg(unix)]
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && is_real_dir(path) => {
+            unlock(path)?;
+            fs::remove_dir_all(path)
+        }
+        removed => removed,
+    }
+}
+
+/// Best effort: a copy that will not go must not fail the one just finished.
+fn prune(into: &Path) {
+    let remove = |old: &Path| {
+        if let Err(e) = remove_tree(old) {
+            eprintln!("backup: could not remove {}: {e}", old.display());
+        }
+        invalidate_size_cache(old);
+    };
+    // Daily copies made while the disk with the Bots' folders is away hold none of them. They
+    // are counted apart, so they never push out the ones that do. So are those that left out a
+    // Bot's folder another one holds.
+    let daily = backups(into, false);
+    let lacks = |copy: &Path| {
+        let left_out: Vec<String> = fs::read(copy.join(LEFT_OUT))
+            .ok()
+            .and_then(|names| serde_json::from_slice(&names).ok())
+            .unwrap_or_default();
+        left_out.iter().any(|name| {
+            let held = |other: &PathBuf| present(&other.join(WORKSPACES).join(name));
+            daily.iter().any(held)
+        })
+    };
+    let (full, bare): (Vec<_>, Vec<_>) = daily
+        .iter()
+        .cloned()
+        .partition(|copy| holds_folders(copy) && !lacks(copy));
+    for (found, keep) in [
+        (full, KEEP_DAILY),
+        (bare, KEEP_DAILY),
+        (backups(into, true), KEEP),
+        (manual_backups(into), MAX_MANUAL_BACKUPS),
+        (copies(into, is_replaced_suffix), KEEP_REPLACED),
+    ] {
         for old in &found[..found.len().saturating_sub(keep)] {
-            fs::remove_dir_all(old)?;
-            invalidate_size_cache(old);
+            remove(old);
         }
     }
-    let manual = manual_backups(into);
-    for old in &manual[..manual.len().saturating_sub(MAX_MANUAL_BACKUPS)] {
-        fs::remove_dir_all(old)?;
-        invalidate_size_cache(old);
-    }
-    Ok(())
+}
+
+fn holds_folders(copy: &Path) -> bool {
+    fs::read_dir(copy.join(WORKSPACES)).is_ok_and(|mut folders| folders.next().is_some())
+}
+
+fn folder_names(workspaces: &Path) -> impl Iterator<Item = String> {
+    let entries = fs::read_dir(workspaces).into_iter().flatten().flatten();
+    entries
+        .filter(|entry| is_real_dir(&entry.path()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
 }
 
 /// How long ago it was made; none for a time ahead of the clock, so a clock set back
@@ -1415,7 +1784,7 @@ fn delete_backup_in(into: &Path, id: &str) -> Result<(), crate::ApiError> {
             "无效的备份名称".into(),
         ));
     }
-    fs::remove_dir_all(&target).map_err(|_| {
+    remove_tree(&target).map_err(|_| {
         crate::ApiError(
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             "删除备份失败".into(),
@@ -1736,10 +2105,6 @@ fn entry_mode(meta: &fs::Metadata, is_dir: bool) -> u32 {
             0o600
         }
     }
-}
-
-pub fn write_tar_gz_dir(source_dir: &Path, writer: impl io::Write) -> io::Result<()> {
-    write_tar_gz(source_dir, writer, true)
 }
 
 /// Legacy snapshots may still contain market sign-ins. Redact only a private
@@ -2140,10 +2505,6 @@ fn map_extract_io_err(err: io::Error) -> crate::ApiError {
     }
 }
 
-pub fn extract_tar_gz(reader: impl io::Read, dest: &Path) -> Result<(), crate::ApiError> {
-    extract_limited(reader, dest, ARCHIVE_LIMIT as u64)
-}
-
 fn extract_limited(reader: impl io::Read, dest: &Path, limit: u64) -> Result<(), crate::ApiError> {
     let gz = flate2::read::GzDecoder::new(reader);
     let mut tar = StreamCapReader {
@@ -2276,6 +2637,13 @@ fn extract_limited(reader: impl io::Read, dest: &Path, limit: u64) -> Result<(),
                 .map_err(map_extract_io_err)?;
             if copied != size {
                 return Err(crate::bad("无效的备份归档文件"));
+            }
+            // The archive's other modes stay out: a restored file is its owner's alone.
+            #[cfg(unix)]
+            if parse_tar_octal(&header[100..108]).is_some_and(|mode| mode & 0o111 != 0) {
+                use std::os::unix::fs::PermissionsExt;
+                out.set_permissions(fs::Permissions::from_mode(0o700))
+                    .map_err(map_extract_io_err)?;
             }
             skip_tar_padding(&mut tar, size)?;
         }
@@ -2426,6 +2794,13 @@ fn import_staged_into_live_app(
             "无法定位工作台数据目录".into(),
         ));
     }
+    // Its disk is still away (`recover`). What it left is needed until that is back.
+    if unfinished(&data) {
+        return Err(crate::ApiError(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "导入备份失败".into(),
+        ));
+    }
     service::private_dir(fs::DirBuilder::new().recursive(true))
         .create(&data)
         .map_err(|_| {
@@ -2453,6 +2828,10 @@ fn import_staged_into_live_app(
             |r| r.get(0),
         )
     };
+    let passed = Passed::read(&db_guard).unwrap_or_else(|e| {
+        eprintln!("backup import: the chats' positions were not read: {e}");
+        Passed::default()
+    });
     let owner = read_owner(&db_guard)?
         .or_else(|| a.desktop_primary.as_ref().map(|role| role.owner.clone()));
     if let Some(ref owner) = owner {
@@ -2518,15 +2897,19 @@ fn import_staged_into_live_app(
             }
         }
         a.read_db.rebind(db_guard);
+        // The rollback failed too: nothing may work on the mix until a restart undoes it.
+        if unfinished(&data) {
+            a.storage_failed.store(true, Ordering::SeqCst);
+            a.shutting_down.store(true, Ordering::SeqCst);
+        }
     };
 
-    let kept = match restore_into_with_lock(
+    let kept = match restore(
         staged_root,
         &data,
         &space,
         &workspaces,
         Some((&backup_guard, into)),
-        LIVE_FILES,
     ) {
         Ok(kept) => kept,
         Err(err) => {
@@ -2543,6 +2926,7 @@ fn import_staged_into_live_app(
         let conn = Connection::open(&main_db_path).map_err(|e| e.to_string())?;
         crate::schema::upgrade(&conn, |_from| Ok(())).map_err(|e| e.to_string())?;
         crate::init_db(&conn).map_err(|e| e.to_string())?;
+        passed.keep(&conn).map_err(|e| e.to_string())?;
         if let Some(owner) = owner {
             crate::settings::set(&conn, "desktop_local_account", &owner)
                 .map_err(|e| e.to_string())?;
@@ -2550,12 +2934,19 @@ fn import_staged_into_live_app(
         if let Some((code, _)) = crate::settings::language(&conn) {
             let _ = crate::memory::localize(&conn, code);
         }
+        kept.import.settle(&data).map_err(|e| e.to_string())?;
+        // No start can undo these, so they come once none undoes the rest.
         if let Some(signins) = signins {
-            a.connectors.store.update_entries("1password", |entries| {
+            let saved = a.connectors.store.update_entries("1password", |entries| {
                 entries.retain(|id, _| MACHINE.contains(&id.as_str()));
                 entries.extend(signins);
                 Ok(true)
-            })?;
+            });
+            if let Err(e) = saved {
+                // The rollback that follows may be cut off too.
+                let _ = kept.import.write(&data);
+                return Err(e);
+            }
         }
         Ok(conn)
     })();
@@ -2564,7 +2955,7 @@ fn import_staged_into_live_app(
         Ok(conn) => conn,
         Err(err) => {
             eprintln!("backup import initialization failed, rolling back: {err}");
-            let rolled_back = put_back(&kept, &data, &space, &workspaces);
+            let rolled_back = put_back(kept, &data);
             reopen_existing(&mut db_guard);
             return Err(crate::ApiError(
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -2581,8 +2972,76 @@ fn import_staged_into_live_app(
     *db_guard = new_conn;
     a.read_db.rebind(&db_guard);
     *a.cached_language.write().unwrap_or_else(|e| e.into_inner()) = None;
+    // Deleting the old folders can take long, and every request needs the database.
+    drop((_usage, _sessions, db_guard));
+    if let Err(e) = kept.import.clean(&data) {
+        eprintln!("backup import: could not clean up: {e}");
+    }
+    prune(into);
 
     Ok(())
+}
+
+/// How far the outside had come with this computer's data. An older copy put in its place must
+/// not go back behind it.
+#[derive(Default)]
+struct Passed {
+    /// The last message heard in each linked chat, by Bot, service, account and chat: a reconnect
+    /// fetches and runs all after it. Telegram numbers them per account, and people keep their
+    /// chat ID with every bot there.
+    heard: Vec<[String; 5]>,
+    /// The last ID given out: other open devices only ask for entries after theirs.
+    ids: Vec<(String, i64)>,
+}
+
+impl Passed {
+    fn read(c: &Connection) -> rusqlite::Result<Self> {
+        let mut passed = Self::default();
+        if crate::schema::table_exists(c, "channel_links")? {
+            passed.heard = c
+                .prepare(
+                    "SELECT bot_id,kind,account,chat,seen FROM channel_links
+                     WHERE chat IS NOT NULL AND seen IS NOT NULL",
+                )?
+                .query_map([], |r| {
+                    Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?])
+                })?
+                .collect::<Result<_, _>>()?;
+        }
+        if crate::schema::table_exists(c, "sqlite_sequence")? {
+            passed.ids = c
+                .prepare(
+                    "SELECT name,seq FROM sqlite_sequence
+                     WHERE name IN ('bot_chat_entries','events')",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+        }
+        Ok(passed)
+    }
+
+    fn keep(&self, c: &Connection) -> rusqlite::Result<()> {
+        for link in &self.heard {
+            // Message IDs order by length first (`channels::newer`).
+            c.execute(
+                "UPDATE channel_links SET seen=?5
+                 WHERE bot_id=?1 AND kind=?2 AND account=?3 AND chat=?4
+                 AND (seen IS NULL OR (length(seen),seen)<(length(?5),?5))",
+                rusqlite::params_from_iter(link),
+            )?;
+        }
+        for (table, id) in &self.ids {
+            let row = rusqlite::params![table, id];
+            if c.execute(
+                "UPDATE sqlite_sequence SET seq=MAX(seq,?2) WHERE name=?1",
+                row,
+            )? == 0
+            {
+                c.execute("INSERT INTO sqlite_sequence(name,seq) VALUES(?1,?2)", row)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub async fn import_route(
@@ -2656,7 +3115,7 @@ async fn restore_upload(
                     )
                 })?;
             let staging = tempfile::Builder::new()
-                .prefix(".import-")
+                .prefix(IMPORTING)
                 .tempdir_in(&into)
                 .map_err(|_| {
                     crate::ApiError(

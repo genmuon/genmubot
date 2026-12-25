@@ -157,14 +157,22 @@ pub(super) fn normalize_office_lines(raw: &str) -> String {
     lines.join("\n")
 }
 
+/// Real documents nest a few dozen levels. The walk recurses, so a deeper file is cut short.
+const MAX_WORD_OR_SLIDE_DEPTH: usize = 256;
+
 fn walk_word_or_slide_element(
     node: roxmltree::Node<'_, '_>,
+    depth: usize,
     handle_cr: bool,
     row_has_cell: &mut Vec<bool>,
     cell_has_text: &mut Vec<bool>,
     out: &mut BoundedOutput,
 ) {
     if out.is_full() || !node.is_element() {
+        return;
+    }
+    if depth >= MAX_WORD_OR_SLIDE_DEPTH {
+        out.truncated = true;
         return;
     }
     match node.tag_name().name() {
@@ -195,7 +203,14 @@ fn walk_word_or_slide_element(
                 if out.is_full() {
                     break;
                 }
-                walk_word_or_slide_element(child, handle_cr, row_has_cell, cell_has_text, out);
+                walk_word_or_slide_element(
+                    child,
+                    depth + 1,
+                    handle_cr,
+                    row_has_cell,
+                    cell_has_text,
+                    out,
+                );
             }
             if !out.is_full() && cell_has_text.is_empty() {
                 out.push('\n');
@@ -210,7 +225,14 @@ fn walk_word_or_slide_element(
                 if out.is_full() {
                     break;
                 }
-                walk_word_or_slide_element(child, handle_cr, row_has_cell, cell_has_text, out);
+                walk_word_or_slide_element(
+                    child,
+                    depth + 1,
+                    handle_cr,
+                    row_has_cell,
+                    cell_has_text,
+                    out,
+                );
             }
             row_has_cell.pop();
             if !out.is_full() && cell_has_text.is_empty() {
@@ -226,7 +248,14 @@ fn walk_word_or_slide_element(
                 if out.is_full() {
                     break;
                 }
-                walk_word_or_slide_element(child, handle_cr, row_has_cell, cell_has_text, out);
+                walk_word_or_slide_element(
+                    child,
+                    depth + 1,
+                    handle_cr,
+                    row_has_cell,
+                    cell_has_text,
+                    out,
+                );
             }
             cell_has_text.pop();
             if let Some(last) = row_has_cell.last_mut() {
@@ -238,7 +267,14 @@ fn walk_word_or_slide_element(
                 if out.is_full() {
                     break;
                 }
-                walk_word_or_slide_element(child, handle_cr, row_has_cell, cell_has_text, out);
+                walk_word_or_slide_element(
+                    child,
+                    depth + 1,
+                    handle_cr,
+                    row_has_cell,
+                    cell_has_text,
+                    out,
+                );
             }
         }
     }
@@ -248,7 +284,14 @@ fn extract_word_or_slide_xml(xml: &str, handle_cr: bool, out: &mut BoundedOutput
     let _ = with_xml_lenient(xml, |root| {
         let mut row_has_cell = Vec::new();
         let mut cell_has_text = Vec::new();
-        walk_word_or_slide_element(root, handle_cr, &mut row_has_cell, &mut cell_has_text, out);
+        walk_word_or_slide_element(
+            root,
+            0,
+            handle_cr,
+            &mut row_has_cell,
+            &mut cell_has_text,
+            out,
+        );
     });
 }
 

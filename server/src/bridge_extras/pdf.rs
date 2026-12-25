@@ -77,31 +77,14 @@ fn decode_utf16be_bytes(raw: &[u8]) -> String {
 }
 
 fn decode_pdf_string_bytes(raw: &[u8], max_bytes: usize) -> String {
-    if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+    let utf16: Option<fn([u8; 2]) -> u16> = match raw {
+        [0xFE, 0xFF, ..] => Some(u16::from_be_bytes),
+        [0xFF, 0xFE, ..] => Some(u16::from_le_bytes),
+        _ => None,
+    };
+    if let Some(unit) = utf16 {
         let mut out = String::with_capacity(raw.len().min(max_bytes));
-        let units = raw[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&pair| u16::from_be_bytes(pair));
-        for ch in char::decode_utf16(units)
-            .map(|r| r.unwrap_or('\u{FFFD}'))
-            .filter(|&c| c != '\0')
-        {
-            if out.len() >= max_bytes {
-                break;
-            }
-            out.push(ch);
-        }
-        return out;
-    }
-    if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
-        let mut out = String::with_capacity(raw.len().min(max_bytes));
-        let units = raw[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&pair| u16::from_le_bytes(pair));
+        let units = raw[2..].as_chunks::<2>().0.iter().map(|&pair| unit(pair));
         for ch in char::decode_utf16(units)
             .map(|r| r.unwrap_or('\u{FFFD}'))
             .filter(|&c| c != '\0')

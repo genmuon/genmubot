@@ -1912,3 +1912,93 @@ fn typing_back_what_a_cell_said_gives_it_back() {
         assert_eq!(text(again, at), text(sheet, at));
     }
 }
+
+#[test]
+fn newer_functions_are_stored_as_excel_stores_them_and_read_as_typed() {
+    let cells = data(&[
+        ("A1", "<v>2</v>"),
+        // As Genmubot stored it once, as Excel does, and one that needs more than the prefix.
+        ("B1", "<f>IFNA(A1,0)</f><v>2</v>"),
+        ("B2", "<f>_xlfn.IFNA(A1,0)</f><v>2</v>"),
+        (
+            "B3",
+            "<f>_xlfn.LET(_xlpm.x,_xlfn.IFNA(A1,0),_xlpm.x)</f><v>2</v>",
+        ),
+    ]);
+    let book = sheets(&[("S", &cells)], "", &[]);
+    let says = inputs(&book);
+    assert_eq!(says["B1"], "=IFNA(A1,0)");
+    assert_eq!(says["B2"], "=IFNA(A1,0)");
+    assert_eq!(says["B3"], "=_xlfn.LET(_xlpm.x,IFNA(A1,0),_xlpm.x)");
+    let back: Vec<Change> = ["B1", "B2", "B3"]
+        .map(|at| typed("S", at, &says[at]))
+        .into();
+    let mut edits = back.clone();
+    edits.extend([
+        typed("S", "C1", "=xlookup(A1,A:A,A:A)&\"IFS(\"&SUM(IFNA(A1,0),1)"),
+        typed("S", "C2", "=SUM(_XLFN.IFS(TRUE,A1))+SUMIFS(A:A,A:A,2)"),
+        // Letters that only read as a function's name in upper case.
+        typed("S", "C3", "=ıfs(TRUE,A1)"),
+    ]);
+    let saved = change("x.xlsx", &book, &edits).unwrap();
+    let sheet = part(&saved, "xl/worksheets/sheet1.xml");
+    for formula in [
+        "<f>_xlfn.xlookup(A1,A:A,A:A)&amp;&quot;IFS(&quot;&amp;SUM(_xlfn.IFNA(A1,0),1)</f>",
+        "<f>SUM(_xlfn.IFS(TRUE,A1))+SUMIFS(A:A,A:A,2)</f>",
+        "<f>_xlfn.LET(_xlpm.x,_xlfn.IFNA(A1,0),_xlpm.x)</f>",
+        "<f>ıfs(TRUE,A1)</f>",
+    ] {
+        assert!(sheet.contains(formula), "{formula} in {sheet}");
+    }
+    assert_eq!(sheet.matches("<f>_xlfn.IFNA(A1,0)</f>").count(), 2);
+    assert_eq!(kept(&saved, 1, "C1").unwrap().1, "2IFS(3");
+    let again = inputs(&saved);
+    for at in ["B1", "B2", "B3"] {
+        assert_eq!(again[at], says[at]);
+    }
+    assert_eq!(again["C2"], "=SUM(IFS(TRUE,A1))+SUMIFS(A:A,A:A,2)");
+}
+
+#[test]
+fn a_percentage_typed_into_a_percent_cell_is_its_number() {
+    let cells = data(&[
+        ("A1 s=\"2\"", "<v>0.2</v>"),
+        ("A2 s=\"2\" t=\"str\"", "<v>25%</v>"),
+        ("A3", "<v>1</v>"),
+        ("A4 s=\"1\"", "<v>1</v>"),
+        ("B1", "<f>SUM(A1:A2)</f><v>0.2</v>"),
+    ]);
+    // Style 2 is 0% here.
+    let book = sheets(&[("S", &cells)], "", &[]);
+    let styles = part(&book, "xl/styles.xml").replace("numFmtId=\"14\"", "numFmtId=\"9\"");
+    let book = Zip::open(&book)
+        .unwrap()
+        .rewrite(&[("xl/styles.xml".into(), Some(styles.into_bytes()))]);
+    let mut shown = read("x.xlsx", &book).unwrap();
+    // One already kept as words says so, and typing that back keeps it one.
+    let old = shown.sheets[0].cells[&(1, 0)].input.clone();
+    assert_eq!(old, "'25%");
+    let edits: Vec<Edit> = [("A1", "25%"), ("A2", &old), ("A3", "25%"), ("A4", "25%")]
+        .map(|(at, value)| Edit {
+            sheet: "S".into(),
+            ..edit(at, value)
+        })
+        .into();
+    let saved = write("x.xlsx", &book, &edits).unwrap();
+    assert_eq!(kept(&saved, 1, "A1"), Some(("n".into(), "0.25".into())));
+    assert_eq!(kept(&saved, 1, "B1"), Some(("n".into(), "0.25".into())));
+    let read = read("x.xlsx", &saved).unwrap();
+    shown.apply(&edits);
+    for book in [&read, &shown] {
+        let sheet = &book.sheets[0];
+        let numbers = ["A1", "A2", "A3", "A4"].map(|at| sheet.cells[&cell_ref(at).unwrap()].raw);
+        assert_eq!(numbers, [Some(0.25), None, None, None]);
+        assert_eq!(
+            ["A1", "A2", "A3", "A4", "B1"].map(|at| text(sheet, at)),
+            ["25%", "25%", "25%", "25%", "0.25"]
+        );
+    }
+    let back = typed("S", "A1", &read.sheets[0].cells[&(0, 0)].input);
+    let back = change("x.xlsx", &saved, &[back]).unwrap();
+    assert_eq!(kept(&back, 1, "A1"), kept(&saved, 1, "A1"));
+}

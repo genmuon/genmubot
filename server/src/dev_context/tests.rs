@@ -308,6 +308,31 @@ async fn thread_context(a: &App, thread: &str) -> Value {
 }
 
 #[tokio::test]
+async fn context_meter_leaves_out_messages_still_waiting_to_be_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = test_app(dir.path());
+    {
+        let c = a.db.lock().unwrap();
+        context_turn(&c, "th", "done", &[]);
+        for (task, payload) in [("next", "{}"), ("held", r#"{"queue":true}"#)] {
+            context_turn(&c, "th", task, &[]);
+            c.execute("UPDATE tasks SET status='queued' WHERE id=?1", [task])
+                .unwrap();
+            c.execute(
+                "INSERT INTO bot_messages(id, bot_id, request_id, task_id, payload, continuation, continuation_reason, origin)
+                 VALUES(?1, 'b1', ?1, ?1, ?2, 'fresh', '', 'user')",
+                [task, payload],
+            )
+            .unwrap();
+        }
+    }
+    let context = thread_context(&a, "th").await;
+    assert_eq!(context["turns"], 2);
+    // One token for each four-letter prompt that counts.
+    assert_eq!(context["used_tokens"], 2);
+}
+
+#[tokio::test]
 async fn context_meter_reads_the_last_main_call_not_the_turn_sum() {
     let dir = tempfile::tempdir().unwrap();
     let a = test_app(dir.path());

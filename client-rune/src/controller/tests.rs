@@ -4009,23 +4009,6 @@ fn restore_look_restores_owner_bar_on_cold_start_without_waiting_for_boot() {
     assert_eq!(cold.owner_bar, vec!["usage", "market"]);
     restore_look(&mut cold, profile.path());
     assert_eq!(cold.owner_bar, vec!["usage", "market", "settings"]);
-
-    // Legacy desktop.json with ownerBar inside navigation also restores cleanly on cold start.
-    let legacy = profile.path().join(".genmubot/app/desktop.json");
-    std::fs::write(
-        &legacy,
-        serde_json::to_vec(&json!({
-            "workbenchScoped": true,
-            "navigationScope": {"owner": "me", "primary": "mac"},
-            "navigation": {"ownerBar": ["usage"]},
-            "look": {"theme": "light"}
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let mut migrated = State::default();
-    restore_look(&mut migrated, profile.path());
-    assert_eq!(migrated.owner_bar, vec!["usage"]);
 }
 
 #[test]

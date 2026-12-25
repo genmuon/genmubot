@@ -270,7 +270,6 @@ fn installed_cache() -> &'static Mutex<HashMap<InstalledCacheKey, (Instant, bool
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-#[allow(dead_code)]
 pub fn clear_installed_cache() {
     installed_cache()
         .lock()
@@ -311,24 +310,11 @@ pub fn installed(a: &crate::App, binary: &str) -> bool {
 
 fn installed_uncached(binary: &str, cli_path: Option<&OsStr>) -> bool {
     #[cfg(windows)]
-    if binary == "codex" {
-        return windows_codex().is_some();
-    }
-    #[cfg(windows)]
-    if binary == "opencode" {
-        return windows_opencode().is_some();
-    }
-    #[cfg(windows)]
-    if binary == "claude" {
-        return windows_claude().is_some();
-    }
-    #[cfg(windows)]
-    if binary == "agent" {
-        return windows_cursor().is_some();
-    }
-    #[cfg(windows)]
-    if binary == "agy" {
-        return windows_antigravity().is_some();
+    match binary {
+        "agent" => return windows_cursor().is_some(),
+        "agy" => return windows_antigravity().is_some(),
+        "claude" | "codex" | "opencode" => return windows_program(binary).is_some(),
+        _ => {}
     }
     present(binary, cli_path)
 }
@@ -412,12 +398,18 @@ pub fn external_provider(provider: &str) -> bool {
         .is_some_and(|selected| windows_managed_target(provider, &selected).is_none())
 }
 
+/// Where Genmubot installs a CLI of its own.
 #[cfg(windows)]
-pub fn windows_claude_path() -> Option<PathBuf> {
+fn windows_managed(relative: &str) -> Option<PathBuf> {
     let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
     local
         .is_absolute()
-        .then(|| local.join(r"Programs\Genmubot\Claude\claude.exe"))
+        .then(|| local.join(r"Programs\Genmubot").join(relative))
+}
+
+#[cfg(windows)]
+pub fn windows_claude_path() -> Option<PathBuf> {
+    windows_managed(r"Claude\claude.exe")
 }
 
 #[cfg(windows)]
@@ -512,10 +504,7 @@ pub fn windows_opencode() -> Option<PathBuf> {
 
 #[cfg(windows)]
 pub fn windows_opencode_path() -> Option<PathBuf> {
-    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-    local
-        .is_absolute()
-        .then(|| local.join(r"Programs\Genmubot\OpenCode\opencode.exe"))
+    windows_managed(r"OpenCode\opencode.exe")
 }
 
 #[cfg(windows)]
@@ -592,10 +581,7 @@ pub fn windows_codex() -> Option<PathBuf> {
 
 #[cfg(windows)]
 pub fn windows_antigravity_path() -> Option<PathBuf> {
-    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-    local
-        .is_absolute()
-        .then(|| local.join(r"Programs\Genmubot\Antigravity\agy.exe"))
+    windows_managed(r"Antigravity\agy.exe")
 }
 
 #[cfg(windows)]
@@ -607,10 +593,7 @@ pub fn windows_antigravity() -> Option<PathBuf> {
 /// lives in `versions\<version>` under a root whose `active-version` names the one in use.
 #[cfg(windows)]
 pub fn windows_managed_cursor_root() -> Option<PathBuf> {
-    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-    local
-        .is_absolute()
-        .then(|| local.join(r"Programs\Genmubot\Cursor"))
+    windows_managed("Cursor")
 }
 
 /// The active package's `node.exe`; `index.js` beside it is the CLI.
@@ -649,10 +632,7 @@ pub fn cursor_bundle_version(value: &str) -> bool {
 
 #[cfg(windows)]
 pub fn windows_managed_codex_root() -> Option<PathBuf> {
-    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-    local
-        .is_absolute()
-        .then(|| local.join(r"Programs\Genmubot\Codex"))
+    windows_managed("Codex")
 }
 
 #[cfg(windows)]

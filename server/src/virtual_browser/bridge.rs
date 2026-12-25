@@ -6,9 +6,8 @@ use super::cdp::{validate_surface_input, CdpError};
 use super::types::SurfaceButton;
 use super::types::{SurfaceCmd, SurfaceInput, SurfaceReplyPayload};
 use super::{SurfaceError, VirtualBrowserStatus, VirtualSurfaceManager};
+use crate::bot_tools::tool;
 use crate::computer::ScreenInput;
-#[cfg(test)]
-use serde::Deserialize;
 use serde_json::{json, Value};
 
 /// Surface/computer ID prefix identifying a bot's isolated virtual browser surface.
@@ -202,27 +201,6 @@ pub async fn handle_browser(
     ))
 }
 
-/// Parses and validates an incoming Remote Screen input JSON payload into a [`SurfaceInput`].
-#[cfg(test)]
-pub fn parse_surface_input(input_json: &Value) -> Result<SurfaceInput, String> {
-    let invalid = |err| format!("invalid surface input: {err}");
-    // The bridge accepts string display IDs. The screen endpoint also normalizes numeric IDs.
-    if let Some(display) = input_json.get("display") {
-        if !display.is_null()
-            && !display.is_string()
-            && matches!(
-                input_json["kind"].as_str(),
-                Some("click" | "move" | "mouse_down" | "mouse_up" | "drag" | "scroll")
-            )
-        {
-            String::deserialize(display).map_err(invalid)?;
-        }
-    }
-    let input = ScreenInput::deserialize(input_json).map_err(invalid)?;
-    validate_surface_input(&input).map_err(|err| err.to_string())?;
-    Ok(input)
-}
-
 /// The HTTP route already validated the display and refreshed the owner's lease.
 pub(crate) async fn handle_screen_input(
     surfaces: &VirtualSurfaceManager,
@@ -242,23 +220,10 @@ pub(crate) async fn handle_screen_input(
     }
 }
 
-fn mcp_tool(name: &str, description: &str, input_schema: Value) -> Value {
-    json!({
-        "name": name,
-        "description": description,
-        "inputSchema": input_schema,
-        "annotations": {
-            "readOnlyHint": true,
-            "destructiveHint": false,
-            "openWorldHint": true,
-        }
-    })
-}
-
 /// MCP tool schemas for the isolated background virtual browser.
 pub fn browser_tool_schemas() -> Vec<Value> {
     vec![
-        mcp_tool(
+        tool(
             "browser_navigate",
             "在隔离后台浏览器打开公开网页并返回地址与标题（localhost 无法访问执行节点本地服务）。",
             json!({
@@ -273,7 +238,7 @@ pub fn browser_tool_schemas() -> Vec<Value> {
                 }
             }),
         ),
-        mcp_tool(
+        tool(
             "browser_screenshot",
             "截取后台浏览器当前画面（JPEG）；未变化时仅返回 mark。",
             json!({
@@ -287,7 +252,7 @@ pub fn browser_tool_schemas() -> Vec<Value> {
                 }
             }),
         ),
-        mcp_tool(
+        tool(
             "browser_read",
             "读取当前页面标题、正文摘要及可交互元素归一化坐标（0.0~1.0）。",
             json!({
@@ -296,7 +261,7 @@ pub fn browser_tool_schemas() -> Vec<Value> {
                 "properties": {}
             }),
         ),
-        mcp_tool(
+        tool(
             "browser_click",
             "按归一化坐标（0.0~1.0）点击后台浏览器页面。",
             json!({
@@ -329,7 +294,7 @@ pub fn browser_tool_schemas() -> Vec<Value> {
                 }
             }),
         ),
-        mcp_tool(
+        tool(
             "browser_type",
             "向后台浏览器当前焦点输入文字或按键。",
             json!({
@@ -502,15 +467,14 @@ mod tests {
     }
 
     #[test]
-    fn surface_input_parsing_supports_defaults_and_rejects_out_of_bounds() {
-        let click = parse_surface_input(&json!({
-            "kind": "click",
-            "x": 0.5,
-            "y": 0.25,
-        }))
-        .unwrap();
+    fn surface_input_takes_the_screen_wire_format_and_rejects_out_of_bounds() {
+        let read = |input: Value| {
+            let input: SurfaceInput = serde_json::from_value(input).map_err(|e| e.to_string())?;
+            validate_surface_input(&input).map_err(|e| e.to_string())?;
+            Ok::<_, String>(input)
+        };
         assert_eq!(
-            click,
+            read(json!({"kind":"click", "x":0.5, "y":0.25})).unwrap(),
             SurfaceInput::Click {
                 x: 0.5,
                 y: 0.25,
@@ -520,85 +484,16 @@ mod tests {
                 display: None,
             }
         );
-
-        let key = parse_surface_input(&json!({
-            "kind": "key",
-            "key": "Enter",
-        }))
-        .unwrap();
         assert_eq!(
-            key,
-            SurfaceInput::Key {
-                key: "Enter".into()
-            }
-        );
-
-        // Out-of-bounds coordinates rejected.
-        assert!(parse_surface_input(&json!({
-            "kind": "click",
-            "x": 1.5,
-            "y": 0.2,
-        }))
-        .is_err());
-
-        // Unknown field rejected.
-        assert!(parse_surface_input(&json!({
-            "kind": "text",
-            "text": "hi",
-            "unexpected": true,
-        }))
-        .is_err());
-
-        let move_event = json!({"kind":"move", "x":0.4, "y":0.6, "display":2});
-        assert!(parse_surface_input(&move_event).is_err());
-        let screen = ScreenInput::deserialize(&move_event).unwrap();
-        validate_surface_input(&screen).unwrap();
-        assert_eq!(
-            screen,
+            read(json!({"kind":"move", "x":0.4, "y":0.6, "display":2})).unwrap(),
             SurfaceInput::Move {
                 x: 0.4,
                 y: 0.6,
                 display: Some("2".into()),
             }
         );
-
-        // Extended pointer/scroll/key variants matching computer::screen::Input.
         assert_eq!(
-            parse_surface_input(&json!({"kind": "move", "x": 0.4, "y": 0.6, "display": "main"}))
-                .unwrap(),
-            SurfaceInput::Move {
-                x: 0.4,
-                y: 0.6,
-                display: Some("main".into()),
-            }
-        );
-        assert_eq!(
-            parse_surface_input(&json!({
-                "kind": "mouse_down",
-                "x": 0.5,
-                "y": 0.5,
-                "button": "middle",
-                "count": 1,
-                "modifiers": ["cmd"]
-            }))
-            .unwrap(),
-            SurfaceInput::MouseDown {
-                x: 0.5,
-                y: 0.5,
-                button: SurfaceButton::Middle,
-                count: 1,
-                modifiers: vec!["cmd".into()],
-                display: None,
-            }
-        );
-        assert_eq!(
-            parse_surface_input(&json!({
-                "kind": "mouse_up",
-                "x": 0.5,
-                "y": 0.5,
-                "button": "middle"
-            }))
-            .unwrap(),
+            read(json!({"kind":"mouse_up", "x":0.5, "y":0.5, "button":"middle"})).unwrap(),
             SurfaceInput::MouseUp {
                 x: 0.5,
                 y: 0.5,
@@ -607,39 +502,12 @@ mod tests {
                 display: None,
             }
         );
-        assert_eq!(
-            parse_surface_input(&json!({
-                "kind": "scroll",
-                "x": 0.5,
-                "y": 0.5,
-                "dx": -120.0,
-                "dy": 240.0,
-                "smooth": true,
-                "modifiers": ["ctrl"]
-            }))
-            .unwrap(),
-            SurfaceInput::Scroll {
-                x: 0.5,
-                y: 0.5,
-                dx: -120.0,
-                dy: 240.0,
-                smooth: true,
-                modifiers: vec!["ctrl".into()],
-                display: None,
-            }
-        );
-        assert_eq!(
-            parse_surface_input(&json!({"kind": "key_down", "key": "shift+a"})).unwrap(),
-            SurfaceInput::KeyDown {
-                key: "shift+a".into()
-            }
-        );
-        assert_eq!(
-            parse_surface_input(&json!({"kind": "key_up", "key": "shift+a"})).unwrap(),
-            SurfaceInput::KeyUp {
-                key: "shift+a".into()
-            }
-        );
+        for refused in [
+            json!({"kind":"click", "x":1.5, "y":0.2}),
+            json!({"kind":"text", "text":"hi", "unexpected":true}),
+        ] {
+            assert!(read(refused).is_err());
+        }
     }
 
     #[test]

@@ -149,6 +149,8 @@ pub async fn imap_server_with_inbox(inbox: Arc<Mutex<ImapInbox>>) -> u16 {
     .await
 }
 
+/// `refuse` is the start of the commands answered NO, or `damaged N`: every FETCH by UID that
+/// asks for letter N.
 pub(super) async fn imap_server_with(
     heard: Arc<Mutex<Vec<String>>>,
     capabilities: &'static str,
@@ -186,7 +188,15 @@ pub(super) async fn imap_server_with(
                             pause.resume.notified().await;
                         }
                     }
-                    if refuse.is_some_and(|prefix| command.starts_with(prefix)) {
+                    let damaged = |letter| {
+                        let set = command.strip_prefix("UID FETCH ").unwrap_or_default();
+                        let set = set.split(' ').next().unwrap();
+                        set.split(',').any(|uid| uid == letter)
+                    };
+                    if refuse.is_some_and(|what| match what.strip_prefix("damaged ") {
+                        Some(letter) => damaged(letter),
+                        None => command.starts_with(what),
+                    }) {
                         let reason = if command.starts_with("CREATE ") {
                             sent_listing = "* LIST (\\Sent) \"/\" \"Sent\"\r\n";
                             "Mailbox already exists"
@@ -308,22 +318,31 @@ pub(super) async fn imap_server_with(
                         "UID" if command.starts_with("UID SEARCH") => {
                             if let Some(mailbox) = &inbox {
                                 let mailbox = mailbox.lock().unwrap();
-                                let first = command
-                                    .strip_prefix("UID SEARCH UID ")
-                                    .and_then(|range| range.split_once(':'))
-                                    .and_then(|(start, _)| start.parse::<u32>().ok())
-                                    .unwrap_or_default();
                                 let highest =
                                     mailbox.uids.iter().copied().max().unwrap_or_default();
+                                let asked = |uid: u32| match command
+                                    .strip_prefix("UID SEARCH UID ")
+                                    .map(|set| set.split_once(':').ok_or(set))
+                                {
+                                    Some(Ok((first, _))) => {
+                                        uid >= first.parse::<u32>().unwrap_or_default().min(highest)
+                                    }
+                                    Some(Err(set)) => set.split(',').any(|n| n.parse() == Ok(uid)),
+                                    None => true,
+                                };
                                 let matches = mailbox
                                     .uids
                                     .iter()
-                                    .filter(|uid| **uid >= first.min(highest))
+                                    .filter(|uid| asked(**uid))
                                     .map(|uid| format!(" {uid}"))
                                     .collect::<String>();
                                 format!("* SEARCH{matches}\r\n")
                             } else {
-                                "* SEARCH 7\r\n".into()
+                                let asked = command
+                                    .strip_prefix("UID SEARCH UID ")
+                                    .filter(|set| !set.contains(':'))
+                                    .unwrap_or("7");
+                                format!("* SEARCH {}\r\n", asked.replace(',', " "))
                             }
                         }
                         "UID" if command.starts_with("UID FETCH 404 ") => String::new(),

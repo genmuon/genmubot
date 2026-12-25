@@ -187,17 +187,15 @@ pub(crate) fn jump_to_match(state: &mut State, tx: &mut Tx) {
         assistant,
         card: None,
     });
-    // One newer than the page is shown by the chat's next read. A finalized streamed assistant
-    // reply or compaction row may already be loaded under an earlier anchor entry ID for the same
-    // task_id, so try locating it immediately when a matching task row is present.
-    let role = if assistant { "assistant" } else { "user" };
-    let task_loaded = !hit.task_id.is_empty()
-        && state.messages.iter().any(|message| {
-            message["task_id"] == hit.task_id
-                && (message["role"] == role || compaction(message, &entry["task_id"]))
-        });
+    // One newer than the page is shown by the chat's next read. What a compaction kept stands in
+    // its own row, under the entry that asked for it, and a streamed reply under its first frame.
     if crate::model::max_message_entry_id(&state.messages).is_some_and(|newest| entry_id <= newest)
-        || task_loaded
+        || state.messages.iter().any(|message| {
+            compaction(message, &entry["task_id"])
+                || assistant
+                    && message["role"] == "assistant"
+                    && message["task_id"] == entry["task_id"]
+        })
     {
         after_chat(state, &[entry], tx);
     }
@@ -220,7 +218,8 @@ pub(super) fn after_chat(state: &mut State, entries: &[Value], tx: &mut Tx) -> b
         .iter()
         .position(|message| has_entry(message, entry_id))
         .map(|index| (index, entry_id));
-    // Presentation can coalesce a spoken stream event into the final message of its turn.
+    // Presentation can coalesce a spoken stream event into the final message of its turn, and
+    // shows a streamed reply under the frame that began it, which comes before the hit.
     let row = row.or_else(|| {
         let entry = entries
             .iter()
@@ -244,7 +243,7 @@ pub(super) fn after_chat(state: &mut State, entries: &[Value], tx: &mut Tx) -> b
                     .chain(message["id"].as_i64())
                     .map(move |id| (index, id))
             })
-            .min_by_key(|(_, id)| id.abs_diff(entry_id))
+            .min_by_key(|(_, id)| (*id > entry_id, id.abs_diff(entry_id)))
     });
     if let Some((index, entry)) = row {
         let card = location.card;
@@ -1290,6 +1289,59 @@ mod tests {
                 now.fill, *fill,
                 "card jump must not wash the enclosing message bubble"
             );
+        }
+    }
+
+    #[test]
+    fn a_hit_in_a_streamed_reply_lands_on_the_message_that_holds_it() {
+        let output = |id: i64, data: Value| {
+            json!({"id": id, "task_id": "t", "kind": "task_event",
+                "event": {"kind": "output", "data": data}})
+        };
+        let start = |id, message: &str| {
+            output(
+                id,
+                json!({"type": "stream_event",
+                    "event": {"type": "message_start", "message": {"id": message}}}),
+            )
+        };
+        let reply = |id, message: &str, text: &str| {
+            output(
+                id,
+                json!({"type": "assistant", "message": {"id": message,
+                    "content": [{"type": "text", "text": text}]}}),
+            )
+        };
+        let entries = json!([
+            {"id": 1, "task_id": "t", "kind": "user_message", "content": "Run check"},
+            start(2, "first"),
+            reply(6, "first", "Checking the build logs first."),
+            start(7, "second"),
+            reply(9, "second", "Build succeeded cleanly."),
+        ]);
+        let mut state = search_ready();
+        state.select_bot("alpha".into());
+        let mut tx = Tx::default();
+        let view = state.chat_view;
+        apply(
+            &mut state,
+            Event::ChatPrepared {
+                view,
+                bot: "alpha".into(),
+                thread: None,
+                prepared: prepared_fixture(json!({"entries": entries})),
+            },
+            &mut tx,
+        );
+        // Also in the newest reply, although the hit is newer than every entry on the page.
+        for (hit, shown) in [(6, 2), (9, 7)] {
+            state.search.find.hits = Some(vec![FindHit {
+                entry_id: hit,
+                from: "bot".into(),
+                task_id: "t".into(),
+            }]);
+            jump_to_match(&mut state, &mut tx);
+            assert_eq!(state.search.highlight.as_ref().unwrap().0, shown);
         }
     }
 

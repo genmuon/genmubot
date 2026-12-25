@@ -397,6 +397,24 @@ fn only_private_reads_mixed_with_the_web_need_asking() {
         asks(&manifest(timed)),
         ["每 30 分钟在后台运行一次，可能给你发提醒"]
     );
+    // A computed interval is rarely whole. The owner is told the rate it really runs at.
+    let computed = manifest(&timed.replace("1800", "86400 / 7"));
+    assert_eq!(schedule_seconds(&computed), 12_342);
+    assert_eq!(
+        asks(&computed),
+        ["每 205 分钟在后台运行一次，可能给你发提醒"]
+    );
+}
+
+#[test]
+fn a_widget_schedule_counts_wall_clock_time() {
+    let ago = |seconds| SystemTime::now() - Duration::from_secs(seconds);
+    assert!(schedule_due(None, 300));
+    assert!(!schedule_due(Some(&ago(60)), 300));
+    assert!(schedule_due(Some(&ago(300)), 300));
+    // The clock was set back: due at once, never silent until it catches up.
+    let later = SystemTime::now() + Duration::from_secs(3600);
+    assert!(schedule_due(Some(&later), 300));
 }
 
 #[test]
@@ -2062,4 +2080,65 @@ async fn cached_own_router_reuses_routes_reflects_mutations_and_rebuilds_when_ho
         report["preview"].as_str().unwrap().contains("card · 0"),
         "{report}"
     );
+}
+
+#[tokio::test]
+async fn a_schedule_never_overwrites_what_changed_while_it_ran() {
+    let a = fixture();
+    let code = "widget({ needs: ['schedule'], schedule: { every: 300, run: ({ kept }) => keep({ seen: kept }) }, view: () => empty('x') })";
+    let made = save(&a, &a.db.lock().unwrap(), "a", None, "清单", code).unwrap();
+    let id = made["id"].as_str().unwrap().to_owned();
+    let kept = || read(&a, &a.db.lock().unwrap(), "a", &id).unwrap()["data"].clone();
+    // The owner ticks something after the run read the widget and before it writes.
+    let s = stored(&a.db.lock().unwrap(), &id).unwrap();
+    update_kept(&a, &a.db.lock().unwrap(), &id, None, r#"{"done":true}"#).unwrap();
+    assert!(matches!(
+        run_schedule(&a, &id, s).await,
+        Ok(ScheduleOutcome::Deferred)
+    ));
+    assert_eq!(kept(), json!({"done": true}));
+    // A new program's data is not for the old one to write either.
+    let s = stored(&a.db.lock().unwrap(), &id).unwrap();
+    let newer = code.replace("empty('x')", "empty('y')");
+    save(&a, &a.db.lock().unwrap(), "a", Some(&id), "清单", &newer).unwrap();
+    assert!(matches!(
+        run_schedule(&a, &id, s).await,
+        Ok(ScheduleOutcome::Deferred)
+    ));
+    assert_eq!(kept(), json!({"done": true}));
+    // Its next run starts from what was saved.
+    let s = stored(&a.db.lock().unwrap(), &id).unwrap();
+    run_schedule(&a, &id, s).await.unwrap();
+    assert_eq!(kept(), json!({"seen": {"done": true}}));
+}
+
+#[tokio::test]
+async fn a_secret_that_reads_like_a_placeholder_is_sent_as_it_is() {
+    let a = fixture();
+    a.connectors
+        .store
+        .update(&secret_key("fixture"), |e| {
+            e.fields.insert("kuro".into(), "{secret:kuro}".into());
+        })
+        .unwrap();
+    let (url, seen) =
+        http_source("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".into())
+            .await;
+    let source = json!({"get": url, "headers": {"token": "{secret:kuro} {secret:kuro}"}});
+    let manifest = json!({"needs": ["secret:kuro"]});
+    // On a thread of its own: without the fix it never comes back.
+    let (done, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fetched = runtime.block_on(fetch(&a, "a", "fixture", &source, &manifest));
+        done.send(fetched.is_ok()).unwrap();
+    });
+    let answer = tokio::task::spawn_blocking(move || {
+        answer.recv_timeout(std::time::Duration::from_secs(10))
+    });
+    assert_eq!(answer.await.unwrap(), Ok(true));
+    assert!(seen
+        .await
+        .unwrap()
+        .contains("token: {secret:kuro} {secret:kuro}"));
 }

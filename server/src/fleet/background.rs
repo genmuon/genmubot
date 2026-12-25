@@ -375,17 +375,19 @@ pub fn going(
 }
 
 /// The oldest queued background run of `bot` no worker has taken yet (`registered`). A run takes
-/// one turn at a time: a helper's answer waits for the turn that asked to end.
+/// one turn at a time: a helper's answer waits for the turn that asked to end. Only a turn that
+/// `launch` accepts is offered, or it would hold up everything else the Bot has queued.
 pub fn next(c: &Connection, bot: &str, registered: &[String]) -> rusqlite::Result<Option<String>> {
-    c.prepare_cached(
+    c.prepare_cached(&format!(
         "SELECT t.id FROM tasks t INDEXED BY tasks_queued
          CROSS JOIN background_runs b ON t.id=b.task_id
-         WHERE t.bot_id=?1 AND t.status='queued' AND t.id NOT IN (SELECT value FROM json_each(?2))
+         WHERE t.bot_id=?1 AND {} AND t.id NOT IN (SELECT value FROM json_each(?2))
            AND NOT EXISTS(SELECT 1 FROM thread_tasks x JOIN thread_tasks y ON y.thread_id=x.thread_id
                  JOIN tasks r ON r.id=y.task_id WHERE x.task_id=t.id AND r.id<>t.id
                  AND (r.status='running' OR r.id IN (SELECT value FROM json_each(?2))))
          ORDER BY t.created_at,t.rowid LIMIT 1",
-    )?
+        bot_workbench::READY
+    ))?
     .query_row(
         params![bot, serde_json::to_string(registered).unwrap()],
         |r| r.get(0),

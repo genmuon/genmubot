@@ -7,11 +7,6 @@ pub const PROFILE: &str = "desktop-profile";
 /// Where the primary went, said once by `session` on the computer it left.
 pub const MOVED: &str = "desktop-moved";
 
-/// The role `activate_local` wrote, when the relay then kept the other primary.
-pub fn forget_role(a: &App) {
-    let _ = a.connectors.store.remove(&[PRIMARY]);
-}
-
 /// Another desktop took the primary from this one: from now on it forwards there.
 #[allow(dead_code)]
 pub fn replaced(a: &App, host_name: &str) {

@@ -1,5 +1,8 @@
 //! Mailbox reading, raw message caching, attachments, folders, and message mutations.
 use super::*;
+use async_imap::imap_proto::{
+    AttributeValue, MailboxDatum, MailboxListData, NameAttribute as At, Response,
+};
 
 /// Newest first, a page at a time from `skip`. `seen` keeps only read (true) or unread (false).
 /// Known limit: paged by position, so mail arriving between pages can come twice (the panel drops
@@ -38,10 +41,8 @@ pub(super) async fn list(
         let exists = s.select(folder).await.map_err(failed)?.exists as usize;
         let mut items = Vec::new();
         let (range, older) = if let Some(seen) = seen {
-            let mut uids: Vec<u32> = s
-                .uid_search(if seen { "SEEN" } else { "UNSEEN" })
-                .await
-                .map_err(failed)?
+            let mut uids: Vec<u32> = search(&mut s, if seen { "SEEN" } else { "UNSEEN" })
+                .await?
                 .into_iter()
                 .collect();
             uids.sort_unstable();
@@ -58,24 +59,8 @@ pub(super) async fn list(
             (seq, older)
         };
         if !range.is_empty() {
-            // Only what a line shows: Gmail's full headers are many times the size.
-            let fetched: Vec<async_imap::types::Fetch> = if seen.is_some() {
-                s.uid_fetch(range, IMAP_SUMMARY_QUERY)
-                    .await
-                    .map_err(failed)?
-                    .try_collect()
-                    .await
-            } else {
-                s.fetch(range, IMAP_SUMMARY_QUERY)
-                    .await
-                    .map_err(failed)?
-                    .try_collect()
-                    .await
-            }
-            .map_err(failed)?;
-            for f in &fetched {
-                items.push(summarize_fetched(f).0);
-            }
+            let fetched = lines(&mut s, seen.is_some(), &range).await?;
+            items.extend(fetched.into_iter().map(|(_, item, _)| item));
         }
         park(a, s, Some(folder));
         (items, older)
@@ -111,22 +96,64 @@ pub(super) async fn picked(a: &Account, folder: &str, ids: &str) -> Result<Value
     }
     Ok(json!({"address": a.address, "folder": folder, "messages": items, "more": false}))
 }
+type Line = (u32, Value, Option<String>);
+async fn fetch_lines(
+    s: &mut Imap,
+    command: &str,
+    set: &str,
+    got: &mut Vec<Line>,
+) -> Result<(), async_imap::error::Error> {
+    // Only what a line shows: Gmail's full headers are many times the size.
+    ask(
+        s,
+        &format!("{command} {set} {IMAP_SUMMARY_QUERY}"),
+        |answer| {
+            if let Response::Fetch(_, fetched) = answer {
+                got.extend(summarize_fetched(fetched));
+            }
+        },
+    )
+    .await
+}
+/// A line for each of these letters of the selected folder, given by UID or by position. A server
+/// may refuse the whole answer over one damaged letter, for good: the rest are then asked for one
+/// by one, and a letter still refused comes with its id alone. When none is given, that is an
+/// error: the server is only busy, or nothing but damaged letters was asked for.
+async fn lines(s: &mut Imap, by_uid: bool, set: &str) -> Result<Vec<Line>, String> {
+    let mut got = Vec::new();
+    let command = if by_uid { "UID FETCH" } else { "FETCH" };
+    let refusal = match fetch_lines(s, command, set, &mut got).await {
+        Ok(()) => return Ok(got),
+        Err(e) if refused(&e) => e,
+        Err(e) => return Err(failed(e)),
+    };
+    let asked = if by_uid { &format!("UID {set}") } else { set };
+    let mut left = search(s, asked).await?;
+    got.iter().for_each(|(uid, ..)| _ = left.remove(uid));
+    let mut denied = Vec::new();
+    for uid in left {
+        match fetch_lines(s, "UID FETCH", &uid.to_string(), &mut got).await {
+            Err(e) if refused(&e) => denied.push(uid),
+            other => other.map_err(failed)?,
+        }
+    }
+    if got.is_empty() && !denied.is_empty() {
+        return Err(failed(refusal));
+    }
+    got.extend(
+        denied
+            .into_iter()
+            .map(|uid| (uid, summarize(uid.to_string(), None, None, None), None)),
+    );
+    Ok(got)
+}
 pub(super) async fn picked_in(
     s: &mut Imap,
     ids: &str,
 ) -> Result<(Vec<Value>, HashMap<u32, String>), String> {
-    let fetched: Vec<async_imap::types::Fetch> = s
-        .uid_fetch(uids(ids)?, IMAP_SUMMARY_QUERY)
-        .await
-        .map_err(failed)?
-        .try_collect()
-        .await
-        .map_err(failed)?;
     let mut items = Vec::new();
     let mut senders = HashMap::new();
-    for f in &fetched {
-        let Some(uid) = f.uid else { continue };
-        let (item, single_sender) = summarize_fetched(f);
+    for (uid, item, single_sender) in lines(s, true, &uids(ids)?).await? {
         if let Some(sender) = single_sender {
             senders.insert(uid, sender);
         }
@@ -136,7 +163,7 @@ pub(super) async fn picked_in(
     Ok((items, senders))
 }
 pub(super) fn uid(id: &str) -> Result<u32, String> {
-    id.parse().map_err(|_| "没有这封邮件".to_owned())
+    id.parse().map_err(|_| GONE.to_owned())
 }
 /// Several at once as "1,2,3": what is done to a pick of letters is one command.
 pub(super) fn uids(id: &str) -> Result<String, String> {
@@ -184,9 +211,10 @@ pub(super) async fn raw(
                 park(a, s, Some(folder));
                 return Ok(raw);
             }
-            // No letter: a refusal and a server that hung up read the same. Back it goes, to be
-            // asked whether it lives, and the letter is asked for the way it always was.
+            // No letter, or a refusal: the session goes back, and the letter is asked for the way
+            // it always was.
             Ok(None) => park(a, s, None),
+            Err(e) if refused(&e) => park(a, s, None),
             Err(_) => {}
         }
     }
@@ -194,7 +222,7 @@ pub(super) async fn raw(
     let selected = s.select(folder).await.map_err(failed)?;
     let raw = body(&mut s, &id, mark_read).await.map_err(failed)?;
     park(a, s, Some(folder));
-    let mut raw = raw.ok_or("没有这封邮件")?;
+    let mut raw = raw.ok_or(GONE)?;
     raw.uid_validity = selected
         .uid_validity
         .filter(|validity| identify && *validity != 0);
@@ -207,30 +235,46 @@ pub(super) async fn body(
     id: &str,
     mark_read: bool,
 ) -> Result<Option<RawLetter>, async_imap::error::Error> {
-    let fetched: Vec<_> = s
-        .uid_fetch(
-            id,
-            if mark_read {
-                "(UID BODY[] FLAGS)"
-            } else {
-                "(UID FLAGS BODY.PEEK[])"
-            },
-        )
-        .await?
-        .try_collect()
-        .await?;
-    let Some(primary) = fetched.iter().find(|f| f.body().is_some()) else {
+    let query = if mark_read {
+        "(UID BODY[] FLAGS)"
+    } else {
+        "(UID FLAGS BODY.PEEK[])"
+    };
+    let mut letter = None;
+    let mut read = Vec::new();
+    ask(s, &format!("UID FETCH {id} {query}"), |answer| {
+        let Response::Fetch(seq, fetched) = answer else {
+            return;
+        };
+        let uid = fetched.iter().find_map(|value| match value {
+            AttributeValue::Uid(uid) => Some(*uid),
+            _ => None,
+        });
+        for value in fetched {
+            match value {
+                AttributeValue::BodySection {
+                    section: None,
+                    data: Some(bytes),
+                    ..
+                }
+                | AttributeValue::Rfc822(Some(bytes)) => {
+                    letter.get_or_insert_with(|| (*seq, uid, bytes.to_vec()));
+                }
+                AttributeValue::Flags(flags) if flags.iter().any(|flag| flag == "\\Seen") => {
+                    read.push((*seq, uid));
+                }
+                _ => {}
+            }
+        }
+    })
+    .await?;
+    let Some((seq, uid, bytes)) = letter else {
         return Ok(None);
     };
-    let bytes = primary.body().unwrap().to_vec();
-    let uid = primary.uid.or_else(|| id.parse::<u32>().ok());
-    let seq = primary.message;
-    let seen = fetched.iter().any(|f| {
-        let same = match (uid, f.uid) {
-            (Some(a), Some(b)) => a == b,
-            _ => f.message == seq,
-        };
-        same && f.flags().any(|flag| flag == async_imap::types::Flag::Seen)
+    let uid = uid.or_else(|| id.parse::<u32>().ok());
+    let seen = read.iter().any(|(at, other)| match (uid, other) {
+        (Some(a), Some(b)) => a == *b,
+        _ => *at == seq,
     });
     // RFC 3501 §6.4.5: FETCH BODY[] on a read-write SELECT implicitly sets \Seen,
     // even when a server evaluates FLAGS before BODY[] or emits the flag in a sibling FETCH.
@@ -367,7 +411,7 @@ pub(super) fn keep_attachment(
     };
     let name = std::path::Path::new(name)
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
+        .map(|n| crate::attachments::storable_name(n.to_string_lossy().into_owned()))
         .filter(|n| !n.starts_with('.') && crate::attachments::validate_name(n).is_ok())
         .unwrap_or_else(|| "附件".into());
     let kept = crate::attachments::store(
@@ -386,9 +430,7 @@ pub(super) fn download_dir(a: &App) -> std::path::PathBuf {
     if a.hooks.policy().in_team(a) {
         return a.data_dir().join("downloads");
     }
-    std::env::home_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Downloads")
+    crate::computer::account_dir(&a.profile, crate::computer::TargetDir::Downloads)
 }
 
 pub(super) fn save_download(a: &App, name: &str, bytes: &[u8]) -> Result<Value, String> {
@@ -400,6 +442,7 @@ pub(super) fn save_download(a: &App, name: &str, bytes: &[u8]) -> Result<Value, 
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|n| !n.starts_with('.'))
         .unwrap_or_else(|| "附件".into());
+    let name = crate::attachments::storable_name(name);
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_owned(), format!(".{e}")),
         _ => (name.clone(), String::new()),
@@ -456,12 +499,11 @@ pub(super) fn folder_label(raw: &str) -> String {
     out + rest
 }
 /// The server's own special-use mark first, then the names the big providers give them.
-pub(super) fn role(name: &async_imap::types::Name, label: &str) -> Option<&'static str> {
-    use async_imap::types::NameAttribute as At;
-    if name.name().eq_ignore_ascii_case("INBOX") {
+fn role(folder: &MailboxListData<'_>, label: &str) -> Option<&'static str> {
+    if folder.name.eq_ignore_ascii_case("INBOX") {
         return Some("inbox");
     }
-    for at in name.attributes() {
+    for at in &folder.name_attributes {
         match at {
             At::Sent => return Some("sent"),
             At::Junk => return Some("junk"),
@@ -499,9 +541,58 @@ pub(super) fn named_role(label: &str) -> Option<&'static str> {
         | "送信済み"
         | "送信済みアイテム"
         | "送信済みメール"
-        | "送信箱" => "sent",
-        "junk" | "spam" | "junk e-mail" | "junk email" | "bulk mail" | "垃圾邮件" | "垃圾郵件"
-        | "迷惑メール" | "スパム" => "junk",
+        | "送信箱"
+        | "已寄出"
+        | "gesendet"
+        | "gesendete elemente"
+        | "gesendete objekte"
+        | "enviados"
+        | "elementos enviados"
+        | "envoyés"
+        | "messages envoyés"
+        | "éléments envoyés"
+        | "terkirim"
+        | "item terkirim"
+        | "inviata"
+        | "posta inviata"
+        | "보낸편지함"
+        | "보낸 편지함"
+        | "보낸 항목"
+        | "verzonden"
+        | "verzonden items"
+        | "wysłane"
+        | "elementy wysłane"
+        | "itens enviados"
+        | "отправленные"
+        | "gönderilmiş postalar"
+        | "gönderilmiş öğeler" => "sent",
+        "junk"
+        | "spam"
+        | "junk e-mail"
+        | "junk email"
+        | "bulk mail"
+        | "垃圾邮件"
+        | "垃圾郵件"
+        | "迷惑メール"
+        | "スパム"
+        | "junk-e-mail"
+        | "correo no deseado"
+        | "indésirables"
+        | "courrier indésirable"
+        | "posta indesiderata"
+        | "스팸"
+        | "스팸편지함"
+        | "스팸메일함"
+        | "정크 메일"
+        | "ongewenste e-mail"
+        | "wiadomości-śmieci"
+        | "lixo eletrônico"
+        | "lixo eletrónico"
+        | "спам"
+        | "нежелательная почта"
+        | "gereksiz"
+        | "gereksiz e-posta"
+        | "önemsiz e-posta" => "junk",
         "trash"
         | "deleted"
         | "deleted messages"
@@ -515,33 +606,69 @@ pub(super) fn named_role(label: &str) -> Option<&'static str> {
         | "ごみ箱"
         | "削除済み"
         | "削除済みアイテム"
-        | "削除済みメール" => "trash",
-        "archive" | "archives" | "归档" | "存档" | "封存" | "アーカイブ" => "archive",
-        "drafts" | "draft" | "草稿" | "草稿箱" | "草稿匣" | "下書き" => "drafts",
+        | "削除済みメール"
+        | "垃圾桶"
+        | "刪除的郵件"
+        | "已刪除的郵件"
+        | "papierkorb"
+        | "gelöscht"
+        | "gelöschte elemente"
+        | "gelöschte objekte"
+        | "papelera"
+        | "elementos eliminados"
+        | "corbeille"
+        | "messages supprimés"
+        | "éléments supprimés"
+        | "sampah"
+        | "item terhapus"
+        | "cestino"
+        | "posta eliminata"
+        | "휴지통"
+        | "지운편지함"
+        | "지운 편지함"
+        | "삭제된 항목"
+        | "prullenbak"
+        | "verwijderde items"
+        | "kosz"
+        | "elementy usunięte"
+        | "lixeira"
+        | "lixo"
+        | "itens excluídos"
+        | "itens eliminados"
+        | "корзина"
+        | "удаленные"
+        | "удалённые"
+        | "çöp"
+        | "çöp kutusu"
+        | "silinmiş öğeler" => "trash",
+        "archive" | "archives" | "归档" | "存档" | "封存" | "アーカイブ" | "archiv" | "archivo"
+        | "arsip" | "archivio" | "보관함" | "archief" | "archiwum" | "arquivo" | "архив"
+        | "arşiv" => "archive",
+        "drafts" | "draft" | "草稿" | "草稿箱" | "草稿匣" | "下書き" | "entwürfe"
+        | "borradores" | "brouillons" | "draf" | "konsep" | "bozze" | "임시보관함"
+        | "임시 보관함" | "concepten" | "wersje robocze" | "kopie robocze" | "rascunhos"
+        | "черновики" | "taslaklar" => "drafts",
         _ => return None,
     })
 }
 pub(super) async fn listing(s: &mut Imap) -> Result<Vec<Value>, String> {
-    use async_imap::types::NameAttribute as At;
-    let names: Vec<_> = s
-        .list(None, Some("*"))
-        .await
-        .map_err(failed)?
-        .try_collect()
-        .await
-        .map_err(failed)?;
     let mut taken = Vec::new();
-    let mut out: Vec<Value> = names
-        .iter()
-        .filter(|n| !n.attributes().contains(&At::NoSelect))
-        .map(|n| {
-            let label = folder_label(n.name());
-            // One folder per role; a second "Sent" is just a folder.
-            let role = role(n, &label).filter(|r| !taken.contains(r));
-            taken.extend(role);
-            json!({"name": n.name(), "label": label, "role": role})
-        })
-        .collect();
+    let mut out: Vec<Value> = Vec::new();
+    ask(s, "LIST \"\" *", |answer| {
+        let Response::MailboxData(MailboxDatum::List(folder)) = answer else {
+            return;
+        };
+        if folder.name_attributes.contains(&At::NoSelect) {
+            return;
+        }
+        let label = folder_label(&folder.name);
+        // One folder per role; a second "Sent" is just a folder.
+        let role = role(folder, &label).filter(|r| !taken.contains(r));
+        taken.extend(role);
+        out.push(json!({"name": folder.name, "label": label, "role": role}));
+    })
+    .await
+    .map_err(failed)?;
     // Gmail archives by taking a message out of the inbox, into All Mail.
     if !taken.contains(&"archive") {
         if let Some(all) = out.iter_mut().find(|f| f["role"] == "all") {
@@ -604,7 +731,7 @@ pub(super) async fn change(
             .iter()
             .all(|id| available.iter().any(|(_, uid)| uid == id))
         {
-            return Err("没有这封邮件".into());
+            return Err(GONE.into());
         }
         mark_pop(app, a, &ids, seen).map_err(|e| e.to_string())?;
         return Ok(json!({"changed": true}));
@@ -612,16 +739,11 @@ pub(super) async fn change(
     let mut s = imap(a).await?;
     s.select(folder).await.map_err(failed)?;
     let id = uids(id)?;
+    present(&mut s, &id).await?;
     for (key, flag) in [("seen", "\\Seen"), ("flagged", "\\Flagged")] {
         if let Some(on) = body[key].as_bool() {
             let sign = if on { '+' } else { '-' };
-            let _: Vec<_> = s
-                .uid_store(&id, format!("{sign}FLAGS ({flag})"))
-                .await
-                .map_err(failed)?
-                .try_collect()
-                .await
-                .map_err(failed)?;
+            store(&mut s, &id, sign, flag).await?;
         }
     }
     if let Some(to) = body["move_to"].as_str() {
@@ -630,19 +752,31 @@ pub(super) async fn change(
     park(a, s, Some(folder));
     Ok(json!({"changed": true}))
 }
-/// Marks (`+`) or unmarks (`-`) these letters \Deleted; none is nothing to do.
-pub(super) async fn deleted(s: &mut Imap, which: &str, sign: &str) -> Result<(), String> {
+/// STORE, MOVE and EXPUNGE pass over a UID the selected folder does not have and still answer OK,
+/// so a pick with one missing is refused before anything is done to the others.
+async fn present(s: &mut Imap, ids: &str) -> Result<(), String> {
+    let there = search(s, &format!("UID {ids}")).await?;
+    for id in ids.split(',') {
+        if !there.contains(&uid(id)?) {
+            return Err(GONE.into());
+        }
+    }
+    Ok(())
+}
+/// Sets (`+`) or clears (`-`) a flag on these letters; none is nothing to do.
+async fn store(s: &mut Imap, which: &str, sign: char, flag: &str) -> Result<(), String> {
     if which.is_empty() {
         return Ok(());
     }
-    let _: Vec<_> = s
-        .uid_store(which, format!("{sign}FLAGS (\\Deleted)"))
+    // async-imap's STORE and EXPUNGE streams omit the tagged completion status.
+    s.run_command_and_check_ok(format!("UID STORE {which} {sign}FLAGS ({flag})"))
         .await
-        .map_err(failed)?
-        .try_collect()
-        .await
-        .map_err(failed)?;
-    Ok(())
+        .map_err(failed)
+}
+fn offers(caps: &async_imap::types::Capabilities, extension: &str) -> bool {
+    use async_imap::types::Capability;
+    caps.iter()
+        .any(|cap| matches!(cap, Capability::Atom(name) if name.eq_ignore_ascii_case(extension)))
 }
 pub(super) async fn remove(a: &Account, folder: &str, id: &str) -> Result<Value, String> {
     if a.pop {
@@ -653,7 +787,7 @@ pub(super) async fn remove(a: &Account, folder: &str, id: &str) -> Result<Value,
                 .iter()
                 .find(|(_, uid)| uid == one)
                 .map(|(n, _)| n)
-                .ok_or("没有这封邮件")?;
+                .ok_or(GONE)?;
             pop.say(&format!("DELE {n}")).await?;
         }
         // POP deletes only on a clean QUIT.
@@ -664,6 +798,7 @@ pub(super) async fn remove(a: &Account, folder: &str, id: &str) -> Result<Value,
     let list = listing(&mut s).await?;
     s.select(folder).await.map_err(failed)?;
     let id = uids(id)?;
+    present(&mut s, &id).await?;
     if let Some(trash) = find(&list, "trash").filter(|t| *t != folder) {
         mv(&mut s, &id, trash).await?;
         park(a, s, Some(folder));
@@ -678,20 +813,14 @@ pub(super) async fn mv(s: &mut Imap, id: &str, to: &str) -> Result<(), String> {
     use async_imap::types::Capability;
 
     let caps = s.capabilities().await.map_err(failed)?;
-    let has_extension = |extension: &str| {
-        caps.iter().any(
-            |cap| matches!(cap, Capability::Atom(name) if name.eq_ignore_ascii_case(extension)),
-        )
-    };
-    if has_extension("MOVE") || has_extension("IMAP4rev2") {
+    if offers(&caps, "MOVE") || offers(&caps, "IMAP4rev2") {
         // A failed MOVE may have already moved some of the UIDs.
         return s.uid_mv(id, to).await.map_err(failed);
     }
-    if !caps.has(&Capability::Imap4rev1) || !has_extension("UIDPLUS") {
+    if !caps.has(&Capability::Imap4rev1) || !offers(&caps, "UIDPLUS") {
         return Err("邮件服务器不支持安全移动邮件".into());
     }
     s.uid_copy(id, to).await.map_err(failed)?;
-    // async-imap's STORE and EXPUNGE streams omit the tagged completion status.
     s.run_command_and_check_ok(format!("UID STORE {id} +FLAGS.SILENT (\\Deleted)"))
         .await
         .map_err(failed)?;
@@ -701,27 +830,29 @@ pub(super) async fn mv(s: &mut Imap, id: &str, to: &str) -> Result<(), String> {
 }
 /// Deletes these letters of the selected folder for good.
 pub(super) async fn expunge(s: &mut Imap, id: &str) -> Result<(), String> {
+    let deleted = "\\Deleted";
+    if offers(&s.capabilities().await.map_err(failed)?, "UIDPLUS") {
+        store(s, id, '+', deleted).await?;
+        return s
+            .run_command_and_check_ok(format!("UID EXPUNGE {id}"))
+            .await
+            .map_err(failed);
+    }
     // EXPUNGE takes every letter in the folder marked \Deleted, not only these: whatever else
-    // was marked is unmarked for it and marked again after.
-    // Known limit: UID EXPUNGE (UIDPLUS) would skip the dance where the server has it.
+    // was marked is unmarked for it and marked again after, also when it failed.
     let ours: Vec<&str> = id.split(',').collect();
-    let others = s
-        .uid_search("DELETED")
-        .await
-        .map_err(failed)?
+    let others = search(s, "DELETED")
+        .await?
         .into_iter()
         .map(|n| n.to_string())
         .filter(|n| !ours.contains(&n.as_str()))
         .collect::<Vec<_>>()
         .join(",");
-    deleted(s, &others, "-").await?;
-    deleted(s, id, "+").await?;
-    let _: Vec<_> = s
-        .expunge()
-        .await
-        .map_err(failed)?
-        .try_collect()
-        .await
-        .map_err(failed)?;
-    deleted(s, &others, "+").await
+    store(s, &others, '-', deleted).await?;
+    let done = match store(s, id, '+', deleted).await {
+        Ok(()) => s.run_command_and_check_ok("EXPUNGE").await.map_err(failed),
+        refused => refused,
+    };
+    let marked = store(s, &others, '+', deleted).await;
+    done.and(marked)
 }

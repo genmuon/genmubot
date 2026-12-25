@@ -845,36 +845,16 @@ fn batch_dest_folder_with_view(
     view: &SpaceDbView,
     folder: &str,
 ) -> Result<(PathBuf, String, bool), ApiError> {
-    let folder = parts(folder)?.join("/");
-    if is_files_path(&folder) {
-        return Err(read_only());
-    }
-    match place_with_view(a, view, &folder)? {
-        Place::Mine(dir, depth) => {
-            if depth == 0 {
-                make_dir(&dir)?;
-                if !std::fs::metadata(&dir).is_ok_and(|m| m.is_dir()) {
-                    return Err(bad("这不是文件夹"));
-                }
-            } else {
-                require_existing_dir(&dir)?;
-            }
-            Ok((dir, folder, false))
+    let (dir, folder, skills) = writable_folder_with_view(a, view, folder)?;
+    if folder == "mine" {
+        // The space itself may be a link.
+        if !std::fs::metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            return Err(bad("这不是文件夹"));
         }
-        Place::Skills(dir) => {
-            if let Ok(m) = std::fs::symlink_metadata(&dir) {
-                if workspace_fs::is_link(&m) {
-                    return Err(not_found());
-                }
-                if !m.is_dir() {
-                    return Err(bad("这不是文件夹"));
-                }
-            }
-            Ok((dir, folder, true))
-        }
-        Place::Files(..) => Err(read_only()),
-        _ => Err(bad("这里不能放东西")),
+    } else if !skills || std::fs::symlink_metadata(&dir).is_ok() {
+        require_existing_dir(&dir)?;
     }
+    Ok((dir, folder, skills))
 }
 
 pub fn make_dir(dir: &FsPath) -> Result<(), ApiError> {
@@ -1094,7 +1074,18 @@ pub fn rename_at(
 ) -> Result<Value, ApiError> {
     let view = SpaceDbView::for_paths(c, &[path], false)?;
     let (file, path) = movable_with_view(a, &view, path)?;
-    rename_file(&a.space.live, &file, &path, name, |_| Ok(()))
+    let renamed = rename_file(&a.space.live, &file, &path, name, |_| Ok(()))?;
+    follow(a, c, &path, &renamed);
+    Ok(renamed)
+}
+
+/// The routines watching what was at `from` follow it to where it is now, `moved`. It has moved
+/// either way, so a failure here is only logged.
+fn follow(a: &crate::App, c: &Connection, from: &str, moved: &Value) {
+    let to = moved["path"].as_str().unwrap_or(from);
+    if let Err(error) = crate::routines::follow(a, c, from, to) {
+        eprintln!("A routine did not follow the file it watches: {error}");
+    }
 }
 
 /// Explicit partial results (such as a complete copy with a source left over) reach the caller.
@@ -1168,7 +1159,9 @@ pub async fn rename(State(a): State<App>, Json(rename): Json<Rename>) -> ApiResu
     let app = a.clone();
     let renamed = on_disk(&a.space.live, move || {
         let (file, path) = movable_with_view(&app, &view, &rename.path)?;
-        rename_file(&app.space.live, &file, &path, &rename.name, |_| Ok(()))
+        let renamed = rename_file(&app.space.live, &file, &path, &rename.name, |_| Ok(()))?;
+        follow(&app, &app.db(), &path, &renamed);
+        Ok(renamed)
     })
     .await?;
     Ok(Json(renamed))
@@ -1216,9 +1209,9 @@ pub struct Move {
 }
 
 /// `file`, at `path`, moved into a writable folder: a page stays one, under its new folder's
-/// size limit.
+/// size limit. Takes the database for the routines watching it.
 fn move_into(
-    live: &live::Sessions,
+    a: &crate::App,
     file: &FsPath,
     path: &str,
     (dir, prefix, skills): (&FsPath, &str, bool),
@@ -1229,7 +1222,9 @@ fn move_into(
         return Err(bad("技能只能是文档"));
     }
     let page = !metadata.is_dir() && Kind::of(&name) == Some(Kind::Page);
+    let live = &a.space.live;
     let moved = move_file(live, file, path, dir, prefix)?;
+    follow(a, &a.db(), path, &moved);
     if page {
         let limit = if skills {
             crate::memory::BOT_LIMIT
@@ -1302,7 +1297,7 @@ pub async fn move_to(State(a): State<App>, Json(at): Json<Move>) -> ApiResult {
     let moved = on_disk(&a.space.live, move || {
         let (file, path) = movable_with_view(&app, &view, &at.path)?;
         let (dir, prefix, skills) = writable_folder_with_view(&app, &view, &at.to)?;
-        move_into(&app.space.live, &file, &path, (&dir, &prefix, skills))
+        move_into(&app, &file, &path, (&dir, &prefix, skills))
     })
     .await?;
     touched(&a.space, &moved);
@@ -1434,7 +1429,7 @@ pub async fn batch(State(a): State<App>, Json(req): Json<BatchRequest>) -> ApiRe
                     Err(err) => failed.push(json!({"path": path, "error": err.1})),
                 },
                 Some((dir, prefix, skills)) => {
-                    match move_into(live, &file, &path, (dir, prefix, *skills)) {
+                    match move_into(&app, &file, &path, (dir, prefix, *skills)) {
                         Ok(moved) => {
                             if moved["path"].as_str() != Some(path.as_str()) {
                                 removed_ancestors.push(path.clone());
@@ -1482,7 +1477,7 @@ pub fn purge_kept(
     let keep = keep_dir(live)?;
     let meta = keep::discarded(keep, id).ok_or_else(not_found)?;
     check(&meta)?;
-    keep::purge(keep, id);
+    keep::purge(keep, id).map_err(|_| bad("没能删除"))?;
     Ok(Json(json!({"ok": true})))
 }
 
@@ -1560,9 +1555,9 @@ pub async fn restore(State(a): State<App>, Json(kept): Json<Kept>) -> ApiResult 
             make_dir(&dir)?;
         }
         let name = free_name_in(&dir, &prefix, &meta.name);
-        Ok(Json(
-            put_back(keep, &kept.id, &name, &dir, &prefix)?.finish()?,
-        ))
+        let restored = put_back(keep, &kept.id, &name, &dir, &prefix)?;
+        touched(&app.space, &restored.item);
+        Ok(Json(restored.finish()?))
     })
     .await
 }
@@ -1706,7 +1701,9 @@ pub async fn version_back(
                 return Err(bad("表格文件只能恢复整版"));
             }
             let keep = keep_dir(&app.space.live)?.to_owned();
-            return sheet::restore_at(&keep, &key, &file, &back.id, who);
+            let restored = sheet::restore_at(&keep, &key, &file, &back.id, who)?;
+            app.space.live.touched(&key);
+            return Ok(restored);
         }
         let document = document_with_view(&app, &view, &back.path)?;
         bring_back(&app.space.live, &app.db, document, &back.id, who, back.undo)
@@ -1988,7 +1985,7 @@ pub async fn find(State(a): State<App>, Query(find): Query<Find>) -> ApiResult {
 }
 
 pub async fn recent(State(a): State<App>) -> ApiResult {
-    let (bots, granted) = {
+    let bots = {
         let c = a.read_db();
         let mut bots = Vec::new();
         for (id, name) in self::bots(&c)? {
@@ -1996,12 +1993,7 @@ pub async fn recent(State(a): State<App>) -> ApiResult {
                 bots.push((id, name, outputs));
             }
         }
-        let granted = a
-            .hooks
-            .policy()
-            .member(&a)
-            .map(|_| a.hooks.policy().folders(&a));
-        (bots, granted)
+        bots
     };
     let hub = a.space.clone();
     let items = tokio::task::spawn_blocking(move || {
@@ -2012,38 +2004,16 @@ pub async fn recent(State(a): State<App>) -> ApiResult {
                     .is_ok_and(|m| m.is_dir() && !workspace_fs::is_link(&m))
             })
             .collect();
-        let company_roots: Vec<(String, PathBuf)> = hub
-            .files
-            .canonicalize()
-            .ok()
-            .and_then(|files| {
-                let pinned = workspace_fs::PinnedPath::directory(&files).ok()?;
-                let mut company: Vec<String> = std::fs::read_dir(pinned.as_path())
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .filter_map(|entry| {
-                        let name = entry.file_name().into_string().ok()?;
-                        let metadata = std::fs::symlink_metadata(entry.path()).ok()?;
-                        (segment(&name) && metadata.is_dir() && !workspace_fs::is_link(&metadata))
-                            .then_some(name)
-                    })
-                    .filter(|name| granted.as_ref().is_none_or(|g| g.contains(name)))
-                    .collect();
-                company.sort();
-                Some(
-                    company
-                        .into_iter()
-                        .filter_map(|name| {
-                            let dir = files.join(&name);
-                            std::fs::symlink_metadata(&dir)
-                                .is_ok_and(|m| m.is_dir() && !workspace_fs::is_link(&m))
-                                .then_some((name, dir))
-                        })
-                        .collect(),
-                )
+        let files = hub.files.canonicalize().unwrap_or_default();
+        let company_roots: Vec<(String, PathBuf)> = company_folders(&a)
+            .into_iter()
+            .filter_map(|name| {
+                let dir = files.join(&name);
+                std::fs::symlink_metadata(&dir)
+                    .is_ok_and(|m| m.is_dir() && !workspace_fs::is_link(&m))
+                    .then_some((name, dir))
             })
-            .unwrap_or_default();
+            .collect();
 
         let mut collector = recent::Collector::new();
         let mut remaining_sources =

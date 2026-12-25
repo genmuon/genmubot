@@ -53,6 +53,15 @@ pub(super) fn validate_name(filename: &str) -> Result<(), ApiError> {
     }
     Ok(())
 }
+/// `name` as this system can store it. Windows refuses these in a file name; names written on
+/// other systems have them.
+pub(super) fn storable_name(name: String) -> String {
+    if cfg!(windows) {
+        name.replace(['<', '>', ':', '"', '|', '?', '*'], "_")
+    } else {
+        name
+    }
+}
 fn metadata_at(r: &rusqlite::Row, offset: usize) -> rusqlite::Result<Value> {
     let mut file = json!({
         "id": r.get::<_, String>(offset)?,
@@ -268,13 +277,6 @@ pub fn store(
         Ok(format!("{ATTACHMENTS}/{id}/{filename}"))
     }
 }
-fn check_central_bot_allowed(a: &App, headers: &HeaderMap, bot: &str) -> Result<(), ApiError> {
-    if a.hooks.policy().shared(a) && !a.hooks.policy().central_bot_allowed(headers, bot) {
-        return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个 Bot".into()));
-    }
-    Ok(())
-}
-
 pub(super) fn check_central_draft_write(
     a: &App,
     headers: &HeaderMap,
@@ -296,7 +298,7 @@ pub async fn upload_route(
     Query(file): Query<Upload>,
     bytes: axum::body::Bytes,
 ) -> ApiResult {
-    check_central_bot_allowed(&a, &headers, &bot)?;
+    crate::memory::check_bot_allowed(&a, &headers, &bot)?;
     check_central_draft_write(&a, &headers, &file.thread)?;
     upload(State(a), Path(bot), Query(file), bytes).await
 }
@@ -323,8 +325,9 @@ pub fn check_chat_file(name: &str, bytes: &[u8]) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn save_draft(a: &App, bot: String, file: Upload, bytes: &[u8]) -> ApiResult {
+fn save_draft(a: &App, bot: String, mut file: Upload, bytes: &[u8]) -> ApiResult {
     validate_name(&file.filename)?;
+    file.filename = storable_name(file.filename);
     if bytes.len() > FILE_LIMIT {
         return Err(bad("超过 25 MiB 的文件不能发进聊天"));
     }
@@ -453,7 +456,7 @@ pub async fn list_route(
     Query(query): Query<ListQuery>,
     widget_read: Option<axum::Extension<crate::islands::own::SharedWidgetRead>>,
 ) -> ApiResult {
-    check_central_bot_allowed(&a, &headers, &bot)?;
+    crate::memory::check_bot_allowed(&a, &headers, &bot)?;
     let shared_widget = widget_read.is_some() && a.hooks.policy().shared(&a);
     list_for(a, bot, query, Some(&headers), shared_widget).await
 }
@@ -550,7 +553,7 @@ pub async fn delete(
     Path((bot, id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> ApiResult {
-    check_central_bot_allowed(&a, &headers, &bot)?;
+    crate::memory::check_bot_allowed(&a, &headers, &bot)?;
     tokio::task::spawn_blocking(move || -> ApiResult {
         let c = a.db.lock().unwrap();
         let file = get(&c, &bot, &id)?;
@@ -658,7 +661,7 @@ pub async fn download(
     Query(query): Query<DownloadQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    check_central_bot_allowed(&a, &headers, &bot)?;
+    crate::memory::check_bot_allowed(&a, &headers, &bot)?;
     mine(&a, &a.read_db(), &headers, &id)?;
     let (filename, bytes) = load(&a, &bot, &id, false).await?;
     Ok(file_response(bytes, &filename, query.inline))

@@ -115,7 +115,7 @@ impl ExternalChannel for Discord {
                     "files[0]",
                     reqwest::multipart::Part::bytes(bytes.clone()).file_name(name.to_owned()),
                 );
-                Self::call(self.request(Method::POST, &path).multipart(form))
+                Self::call(upload(self.request(Method::POST, &path), bytes.len()).multipart(form))
             })
             .await
             .map(|_| ())
