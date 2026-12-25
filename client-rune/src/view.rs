@@ -60,6 +60,7 @@ pub mod parts;
 mod progress;
 pub(crate) mod quick_action;
 pub mod quota;
+mod readable;
 mod reader;
 pub mod repositories;
 pub(crate) mod rich_links;
@@ -2501,7 +2502,7 @@ fn sheet_body(s: &State, k: &Kit, panel: &str, w: f32, viewport: f32, narrow: bo
     } else {
         [crate::theme::corner(s, 5); 4]
     };
-    let surface = crate::theme::surface(clip_inside(sheet, corner), s, k, 5);
+    let surface = crate::theme::surface(clip_inside(readable::readable(sheet), corner), s, k, 5);
     let sheet = surface
         .corners(corner)
         .key(if bot_delete {
@@ -3148,7 +3149,7 @@ fn drag_sheet(
         return sheet;
     }
     let panel = moves_with(panel).to_owned();
-    sheet.on_drag(move |s: &mut State, drag, tx| match drag.phase {
+    readable::words_before_drag(sheet).on_drag(move |s: &mut State, drag, tx| match drag.phase {
         rune::Phase::Down => {
             s.panel_grab = s.panel_moves.get(&panel).copied().unwrap_or_default();
         }

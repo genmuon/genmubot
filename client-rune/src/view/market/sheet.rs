@@ -320,6 +320,8 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> El {
     }
     let heading = text(tr(title))
         .key("market-title")
+        // The window is dragged by its title.
+        .unselectable()
         .role("heading")
         .font(crate::theme::title_font(s, k));
     let header = header

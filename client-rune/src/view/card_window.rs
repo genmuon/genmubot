@@ -141,7 +141,8 @@ fn keep(
 }
 
 /// Dragging settings, Company or Market by a bare part moves it; a press on a key, field or list
-/// goes to that one. The other cards stay put: dragging in a letter or a page selects its words.
+/// goes to that one, and dragging on its words selects them. The other cards stay put: dragging in
+/// a letter or a page selects its words.
 pub(super) fn drag(card: El, panel: &str, rect: [f32; 4], window: [f32; 2], zoom: f32) -> El {
     if !panels::is_settings_page(panel)
         && !matches!(
@@ -152,7 +153,7 @@ pub(super) fn drag(card: El, panel: &str, rect: [f32; 4], window: [f32; 2], zoom
         return card;
     }
     let panel = panel.to_owned();
-    card.on_drag(move |s: &mut State, drag, tx| {
+    super::readable::words_before_drag(card).on_drag(move |s: &mut State, drag, tx| {
         if drag.phase == Phase::Down {
             s.card_grab = rect;
             return;

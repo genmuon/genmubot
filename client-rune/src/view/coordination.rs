@@ -755,12 +755,9 @@ pub(super) fn content(
         .min_w(0.0)
         .gap(10.0)
         .pt(4.0)
-        .child(
-            col()
-                .pl(left)
-                .pr(right)
-                .child(theme::card(k).px(12.0).py(8.0).child(heading)),
-        );
+        .child(col().pl(left).pr(right).child(super::readable::readable(
+            theme::card(k).px(12.0).py(8.0).child(heading),
+        )));
     if s.collaboration_ui.records {
         return page.child(history);
     }
@@ -807,7 +804,7 @@ pub(super) fn content(
         body = body.scroll(ScrollSpec::default());
     }
     let narrow = super::island_dock::narrow(s);
-    page.child(body).child(
+    page.child(super::readable::readable(body)).child(
         col()
             .w_full()
             .max_w(conversation::chat_column(s))

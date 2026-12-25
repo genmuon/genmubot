@@ -6690,7 +6690,7 @@ mod tests {
             rt.frame(0.0);
             // The top card, in window points like the pointer.
             let (rect, _) = rt.presented("widget-card-r.0").expect("a card was drawn");
-            // The card's own face, a PR row in it (which opens on a click and is quoted on its
+            // The card's own title, a PR row in it (which opens on a click and is quoted on its
             // own), and a pressable stat.
             let face = (rect[0] + 20.0, rect[1] + 12.0);
             let row = rt.find("widget-row-r.0.0.0").unwrap();

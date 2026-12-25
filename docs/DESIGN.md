@@ -74,6 +74,12 @@ screens that differ are brought over as they are next changed.
 - The main content fits a 1180 × 800 window without scrolling. Check a narrow window too.
 - When a control goes, its state, API, translations and tests go with it.
 
+Words people read can be selected and copied: in replies, cards, forms, questions, widgets,
+settings and dialogs (`view/readable.rs`). A click on an answer or a row still presses it; a drag
+selects its words. A card that moves is dragged by a bare part or its title. Keys, tabs, menus,
+window titles and the remote terminal, which takes typing, are left out. A text drawn as a mark,
+such as a line number, says `unselectable()` so it stays out of what is copied.
+
 ## Scales the tests enforce
 
 Corners come from `theme::radius`: Genmubot UI's five steps (4, 6, 8, 12, 16) and the pill.

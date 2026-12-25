@@ -993,12 +993,14 @@ pub(super) fn chat(
                     move |s: &State, i| {
                         if i < visible_len {
                             let real_i = render_index.visible_rows[i];
-                            return super::timeline::message_row_indexed(
-                                s,
-                                real_i,
-                                &row_kit,
-                                settings_width,
-                                Some(render_index.as_ref()),
+                            return super::readable::readable(
+                                super::timeline::message_row_indexed(
+                                    s,
+                                    real_i,
+                                    &row_kit,
+                                    settings_width,
+                                    Some(render_index.as_ref()),
+                                ),
                             );
                         }
                         if optimistic_slot == Some(i) {
@@ -1013,7 +1015,11 @@ pub(super) fn chat(
                             return el();
                         }
                         if proposal_slot == Some(i) {
-                            return super::coordination::proposal(s, &row_kit, proposal_width);
+                            return super::readable::readable(super::coordination::proposal(
+                                s,
+                                &row_kit,
+                                proposal_width,
+                            ));
                         }
                         thinking_rows(s, &row_kit).w_full()
                     },

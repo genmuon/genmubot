@@ -17,6 +17,8 @@ mod layout;
 mod mail_settings;
 #[path = "ui_tests/providers.rs"]
 mod providers;
+#[path = "ui_tests/selection.rs"]
+mod selection;
 
 fn state() -> State {
     State {

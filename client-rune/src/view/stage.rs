@@ -112,25 +112,27 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> Option<El> {
         s.stage.card.set([0.0; 4]);
     }
     Some(crate::theme::surface(
-        col()
-            .key(if market {
-                "stage-market"
-            } else {
-                "stage-company"
-            })
-            .role("region")
-            .label(title(s))
-            .w_full()
-            .h_full()
-            .min_h(0.0)
-            .child(if market {
-                super::market::sheet::page(s, k, narrow)
-            } else {
-                s.hooks
-                    .navigation()
-                    .company_stage()
-                    .map_or_else(rune::el, |c| c.page(s, k, narrow))
-            }),
+        super::readable::readable(
+            col()
+                .key(if market {
+                    "stage-market"
+                } else {
+                    "stage-company"
+                })
+                .role("region")
+                .label(title(s))
+                .w_full()
+                .h_full()
+                .min_h(0.0)
+                .child(if market {
+                    super::market::sheet::page(s, k, narrow)
+                } else {
+                    s.hooks
+                        .navigation()
+                        .company_stage()
+                        .map_or_else(rune::el, |c| c.page(s, k, narrow))
+                }),
+        ),
         s,
         k,
         // A card over the chat is paper as settings is, so the chat's words don't show through.
