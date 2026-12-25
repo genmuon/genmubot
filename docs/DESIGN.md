@@ -148,6 +148,12 @@ change there is seen on the window itself.
 Primary keys use `theme::primary_fill`, a step deeper than the accent in light and lighter in
 dark.
 
+The one key component has two sizes. The standard key (32, or 40) stands in panels, forms and
+dialogs. The compact key (`Button::compact`, `view::compact_off`: 24 high, 10 of padding,
+12/500, a 13 icon) shares a line with words or capsules: the keys inside a reply bubble
+(Continue, Retry, Ask the cat, the run's steps) and the recovery key of a banner or a toast. It
+is as tall as a reply's capsules, and it is never the solid primary.
+
 Small words (muted, secondary, warning, danger) read at 4.5:1 on every surface, in a well, on a
 hovered row and on their own wash. `theme::legible_on_washes` moves them there for each look, so
 a view takes the colour from the kit and never dims it. The subtitle of a chosen row takes
@@ -216,8 +222,8 @@ arrives the view follows it until the turn's question reaches the top, then stop
 stays in view (`stick_bottom_stop_at`, once a turn); "Back to latest" follows again.
 What a reply left behind (memory updated, a skill learnt, files changed) is a row of small
 capsules on one line, which wraps only where it runs out of room. A reply someone stopped ends
-on that line too: the word "Stopped", Continue beside it at a capsule's height (24), then what
-the reply changed. A stopped reply with nothing written is that one line, no taller than the
+on that line too: the word "Stopped", Continue beside it as a compact key, then what the reply
+changed. A stopped reply with nothing written is that one line, no taller than the
 question above it.
 
 In one turn only the answer wears the row of keys (Reply, Copy, React, More and the time). A

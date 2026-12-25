@@ -1088,27 +1088,14 @@ fn finished_work_note(m: &Value, k: &Kit) -> Option<El> {
                     .color(k.c.text_muted),
             )
             .child(
-                super::icon_key::keeps_typing(row(), super::quota::PHONE)
-                    .key(format!("bubble-activity-{task}"))
-                    .role("button")
-                    .label(tr("任务过程"))
-                    .focusable(true)
-                    .h(24.0)
-                    .px(8.0)
-                    .gap(4.0)
-                    .center_y()
-                    .radius(crate::theme::radius::PILL)
-                    .fill(k.c.text_base.alpha(0.06))
-                    .hover(crate::theme::hover_fill(k))
-                    .focus_halo(k, crate::theme::radius::PILL)
-                    .child(
-                        text(tr("任务过程"))
-                            .font(font(k, 12.0, 500.0))
-                            .color(k.c.text_weak),
-                    )
+                crate::theme::Button::new(tr("任务过程"))
+                    .variant(rune_kit::ButtonVariant::Ghost)
+                    .compact()
                     .on_press(move |s: &mut State| {
                         super::chat_side::open_turn_activity(s, &open_task);
-                    }),
+                    })
+                    .build_keeps_typing(k)
+                    .key(format!("bubble-activity-{task}")),
             ),
     )
 }
@@ -1502,7 +1489,7 @@ pub(super) fn message_row_indexed(
             // In a group it is a member's reply, not the owner's message, that is asked for again.
             let room = bot.is_some_and(|bot| bot["members"].is_array());
             let task_id = task.clone();
-            let key = button_off(
+            let key = compact_off(
                 format!("retry-{task}"),
                 if m["end_continue"] == true && !room {
                     tr("继续")
@@ -1554,16 +1541,16 @@ pub(super) fn message_row_indexed(
     // A reply someone stopped: Continue sends its message again, as a resend of this turn.
     let mut resume = (m["failed"] != true && m["retryable"] == true).then(|| {
         let task = m["task_id"].as_str().unwrap_or("").to_owned();
-        crate::theme::Button::new(tr("继续"))
-            .control_size(rune_kit::ControlSize::Mini)
-            .disabled(!s.ready || s.busy)
-            .on_press(move |s| s.dispatch(Action::Retry(task.clone())))
-            .build_keeps_typing(k)
-            // The height of the chips it shares a line with.
-            .min_h(24.0)
-            .h(24.0)
-            .px(10.0)
-            .key(format!("retry-{}", m["task_id"].as_str().unwrap_or("")))
+        super::icon_key::keeps_typing(
+            compact_off(
+                format!("retry-{task}"),
+                tr("继续"),
+                k,
+                !s.ready || s.busy,
+                move |s| s.dispatch(Action::Retry(task.clone())),
+            ),
+            super::quota::PHONE,
+        )
     });
     if !stopped_line {
         content = content.children(resume.take().map(|key| key.self_start()));
@@ -4184,11 +4171,12 @@ fn failed_turn_cat_prompt(m: &Value) -> String {
 /// The same key as the one that tries again beside it, with the Cat's mark before its words.
 fn ask_cat_failed_button(k: &Kit, key: String, prompt: String) -> El {
     crate::theme::Button::new(tr("问小猫"))
+        .compact()
         .label_with(|style, ink| {
             row()
-                .gap(6.0)
+                .gap(4.0)
                 .center_y()
-                .child(rune::icon(&icons::PAW, 16.0).color(ink).a11y_hidden())
+                .child(rune::icon(&icons::PAW, 13.0).color(ink).a11y_hidden())
                 .child(
                     text(tr("问小猫"))
                         .font(style)

@@ -1469,6 +1469,22 @@ fn button_off(
         .key(key)
 }
 
+/// `button_off` at the second size (`Button::compact`): a key on a line of words or capsules.
+fn compact_off(
+    key: impl rune::memo::IntoMemoKey,
+    caption: impl Into<String>,
+    k: &Kit,
+    off: bool,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    crate::theme::Button::new(caption)
+        .compact()
+        .disabled(off)
+        .on_press(action)
+        .build_wrapped(k)
+        .key(key)
+}
+
 /// `button` for a Cancel or Skip beside the action it backs out of: the Ghost key
 /// `confirm_dialog` gives its Cancel, so it never reads as a second primary.
 fn ghost(

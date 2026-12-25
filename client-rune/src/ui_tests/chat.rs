@@ -3980,3 +3980,14 @@ fn a_stopped_reply_keeps_its_word_and_its_keys_on_one_line() {
         assert!(rt.shows("4.5") && rect(&rt, "retry-s3")[1] > 0.0);
     }
 }
+
+/// The keys inside a reply bubble are the compact size: a capsule's height, not a panel key's.
+#[test]
+fn the_keys_inside_a_reply_bubble_are_compact() {
+    let mut s = state();
+    crate::fixtures::chat_gallery_page(&mut s, Some("2"));
+    let rt = runtime(s, (1180.0, 800.0));
+    for key in ["retry-t5", "ask-cat-error-t5"] {
+        assert_eq!(rect(&rt, key)[3], 24.0, "{key}");
+    }
+}

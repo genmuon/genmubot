@@ -186,7 +186,7 @@ pub(super) fn recovery_button(
             return None;
         }
         let app = (github || personal).then_some("github");
-        return Some(super::button_off(
+        return Some(super::compact_off(
             format!("open-connector-error-{task}"),
             tr("重新连接"),
             k,
@@ -233,7 +233,7 @@ pub(super) fn recovery_button(
             && (permission || s.can_move_bot(bot))
         {
             let id = id.to_owned();
-            return Some(super::button_off(
+            return Some(super::compact_off(
                 key,
                 tr("权限和连接"),
                 k,
@@ -255,7 +255,7 @@ pub(super) fn recovery_button(
             return None;
         }
         let path = crate::model::development_readiness_for(bot)?;
-        return Some(super::button_off(
+        return Some(super::compact_off(
             key,
             tr("检查开发环境"),
             k,
