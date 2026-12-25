@@ -219,6 +219,15 @@ pub fn install_edge(app: &mut rune::App<State>, handle: AppHandle<State>, profil
     EDGE.with(|slot| *slot.borrow_mut() = Some(bar));
 }
 
+/// The usage bar over a scene's live window, to look at it with the scene's sample limits.
+#[cfg(all(feature = "fixtures", any(target_os = "macos", target_os = "windows")))]
+pub fn install_scene_edge(app: &mut rune::App<State>, handle: AppHandle<State>) {
+    let profile = std::env::temp_dir().join("genmubot-scene-edge");
+    let _ = std::fs::create_dir_all(&profile);
+    let bar = edge::install(app, handle, &profile);
+    EDGE.with(|slot| *slot.borrow_mut() = Some(bar));
+}
+
 /// The main conversation of a member's private team Bot is the shared one.
 fn open_tab(bot: &Value, tab: Option<String>) -> Option<String> {
     let shared = bot["team"]["private"] == true && bot["team"]["role"] != "admin";
@@ -585,6 +594,13 @@ fn switch_account(state: &mut State) -> bool {
 /// keeps focus current without a UI redraw, and wakes a parked Rune app to drain IO.
 pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
     if state.fixture || !LIVE.load(Ordering::Acquire) {
+        // A scene's usage bar, when [`install_scene_edge`] put one up.
+        #[cfg(all(feature = "fixtures", any(target_os = "macos", target_os = "windows")))]
+        EDGE.with(|slot| {
+            if let Some(bar) = slot.borrow_mut().as_mut() {
+                bar.sync(state);
+            }
+        });
         return false;
     }
     // Linux has no app-wide focus query: it keeps what Rune's on_focus reports.

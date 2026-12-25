@@ -167,7 +167,7 @@ fn the_reset_follows_the_limiting_window_and_never_another_pool() {
 }
 
 #[test]
-fn edge_hover_follows_the_bookmark_stages_without_mounting_the_report() {
+fn resting_on_the_bar_opens_the_card_without_mounting_the_report() {
     let app = App::new(crate::app_spec::workbench(|_, _, _| false));
     let mut e = edge(&app, 100.0);
     let visible = visible_rings(&board(), &["claude".into(), "antigravity".into()]);
@@ -187,21 +187,36 @@ fn edge_hover_follows_the_bookmark_stages_without_mounting_the_report() {
     };
     rt.pointer_move(x, y);
     rt.frame(0.0);
-    poll(&mut rt, TAB_DWELL / 2);
+    // Passing over the bar opens nothing.
+    poll(&mut rt, DWELL / 2);
     assert_eq!(rt.state.reveal, 0.0);
-    poll(&mut rt, TAB_DWELL / 2 + Duration::from_millis(5));
-    assert_eq!(rt.state.reveal, TITLE);
-    assert!(rt.presented("usage-edge-peek").is_some());
-    assert!(rt.presented("usage-peek-device").is_none());
-    poll(&mut rt, PREVIEW_DWELL);
-    assert_eq!(rt.state.reveal, PREVIEW);
-    assert!(rt.presented("usage-peek-device").is_some());
+    assert!(rt.presented("usage-edge-name-codex").is_none());
+    assert!(rt.presented("usage-edge-ring-codex#5 小时").is_some());
+    poll(&mut rt, DWELL / 2 + Duration::from_millis(5));
+    assert_eq!(rt.state.reveal, 1.0);
+    // Codex's two rings have become its one tile, with its name beside it, its windows under
+    // it and the other computer named over it.
+    assert!(rt.presented("usage-edge-ring-codex#5 小时").is_none());
+    let (tile, _) = rt.presented("usage-edge-tile-codex").unwrap();
+    let (name, _) = rt.presented("usage-edge-name-codex").unwrap();
+    let (windows, _) = rt.presented("usage-edge-windows-codex").unwrap();
+    assert!(tile[0] + tile[2] <= name[0]);
+    assert_eq!((tile[1], tile[3]), (name[1], name[3]));
+    assert!(name[1] + name[3] <= windows[1]);
+    let (device, _) = rt.presented("usage-peek-device").unwrap();
+    assert!(device[1] + device[3] <= name[1]);
+    // The slab ends under the last window, the pointer still inside it.
+    let [left, top, w, h] = rt.state.geo.slab;
+    assert_eq!(w, super::CARD);
+    assert!((windows[1] + windows[3] + CARD_PAD + FILLET - (top + h)).abs() < 0.5);
+    assert!(left <= x && x < left + w && top <= y && y < top + h);
     let elements = rt.elements();
     let names: Vec<_> = elements
         .iter()
         .filter_map(|el| el.text.as_deref())
         .collect();
     assert!(names.contains(&"Studio") && names.contains(&"Codex"));
+    assert!(names.contains(&"剩 5%") && names.contains(&"剩 100%"));
     assert!(!names.contains(&"Claude"));
     assert!(!rt.state.open && rt.presented("usage-edge-page").is_none());
     rt.pointer_move(-10.0, -10.0);
@@ -211,15 +226,67 @@ fn edge_hover_follows_the_bookmark_stages_without_mounting_the_report() {
 }
 
 #[test]
-fn a_stationary_pointer_stays_on_the_rings_through_both_hover_stages() {
+fn the_card_opens_in_three_moves_one_setting_off_before_the_last_settles() {
+    let rings: Vec<_> = rings(&board()).into_iter().take(5).collect();
+    let bar = height(&rings);
+    let at = |p: f32| opened(&rings, false, p, 0.0);
+    // At rest it is the bar, and the rings have not left.
+    let rest = at(0.0);
+    assert_eq!((rest.top, rest.height, rest.width), (0.0, bar, WIDTH));
+    assert_eq!(rest.travel, 0.0);
+    // First only the slab widens.
+    let widening = at(TRAVEL.0);
+    assert!(widening.width > WIDTH && widening.width < super::CARD);
+    assert_eq!((widening.height, widening.travel), (bar, 0.0));
+    // The rings arrive at a folded list: Claude's three rings one row, Codex's two the next.
+    let folded = at(UNFOLD.0);
+    assert_eq!(folded.listed.len(), 2);
+    assert_eq!(
+        (
+            folded.listed[0].rings.clone(),
+            folded.listed[1].rings.clone()
+        ),
+        (0..3, 3..5)
+    );
+    assert!(folded.travel > 0.9 && folded.listed.iter().all(|cli| cli.open == 0.0));
+    assert_eq!(folded.listed[1].y - folded.listed[0].y, HEAD + FOLDED);
+    // Then the windows unfold, the upper CLI's first, and the slab grows down with them.
+    let unfolding = at(lerp(UNFOLD.0, UNFOLD.1, 0.5));
+    assert!(unfolding.listed[0].open > unfolding.listed[1].open);
+    assert!(unfolding.height > at(TRAVEL.1).height);
+    let open = at(1.0);
+    assert!(open.listed.iter().all(|cli| cli.open == 1.0));
+    assert_eq!(
+        open.listed[1].y - open.listed[0].y,
+        HEAD + HEAD_GAP + windows_height(3) + APART
+    );
+    assert_eq!(open.width, super::CARD);
+    // A pointer resting low on the bar has the list fold around it, and the windows still
+    // unfold downward, past the bar's foot.
+    let low = opened(&rings, false, 1.0, bar - 30.0);
+    assert!(low.top > 0.0 && low.top <= bar - 30.0);
+    assert_eq!(low.height, open.height);
+    assert!(low.top + low.height > bar);
+    let folded_low = opened(&rings, false, UNFOLD.0, bar - 30.0);
+    assert!(folded_low.top + folded_low.height <= bar + 0.5);
+}
+
+#[test]
+fn a_stationary_pointer_stays_on_the_card_while_it_opens_and_closes() {
     let app = App::new(crate::app_spec::workbench(|_, _, _| false));
     for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
         let mut e = edge(&app, 100.0);
-        e.set_rings(rings(&board()).into_iter().take(3).collect(), |_| None);
+        e.set_rings(rings(&board()).into_iter().take(5).collect(), |_| None);
         let size = e.geo.size;
         let mut rt = rune::Runtime::new(e, view, size, rune::Env::new(false, scale));
         rt.frame(0.0);
-        let (x, y) = rt.find("usage-edge").unwrap();
+        // Low on the bar, where the card has to tighten around the pointer.
+        let (x, _) = rt.find("usage-edge").unwrap();
+        let bar = height(&rt.state.rings);
+        let y = bar - 40.0;
+        // The window is taller than the bar, for the card to unfold into.
+        assert!(size.1 > bar);
+        assert!(rt.hit_regions().iter().all(|r| r[3] <= bar + 0.5));
 
         // The reserved space must neither start a hover nor intercept clicks.
         rt.pointer_move(x - WIDTH, y);
@@ -234,17 +301,19 @@ fn a_stationary_pointer_stays_on_the_rings_through_both_hover_stages() {
 
         let sweep = |rt: &mut rune::Runtime<Edge>, target: f32| {
             assert_eq!(rt.state.slide.unwrap().1, target);
-            for step in 0..=8 {
+            let whole = if target > 0.0 { OPEN } else { CLOSE };
+            for step in 0..=16 {
                 rt.update(|e, tx| {
                     if let Some((_, _, start)) = &mut e.slide {
-                        *start = Instant::now() - GROW * step / 8;
+                        *start = Instant::now() - whole * step / 16;
                     }
                     tick(e, 0.0, tx);
                 });
                 rt.frame(0.0);
                 // The OS can still be using the previous viewport when tick cuts the mask.
-                let [left, _, w, _] = rt.state.geo.slab;
+                let [left, top, w, h] = rt.state.geo.slab;
                 assert!(left <= x && x < left + w);
+                assert!(top <= y && y < top + h, "{step}: {top} {h}");
                 assert_eq!(rt.state.geo.size, size);
                 assert!(
                     rt.hit_regions()
@@ -252,32 +321,21 @@ fn a_stationary_pointer_stays_on_the_rings_through_both_hover_stages() {
                         .any(|r| r[0] <= x && x < r[2] && r[1] <= y && y < r[3])
                 );
                 assert_eq!(rt.state.hover, target > 0.0);
-                if target > 0.0 || step < 8 {
-                    let (grip, _) = rt.presented("usage-edge-zoom").unwrap();
-                    assert!((grip[0] + grip[2] - left).abs() <= 1.0);
-                }
             }
             assert_eq!(rt.state.reveal, target);
         };
         rt.pointer_move(x, y);
         rt.frame(0.0);
-        for (wait, target) in [(TAB_DWELL, TITLE), (PREVIEW_DWELL, PREVIEW)] {
-            rt.frame(wait.as_secs_f64() + 0.01);
-            rt.frame(0.0);
-            sweep(&mut rt, target);
-        }
-        // Cross the preview and its grip before leaving through the transparent margin.
-        for px in [size.0 - PREVIEW, LEFT / 2.0] {
-            rt.pointer_move(px, y);
-            rt.frame(0.0);
-            assert!(rt.state.hover && rt.state.slide.is_none());
-        }
-        rt.pointer_move(LEFT / 2.0, y - GRIP);
+        rt.frame(DWELL.as_secs_f64() + 0.01);
+        rt.frame(0.0);
+        sweep(&mut rt, 1.0);
+        // Cross the card before leaving through the transparent margin.
+        rt.pointer_move(size.0 - super::CARD + 1.0, y);
+        rt.frame(0.0);
+        assert!(rt.state.hover && rt.state.slide.is_none());
+        rt.pointer_move(LEFT / 2.0, y);
         rt.frame(0.0);
         sweep(&mut rt, 0.0);
-        rt.settle_all();
-        rt.frame(0.0);
-        assert!(rt.presented("usage-edge-zoom").is_none());
     }
 }
 
@@ -388,6 +446,60 @@ fn the_edge_tracks_storage_loading_errors_reports_and_return_to_usage() {
 }
 
 #[test]
+fn a_pointer_back_elsewhere_while_the_card_closes_has_the_next_one_open_around_it() {
+    let app = App::new(crate::app_spec::workbench(|_, _, _| false));
+    let mut e = edge(&app, 100.0);
+    e.set_rings(rings(&board()).into_iter().take(5).collect(), |_| None);
+    let size = e.geo.size;
+    let mut rt = rune::Runtime::new(e, view, size, rune::Env::new(false, 1.0));
+    rt.frame(0.0);
+    let (x, _) = rt.find("usage-edge").unwrap();
+    let low = height(&rt.state.rings) - 40.0;
+    let slide = |rt: &mut rune::Runtime<Edge>, part: f32| {
+        rt.update(|e, tx| {
+            let (from, to, start) = e.slide.as_mut().unwrap();
+            let whole = if to > from { OPEN } else { CLOSE };
+            *start = Instant::now() - whole.mul_f32((*to - *from).abs() * part);
+            tick(e, 0.0, tx);
+        });
+        rt.frame(0.0);
+    };
+    let rest = |rt: &mut rune::Runtime<Edge>| {
+        rt.frame(0.0);
+        rt.frame(DWELL.as_secs_f64() + 0.01);
+        rt.frame(0.0);
+    };
+    rt.pointer_move(x, FILLET + 10.0);
+    rest(&mut rt);
+    slide(&mut rt, 1.0);
+    rt.pointer_move(-10.0, -10.0);
+    rt.frame(0.0);
+    // Back on the bar near its foot before the card has closed, and still from then on.
+    slide(&mut rt, 0.7);
+    assert!(rt.state.slide.is_some());
+    rt.pointer_move(x, low);
+    rt.frame(0.0);
+    slide(&mut rt, 1.0);
+    assert_eq!(rt.state.reveal, 0.0);
+    rest(&mut rt);
+    for step in 1..=16 {
+        assert_eq!(rt.state.slide.map(|(_, to, _)| to), Some(1.0));
+        let part = step as f32 / 16.0;
+        rt.update(|e, tx| {
+            e.slide = Some((0.0, 1.0, Instant::now() - OPEN.mul_f32(part)));
+            tick(e, 0.0, tx);
+        });
+        rt.frame(0.0);
+        let [_, top, _, h] = rt.state.geo.slab;
+        assert!(
+            rt.state.hover && top <= low && low < top + h,
+            "{step}: {top} {h}"
+        );
+    }
+    assert_eq!(rt.state.reveal, 1.0);
+}
+
+#[test]
 fn the_usage_card_keeps_its_leading_edge_and_contents_on_reversal() {
     let app = App::new(crate::app_spec::workbench(|_, _, _| false));
     let mut e = edge(&app, 100.0);
@@ -413,7 +525,6 @@ fn the_usage_card_keeps_its_leading_edge_and_contents_on_reversal() {
     rt.frame(0.0);
     assert_eq!(rt.presented("usage-edge-card"), Some((card, opacity)));
     assert!(rt.presented("usage-report").is_some());
-    assert!(rt.presented("usage-edge-zoom").is_none());
 }
 
 #[test]
@@ -429,11 +540,15 @@ fn the_bar_grows_left_and_down_into_the_card_and_back() {
     );
     edge.body = 300.0;
     let bar = height(&edge.rings);
+    // The window also holds the hover card, which one ring's windows make taller than the bar.
+    let low = opened(&edge.rings, false, 1.0, bar);
+    let reach = low.top + low.height;
+    assert!(reach > bar);
     assert_eq!(
         edge.geo,
         Geo {
             top: 200.0,
-            size: (STRIP_WINDOW, bar),
+            size: (STRIP_WINDOW, reach),
             slab: [STRIP_WINDOW - WIDTH, 0.0, WIDTH, bar]
         }
     );
@@ -465,10 +580,10 @@ fn the_bar_grows_left_and_down_into_the_card_and_back() {
     edge.place(screen);
     // Both kept above the screen's foot, the bar sits that much lower in the window.
     assert_eq!(edge.geo.slab[1], card - bar);
-    // Folded back and settled, the window is the bar again.
+    // Folded back and settled, the window is the bar and its hover card again.
     edge.open = false;
     edge.place(screen);
-    assert_eq!(edge.geo.size, (STRIP_WINDOW, bar));
+    assert_eq!(edge.geo.size, (STRIP_WINDOW, reach));
 }
 
 #[test]
@@ -607,8 +722,6 @@ fn the_windows_region_follows_the_slab_outline() {
     // into eight lines after the five straight ones.
     assert!(points.iter().any(|&[x, _]| (x - LEFT).abs() < 0.01));
     assert_eq!(points.len(), 1 + 5 + 4 * 8);
-    // The grip sits in the strip the window keeps left of the slab, halfway down.
-    assert_eq!(key_at(geo), [LEFT / 2.0, 100.0]);
 }
 
 #[test]

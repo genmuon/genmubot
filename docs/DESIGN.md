@@ -81,6 +81,17 @@ selects its words. A card that moves is dragged by a bare part or its title. Key
 window titles and the remote terminal, which takes typing, are left out. A text drawn as a mark,
 such as a line number, says `unselectable()` so it stays out of what is copied.
 
+The usage bar at the screen's edge (`desktop/edge.rs`) opens into a card after the pointer has
+rested on it for 300 ms, so a pointer passing along the edge opens nothing. The card opens in
+three moves on one 780 ms clock, each setting off before the last settles: the slab widens to
+288 with the rings in place; each ring travels left and shrinks into its CLI's mark, rings of one
+CLI merging, the CLI's name riding in beside it while the slab tightens to that list around the
+pointer; then each CLI's windows unfold downward under its name, the upper CLI first, in the main
+window's hover-card rows (window and reset time, share left, a bar). Leaving runs it backwards in
+280 ms. The slab always covers the resting pointer and the window never resizes while it moves.
+Another computer's limits name the computer over the first CLI. A click on the bar grows it into
+the usage page; nothing sticks out of its inner edge.
+
 ## Scales the tests enforce
 
 Corners come from `theme::radius`: Genmubot UI's five steps (4, 6, 8, 12, 16) and the pill.

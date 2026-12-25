@@ -317,6 +317,13 @@ fn run_with_hooks(hooks: std::sync::Arc<dyn crate::hooks::ClientHooks>) -> Resul
     if let Some(config) = &configuration {
         desktop::install_edge(&mut app, handle.clone(), config.profile());
     }
+    #[cfg(all(feature = "fixtures", any(target_os = "macos", target_os = "windows")))]
+    if tooling.scene.is_some()
+        && !tooling.headless()
+        && std::env::var_os("GENMUBOT_SCENE_EDGE").is_some()
+    {
+        desktop::install_scene_edge(&mut app, handle.clone());
+    }
     if configuration.is_some() {
         app = app
             .keep_running()

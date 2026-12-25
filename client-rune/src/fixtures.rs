@@ -374,6 +374,15 @@ pub fn settings(s: &mut State) {
         // On a phone, the page rather than the settings list.
         ed(s, "settings-mobile-reading", "on");
     }
+    // GENMUBOT_SCENE_EDGE=1: the desktop usage bar, which this scene's live window (no --snap)
+    // then shows at the screen's edge, with sample limits and a report unless the page above
+    // brought its own limits.
+    if std::env::var_os("GENMUBOT_SCENE_EDGE").is_some() {
+        if !s.panel_cache.contains_key(crate::model::USAGE_LIMITS) {
+            sample_usage(s);
+        }
+        s.usage_edge = true;
+    }
     // GENMUBOT_SCENE_PROVIDER=codex|openrouter|…, to show that provider's settings; on a
     // phone it also opens the page past the settings list, and an empty one shows its list.
     if let Ok(provider) = std::env::var("GENMUBOT_SCENE_PROVIDER") {
