@@ -426,13 +426,16 @@ impl Api {
             code: None,
             status,
         };
-        let unreadable = || {
-            refusal(if success && mutation {
+        // A gateway that lost the server's answer (502, 504, a relay's 52x) says nothing about
+        // the change itself.
+        let unsaid = || {
+            if mutation && (success || matches!(status, 502 | 504 | 520..=524)) {
                 Self::unconfirmed()
             } else {
                 Self::unexplained(status)
-            })
+            }
         };
+        let unreadable = || refusal(unsaid());
         let text = String::from_utf8(response.body).map_err(|_| unreadable())?;
         let mut body: Value = match serde_json::from_str(&text) {
             Ok(body) => body,
@@ -455,7 +458,7 @@ impl Api {
                 })
                 .map(str::to_string);
             return Err(Refusal {
-                said: said.unwrap_or_else(|| Self::unexplained(status)),
+                said: said.unwrap_or_else(unsaid),
                 code: body["code"].as_str().map(str::to_owned),
                 status,
             });

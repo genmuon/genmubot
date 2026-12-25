@@ -1899,7 +1899,14 @@ fn failure(s: &State, k: &Kit, id: &str, error: &str) -> El {
         ),
     ];
     // A line of the widget's code says nothing to its reader; the Bot gets it.
-    let words = if error.contains("widget.js:") {
+    let words = if [
+        "widget.js:",
+        "The widget took over ",
+        "The code took too long to start",
+    ]
+    .iter()
+    .any(|code| error.contains(code))
+    {
         tr("挂件出错了")
     } else {
         error.to_owned()

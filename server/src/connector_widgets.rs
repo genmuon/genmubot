@@ -973,8 +973,18 @@ pub async fn notion_delete(State(a): State<App>, Json(at): Json<PageAt>) -> ApiR
 const READ_FAILED: &str = "没能读取内容。";
 const WRITE_FAILED: &str = "没能完成这次操作。";
 
+/// A change whose answer was lost: it may have been made.
+fn maybe_made() -> ApiError {
+    ApiError(
+        StatusCode::BAD_GATEWAY,
+        "没收到结果，可能已经生效。先看看有没有变化，再决定要不要重试。".into(),
+    )
+}
+
 fn status_error(status: u64, write: bool) -> ApiError {
     match status {
+        // A gateway that lost the answer.
+        502 | 504 if write => maybe_made(),
         401 => ApiError(
             StatusCode::UNAUTHORIZED,
             "连接授权已过期，请重新连接这个应用。".into(),
@@ -1001,9 +1011,9 @@ fn status_error(status: u64, write: bool) -> ApiError {
 fn refused_reply(status: u64, data: &Value, write: bool) -> ApiError {
     let reason = data["error"]["errors"][0]["reason"].as_str();
     match reason.filter(|_| status == 403) {
-        Some("rateLimitExceeded" | "userRateLimitExceeded" | "quotaExceeded") => {
-            status_error(429, write)
-        }
+        Some(
+            "rateLimitExceeded" | "userRateLimitExceeded" | "quotaExceeded" | "dailyLimitExceeded",
+        ) => status_error(429, write),
         Some(reason) if write && reason != "insufficientPermissions" => {
             ApiError(StatusCode::FORBIDDEN, "你没有修改这项内容的权限。".into())
         }
@@ -1050,11 +1060,14 @@ pub(crate) fn connector_error(error: String) -> ApiError {
 /// [`connector_error`] of a change. It may have been made when only its answer was lost, so the
 /// owner is not told to try again.
 pub(crate) fn change_error(error: String) -> ApiError {
-    if connectors::unreachable(&error) && !error.starts_with("Could not reach ") {
-        return ApiError(
-            StatusCode::BAD_GATEWAY,
-            "没收到结果，可能已经生效。先看看有没有变化，再决定要不要重试。".into(),
+    let lost = connectors::unreachable(&error) && !error.starts_with("Could not reach ")
+        || error.ends_with(" returned an unreadable answer")
+        || matches!(
+            answered_http_status(&error.to_ascii_lowercase()),
+            Some(502 | 504)
         );
+    if lost {
+        return maybe_made();
     }
     connector_error(error)
 }
@@ -1303,9 +1316,18 @@ mod tests {
             assert_eq!(connector_error(offline.into()).0, StatusCode::BAD_GATEWAY);
         }
         // A change whose answer was lost may have been made; one never sent was not.
-        assert!(change_error("Notion did not answer".into())
-            .1
-            .contains("可能已经生效"));
+        for lost in [
+            "Notion did not answer",
+            "Notion returned an unreadable answer",
+            "Notion answered HTTP 504",
+        ] {
+            assert!(
+                change_error(lost.into()).1.contains("可能已经生效"),
+                "{lost}"
+            );
+        }
+        assert!(status_error(502, true).1.contains("可能已经生效"));
+        assert!(status_error(502, false).1.contains("稍后重试"));
         assert!(change_error("Could not reach the token endpoint".into())
             .1
             .contains("连不上"));

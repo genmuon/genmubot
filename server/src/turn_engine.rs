@@ -1789,7 +1789,7 @@ pub(crate) fn done_so_far_for(seen: &[Value], reason: &str) -> Result<Option<Str
         "另一个引擎做到一半额度用完了。"
     };
     Ok((!done.is_empty()).then(|| {
-        format!("{lead}下面先列工具操作及实际结果，再列最近的文字进展（从新到旧）。成功的操作不要再做一遍，尤其是发送、创建、付款。失败不代表没有副作用，重试前先核实外部状态；只从未完成且已核实的部分接着做：\n<done_so_far>\n{done}</done_so_far>")
+        format!("{lead}下面先列工具操作及实际结果，再列最近的文字进展（从新到旧）。成功的操作不要再做一遍，尤其是发送、创建、付款。失败不代表没有副作用，重试前先核实外部状态；被拒绝的操作不要再做，也不要绕过；只从未完成且已核实的部分接着做：\n<done_so_far>\n{done}</done_so_far>")
     }))
 }
 /// The scheduler and the workspace lock must agree on which conversations can run together.

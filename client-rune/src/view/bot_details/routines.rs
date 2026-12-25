@@ -389,7 +389,7 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
             }
             error => format!(
                 "{warning}\u{2003}{}",
-                genmubot_client_core::i18n::t_server(error)
+                crate::presentation::routine_reason(error)
             ),
         };
         card = card.child(

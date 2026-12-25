@@ -372,6 +372,33 @@ fn a_dropped_mutation_response_is_not_replayed() {
 }
 
 #[test]
+fn a_change_whose_answer_a_gateway_lost_may_have_been_made() {
+    let told = |status: &str, change: bool| {
+        let listener = listener();
+        let port = listener.local_addr().unwrap().port();
+        let owner = Owner::new(port);
+        let captured = serve_once(listener, response(status, "", "<html>relay</html>"));
+        let mut api = owner.api(port);
+        api.csrf = "fixture-token".into();
+        let error = if change {
+            api.post("/bots", json!({"name": "fixture"})).unwrap_err()
+        } else {
+            api.get("/bots").unwrap_err()
+        };
+        captured.recv_timeout(Duration::from_secs(3)).unwrap();
+        error
+    };
+    assert_ne!(
+        told("504 Gateway Timeout", true),
+        told("400 Bad Request", true)
+    );
+    assert_eq!(
+        told("504 Gateway Timeout", false),
+        told("400 Bad Request", true)
+    );
+}
+
+#[test]
 fn html_without_the_backend_sandbox_is_rejected() {
     for headers in [
         "Content-Type: text/html; charset=utf-8\r\n",

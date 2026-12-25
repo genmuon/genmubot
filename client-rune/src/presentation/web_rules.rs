@@ -930,6 +930,34 @@ fn status_for_plain_cause(vendor: bool, status: Option<u16>) -> Option<u16> {
     status.filter(|&code| vendor || matches!(code, 401 | 402 | 403 | 413 | 429 | 500..=599))
 }
 
+fn has_han(text: &str) -> bool {
+    text.chars()
+        .any(|ch| ('\u{4E00}'..='\u{9FFF}').contains(&ch))
+}
+
+/// Why a routine's run failed, in the reader's words: the server's own sentence, or the cause
+/// behind an engine's.
+pub fn routine_reason(text: &str) -> String {
+    let shown = genmubot_client_core::i18n::t_server(text);
+    if shown != text || has_han(text) {
+        return shown;
+    }
+    let cause = plain_cause(text, false, None);
+    if cause.is_empty() { shown } else { cause }
+}
+
+/// The server's sentence. One that carries a reason (a routine's) is translated around it, so the
+/// reason is put in the reader's words first.
+fn server_sentence(text: &str) -> String {
+    let text = match text.split_once("原因：") {
+        Some((head, reason)) if !head.is_empty() => {
+            &format!("{head}原因：{}", routine_reason(reason))
+        }
+        _ => text,
+    };
+    genmubot_client_core::i18n::t_server(text)
+}
+
 fn failure_reason(entry: &Value, vendor: bool, foreign: &mut Vec<String>) -> (String, Option<u16>) {
     let value = envelope_or_null(&entry["event"]["data"]);
     if value["type"] == "result" {
@@ -1009,14 +1037,11 @@ fn failure_reason(entry: &Value, vendor: bool, foreign: &mut Vec<String>) -> (St
         .chars()
         .take(300)
         .collect();
-    let shown = genmubot_client_core::i18n::t_server(&first);
+    let shown = server_sentence(&first);
     // The server writes its own lines in Chinese, and the dictionary translates the ones it
     // knows. Anything else is an engine's or a CLI's own words: details, not the reason.
     // Known limit: a foreign line that quotes Chinese, such as a path, still reads as a reason.
-    let chinese = first
-        .chars()
-        .any(|ch| ('\u{4E00}'..='\u{9FFF}').contains(&ch));
-    if shown == first && !first.is_empty() && !chinese {
+    if shown == first && !first.is_empty() && !has_han(&first) {
         if !foreign.contains(&first) {
             foreign.push(first);
         }

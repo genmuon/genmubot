@@ -587,6 +587,8 @@ mod tests {
             (Some("short"), "Microsoft 没有给出长期登录"),
             (Some("refused"), MICROSOFT_REFUSED),
             (Some("no-smtp"), "没有开放 SMTP 发信"),
+            (Some("wrong"), "没有接受这次登录"),
+            (Some("asked"), "没有接受这次登录"),
             (None, "Microsoft 那边没有同意这次登录"),
         ] {
             let (_, state) = f.begin();

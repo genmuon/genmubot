@@ -402,7 +402,11 @@ pub(super) async fn check(
     match outgoing {
         Ok(true) => {}
         Ok(false) => return Err(UNREACHABLE.into()),
-        Err(e) if e.to_string().contains("authentication") || e.is_permanent() => {
+        Err(e)
+            if compose::sign_in_refused(&e)
+                || e.to_string().contains("authentication")
+                || e.is_permanent() =>
+        {
             return Err(outgoing_refused(&acct, &e));
         }
         Err(_) => return Err(UNREACHABLE.into()),

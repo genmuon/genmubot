@@ -1210,6 +1210,43 @@ fn a_step_that_failed_does_not_fail_a_run_that_carries_on() {
 }
 
 #[test]
+#[ignore = "switches the whole process's language; run alone: cargo test --lib localization_tests -- --ignored --test-threads=1"]
+fn localization_tests_a_routines_reason_is_in_the_readers_words() {
+    let reason = "这个模型还没有登录，或登录已经失效";
+    let note = |reason: &str| {
+        let said = format!("定时任务「Digest」执行失败。原因：{reason}");
+        bubbles(
+            &[
+                prompt(1, "t", "Digest"),
+                event(2, "t", "failed", json!({"message": said})),
+            ],
+            &[],
+        )
+        .into_iter()
+        .find(|row| row["failed"] == true)
+        .unwrap()["end_note"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    for lang in ["en", "de", "zh"] {
+        genmubot_client_core::i18n::set_language(lang);
+        for said in [reason, "Cannot launch codex; install it first"] {
+            let (note, told) = (note(said), routine_reason(said));
+            assert_ne!(told, "Cannot launch codex; install it first");
+            assert!(
+                note.contains(&told) && note.contains("Digest"),
+                "{lang}: {note}"
+            );
+            let han = note
+                .chars()
+                .any(|ch| ('\u{4E00}'..='\u{9FFF}').contains(&ch));
+            assert_eq!(han, lang == "zh", "{note}");
+        }
+    }
+}
+
+#[test]
 fn foreign_failure_text_moves_to_detail_and_server_lines_stay_reasons() {
     let unfinished = t("执行没有完成", &[]);
     let reply = |entries: &[Value]| {
