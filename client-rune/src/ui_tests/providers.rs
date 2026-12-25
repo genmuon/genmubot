@@ -1044,13 +1044,37 @@ fn a_single_question_option_answers_immediately_with_the_displayed_hash() {
 }
 
 #[test]
+fn an_answer_of_ones_own_is_written_under_the_choices_and_sent_from_its_row() {
+    let mut s = state();
+    s.messages = vec![
+        json!({"id":"q-entry","role":"question","text":"","action":{"id":"q","payload_hash":"shown","status":"pending","request":{"body":{"questions":[{"question":"使用哪种语言？","options":["中文","English"],"multiple":false}]}}}}),
+    ];
+    let mut rt = runtime(s, (1120.0, 780.0));
+    // The row is there without opening anything, as wide and as tall as an answer's; the key
+    // that sends waits for words.
+    let [x, _, w, h] = rt.presented("question-option-q-0-0").unwrap().0;
+    let own = rt.presented("question-answer-q-0").unwrap().0;
+    assert_eq!([own[0], own[2], own[3]], [x, w, h]);
+    assert!(rt.no("answer-submit-q"));
+    // Its pen is part of the field.
+    rt.pointer_down(own[0] + 20.0, own[1] + own[3] / 2.0);
+    rt.pointer_up(own[0] + 20.0, own[1] + own[3] / 2.0);
+    rt.frame(0.0);
+    rt.paste("日本語");
+    rt.tap_key("answer-submit-q");
+    assert!(
+        matches!(last_act(&rt), Some(Action::Answer{answer,skip:false,..}) if answer=="日本語")
+    );
+}
+
+#[test]
 fn an_open_question_can_be_answered_in_place_without_an_extra_step() {
     let mut s = state();
     s.messages = vec![
         json!({"id":"q-entry","role":"question","text":"","action":{"id":"q","payload_hash":"shown","status":"pending","request":{"body":{"questions":[{"question":"Who is the brief for?"}]}}}}),
     ];
     let mut rt = runtime(s, (390.0, 800.0));
-    assert!(rt.no("question-direct-q-0") && rt.has("question-answer-q-0"));
+    assert!(rt.has("question-answer-q-0"));
     let send = rt.presented("answer-submit-q").unwrap().0;
     rt.tap_key("question-answer-q-0");
     key_press(&mut rt, Key::Enter);
@@ -1077,11 +1101,10 @@ fn multiple_questions_keep_order_and_combine_selections_with_typed_answers() {
     rt.clicks(&["question-option-q-0-0", "question-option-q-0-1"]);
     assert!(rt.state.actions.is_empty() && rt.no("answer-submit-q"));
     // Enter in a typed answer to an earlier question moves on instead of sending them all.
-    rt.clicks(&["question-direct-q-0", "question-answer-q-0"]);
+    rt.tap_key("question-answer-q-0");
     key_press(&mut rt, Key::Enter);
     assert!(rt.state.actions.is_empty() && rt.no("question-choices-q-0"));
     assert!(rt.has("question-back-q"));
-    assert!(rt.no("question-direct-q-1"));
     rt.tap_key("question-answer-q-1");
     key_press(&mut rt, Key::Enter);
     assert!(

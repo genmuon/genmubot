@@ -5,7 +5,12 @@ use super::*;
 type Handler = std::rc::Rc<dyn Fn(&mut State)>;
 
 /// The raised key an answer's number stands on, as tall as the answer's first line.
-const NUMBER_KEY: f32 = 20.0;
+pub(super) const NUMBER_KEY: f32 = 22.0;
+/// An answer on a key of its own (`apart`): its least height, the room at its sides and the gap
+/// after its number. A row the caller adds to the list takes the same.
+pub(super) const ANSWER_ROW: f32 = 44.0;
+pub(super) const ANSWER_SIDE: f32 = 14.0;
+pub(super) const ANSWER_GAP: f32 = 10.0;
 
 pub struct Choice {
     key: String,
@@ -162,7 +167,12 @@ impl ChoiceGroup {
             let selected = choice.selected;
             let disabled = self.disabled || choice.disabled;
             let label_text = text(choice.label.clone())
-                .font(font(k, 13.0, 500.0))
+                // An answer is read as the reply around it is, on a line as tall as its number.
+                .font(if apart {
+                    font(k, 15.0, 400.0).lh(crate::theme::line(k, NUMBER_KEY))
+                } else {
+                    font(k, 13.0, 500.0)
+                })
                 .color(if selected {
                     k.c.text_accent
                 } else {
@@ -180,7 +190,7 @@ impl ChoiceGroup {
                 // The number's key is the tick box of a multiple choice as well. Chosen, its face
                 // takes the theme's colour and the figure the ink that reads on it.
                 let number = text((index + 1).to_string())
-                    .font(crate::theme::tnum(font(k, 12.0, 600.0)))
+                    .font(crate::theme::tnum(font(k, 13.0, 600.0)))
                     .color(if selected {
                         k.c.submit_fg
                     } else {
@@ -188,13 +198,12 @@ impl ChoiceGroup {
                     });
                 let number = crate::theme::mark_tile_lit(k, NUMBER_KEY, number, selected);
                 row()
-                    .gap(8.0)
+                    .gap(ANSWER_GAP)
                     .items_start()
                     .min_w(0.0)
                     .shrink()
                     .child(number)
-                    // Centres the first line on the key.
-                    .child(label_text.pt(1.0))
+                    .child(label_text)
             } else {
                 label_text
             };
@@ -208,23 +217,17 @@ impl ChoiceGroup {
                 .focus_selected(selected)
                 .disabled(disabled)
                 .min_w(if fit_row { 44.0 } else { 0.0 })
-                .min_h(if apart { 36.0 } else { 32.0 })
+                .min_h(if apart { ANSWER_ROW } else { 32.0 })
                 .px(if fit_row {
                     7.0
                 } else if columns {
                     4.0
                 } else if apart {
-                    12.0
+                    ANSWER_SIDE
                 } else {
                     10.0
                 })
-                .py(if numbered {
-                    8.0
-                } else if apart {
-                    10.0
-                } else {
-                    4.0
-                })
+                .py(if apart { 11.0 } else { 4.0 })
                 .justify_center()
                 .focus_halo(k, option_corner)
                 .child({
