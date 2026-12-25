@@ -414,17 +414,17 @@ fn a_pr_row_says_the_one_most_pressing_thing_about_it() {
     );
     assert_eq!(
         stands(&["开放中", "检查通过", "待审阅"]),
-        json!(["待审阅", "success"])
+        json!(["待审阅", ""])
     );
     // Good news does not hide that the PR still cannot be merged.
     assert_eq!(
         stands(&["开放中", "检查通过", "审阅通过", "合并受限"]),
-        json!(["合并受限", "success"])
+        json!(["合并受限", ""])
     );
     // What nobody reported is not worth a word.
     assert_eq!(
         stands(&["开放中", "检查未报告", "审阅未报告"]),
-        json!(["开放中", "success"])
+        json!(["开放中", ""])
     );
     assert_eq!(stands(&["草稿", "检查通过"]), json!(["草稿", ""]));
     assert_eq!(stands(&["草稿", "检查失败"]), json!(["检查失败", "danger"]));
@@ -502,7 +502,7 @@ fn pr_row_appends_tracked_bot_note_when_bot_is_on_duty() {
         ]
     });
     let row = pull_row("org/app", false, &following).unwrap();
-    assert_eq!(row["p"]["notes"][2], json!(["DevBot 跟进中", "iris"]));
+    assert_eq!(row["p"]["notes"][2], json!(["DevBot 跟进中", ""]));
 
     let passive = json!({
         "number": 13,
@@ -513,7 +513,7 @@ fn pr_row_appends_tracked_bot_note_when_bot_is_on_duty() {
         ]
     });
     let row = pull_row("org/app", false, &passive).unwrap();
-    assert_eq!(row["p"]["notes"][2], json!(["DocBot", "iris"]));
+    assert_eq!(row["p"]["notes"][2], json!(["DocBot", ""]));
 }
 
 #[test]

@@ -332,7 +332,7 @@ pub(super) fn team_mark(item: &Value, k: &Kit) -> Option<El> {
 
 pub(super) fn team_icon(kind: &str, k: &Kit) -> Option<El> {
     team(kind).then(|| {
-        rune::icon(&super::panels::icons::USERS_GROUP, 13.0)
+        rune::icon(&super::panels::icons::USERS_GROUP, 14.0)
             .color(k.c.icon_base)
             .role("img")
             .label(tr("团队连接器"))
@@ -1473,18 +1473,15 @@ fn synced_footer(s: &State, k: &Kit, kind: &str) -> Option<El> {
     }
     let ts = s.connector_widgets.synced_at[app_i][idx].as_deref()?;
     Some(
-        row()
-            .key(format!("connector-synced-{kind}"))
-            .w_full()
-            .justify_end()
-            .px(4.0)
-            .child(card::label(
-                k,
-                t("更新于 {0}", &[ts]),
-                12.0,
-                400.0,
-                k.c.text_faint,
-            )),
+        row().w_full().justify_end().child(
+            row()
+                .key(format!("connector-synced-{kind}"))
+                .px(8.0)
+                .py(2.0)
+                .radius(radius::PILL)
+                .fill(theme::tint(k))
+                .child(card::label(k, ts.to_owned(), 12.0, 400.0, k.c.text_muted)),
+        ),
     )
 }
 
@@ -1790,10 +1787,8 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
         return Some(list.raw(body, row_width, h));
     }
     let picked = chosen(s, kind, &names);
-    let count = t(
-        "仓库 {0}/{1}",
-        &[&picked.len().to_string(), &LIMIT.to_string()],
-    );
+    let repo_label = tr("仓库");
+    let picked_count = picked.len().to_string();
     let face = font(k, 12.0, 500.0);
     let shown = s
         .repositories
@@ -1853,8 +1848,19 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
             card::h(8.0)
                 .key("github-repos-count")
                 .px(8.0)
-                .child(text(count).font(face).color(k.c.text_muted).max_lines(1))
-                .child(el().grow(1.0).h(1.0).fill(theme::separator(k))),
+                .child(
+                    text(repo_label)
+                        .font(face)
+                        .color(k.c.text_muted)
+                        .max_lines(1),
+                )
+                .child(el().grow(1.0).h(1.0).fill(theme::separator(k)))
+                .child(
+                    text(picked_count)
+                        .font(theme::tnum(face))
+                        .color(k.c.text_muted)
+                        .max_lines(1),
+                ),
             row_width,
             20.0,
         );
@@ -2709,8 +2715,8 @@ fn pull_row_in_year(repo: &str, private: bool, pr: &Value, current_year: i32) ->
         (Mark::Merged | Mark::Closed, _) => (state, ""),
         (_, Some((at, label))) if at < WRONG => (label, "danger"),
         (Mark::Draft, _) => (state, ""),
-        (_, Some((_, label))) => (label, "success"),
-        _ => (state, "success"),
+        (_, Some((_, label))) => (label, ""),
+        _ => (state, ""),
     };
     let mut row = row_of(
         pr["subject"].as_str().unwrap_or(""),
@@ -2730,7 +2736,7 @@ fn pull_row_in_year(repo: &str, private: bool, pr: &Value, current_year: i32) ->
             (false, true) => t("{0} 跟进中", &[bot_name]),
             (false, false) => bot_name.to_owned(),
         };
-        notes.push(json!([tag, "iris"]));
+        notes.push(json!([tag, ""]));
     }
     row["p"]["notes"] = Value::Array(notes);
     // Pressed, the row opens the PR's card; quoted into the chat it keeps its address.

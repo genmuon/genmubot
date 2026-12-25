@@ -138,6 +138,103 @@ fn scenes() -> Vec<Scene> {
     for provider in ["claude", "codex", "openai", "openrouter"] {
         page("providers", Some(provider));
     }
+    out.push((
+        "calendar-card:detail".into(),
+        Box::new(|s| {
+            fixtures::chat(s);
+            let event = serde_json::json!({
+                "id": "evt-phone-1",
+                "calendar_id": "primary",
+                "title": "Design Review",
+                "start": "2026-04-10T10:00:00Z",
+                "end": "2026-04-10T11:00:00Z",
+                "all_day": false,
+                "place": "Room 3B",
+                "url": "https://calendar.google.com/event?eid=evt-phone-1",
+                "meeting_url": "https://meet.google.com/abc-defg-hij",
+                "organizer": "Alice",
+                "self_status": "needsAction",
+                "description": "Agenda and rollout checklist.",
+                "attendees": [
+                    {"name": "Alice", "email": "alice@example.com", "status": "accepted", "self": false},
+                    {"name": "Bob", "email": "bob@example.com", "status": "tentative", "self": false},
+                    {"name": "Carol", "email": "carol@example.com", "status": "declined", "self": false},
+                    {"name": "Me", "email": "me@example.com", "status": "needsAction", "self": true}
+                ]
+            });
+            crate::view::connector_widget::calendar::open(s, "calendar", &event);
+        }),
+    ));
+    out.push((
+        "calendar-card:create".into(),
+        Box::new(|s| {
+            fixtures::chat(s);
+            crate::view::connector_widget::calendar::create(s, "calendar");
+        }),
+    ));
+    out.push((
+        "pull-card:files".into(),
+        Box::new(|s| {
+            use crate::view::connector_widget::pull::{
+                PullTab, active_paths_for_test, show_tab_for_test,
+            };
+            fixtures::pull_card(s);
+            show_tab_for_test(s, PullTab::Files);
+            if let Some((detail_path, files_path)) = active_paths_for_test(s) {
+                if let Some(detail) = s.panel_cache.get_mut(&detail_path) {
+                    detail["review_threads"] = serde_json::json!([{
+                        "id": "th-1",
+                        "path": "client-rune/src/view/connector_widget/pull.rs",
+                        "line": 42,
+                        "resolved": false,
+                        "comments": [{"id": 101, "author": "alice", "body": "Check narrow width."}]
+                    }]);
+                }
+                s.panel_cache.insert(
+                    files_path,
+                    serde_json::json!({
+                        "files": [
+                            {
+                                "path": "client-rune/src/view/connector_widget/pull.rs",
+                                "status": "modified",
+                                "additions": 18,
+                                "deletions": 9,
+                                "patch": "@@ -40,3 +40,4 @@\n context\n-old\n+new\n+more"
+                            },
+                            {
+                                "path": "client-rune/src/phone_language_tests.rs",
+                                "status": "added",
+                                "additions": 24,
+                                "deletions": 0,
+                                "patch": "@@ -0,0 +1,2 @@\n+line 1\n+line 2"
+                            }
+                        ],
+                        "truncated": true,
+                        "has_more": false
+                    }),
+                );
+            }
+        }),
+    ));
+    out.push((
+        "pull-card:checks".into(),
+        Box::new(|s| {
+            use crate::view::connector_widget::pull::{
+                PullTab, active_paths_for_test, show_tab_for_test,
+            };
+            fixtures::pull_card(s);
+            show_tab_for_test(s, PullTab::Checks);
+            if let Some((detail_path, _)) = active_paths_for_test(s)
+                && let Some(detail) = s.panel_cache.get_mut(&detail_path)
+            {
+                detail["checks"] = serde_json::json!([
+                    {"name": "ci / clippy", "status": "failed", "url": "https://github.com/genmuon/genmubot/runs/1"},
+                    {"name": "ci / test", "status": "passed", "url": "https://github.com/genmuon/genmubot/runs/2"},
+                    {"name": "ci / package", "status": "running"}
+                ]);
+            }
+        }),
+    ));
     out
 }
 
@@ -288,6 +385,9 @@ fn localization_tests_phone_pages_keep_their_words_in_every_language() {
                 while let Some(scene) =
                     scenes.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
                 {
+                    if scene.0.starts_with("calendar-card:") || scene.0.starts_with("pull-card:") {
+                        found.extend(faults(scene, lang, &phrases, (375., 2000., 100.), false));
+                    }
                     found.extend(faults(scene, lang, &phrases, (360., 2000., 115.), false));
                     found.extend(faults(scene, lang, &phrases, (320., 700., 130.), true));
                 }

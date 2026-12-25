@@ -7,8 +7,22 @@ const BAR: f32 = 48.0;
 /// The room either side of what is read, the same in the preview page: the cards' old 16 and
 /// one character of the 15pt body more.
 pub(super) const SIDE: f32 = 31.0;
+const NARROW_SIDE: f32 = 12.0;
+const NARROW_VIEWPORT_MAX: f32 = 480.0;
 pub(super) const TOP: f32 = 20.0;
 const BOTTOM: f32 = 32.0;
+
+thread_local! {
+    static NARROW_VIEWPORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn side_padding() -> f32 {
+    if NARROW_VIEWPORT.with(std::cell::Cell::get) {
+        NARROW_SIDE
+    } else {
+        SIDE
+    }
+}
 
 /// The bar's row: keys go in it after [`title`].
 pub(super) fn bar(key: &str) -> El {
@@ -23,6 +37,8 @@ pub(super) fn bar(key: &str) -> El {
 }
 
 pub(super) fn title(s: &State, k: &Kit, key: &str, name: String) -> El {
+    let viewport = super::island_dock::window_width(s);
+    NARROW_VIEWPORT.with(|narrow| narrow.set(viewport > 0.0 && viewport < NARROW_VIEWPORT_MAX));
     text(name)
         .key(key)
         .role("heading")
@@ -38,14 +54,24 @@ pub(super) fn head(k: &Kit, bar: El) -> El {
     col().w_full().child(bar).child(crate::theme::hairline(k))
 }
 
-/// Words across the card's width, [`SIDE`] from its edges.
+/// Words across the card's width, [`SIDE`] from its edges (12pt on narrow viewports).
 pub(super) fn column(words: El) -> El {
-    col().w_full().px(SIDE).pt(TOP).pb(BOTTOM).child(words)
+    col()
+        .w_full()
+        .px(side_padding())
+        .pt(TOP)
+        .pb(BOTTOM)
+        .child(words)
 }
 
-/// A picture or a table runs the card's whole width, [`SIDE`] from its edges.
+/// A picture or a table runs the card's whole width, [`SIDE`] from its edges (12pt on narrow viewports).
 pub(super) fn bleed(words: El) -> El {
-    col().w_full().px(SIDE).pt(TOP).pb(SIDE).child(words)
+    col()
+        .w_full()
+        .px(side_padding())
+        .pt(TOP)
+        .pb(SIDE)
+        .child(words)
 }
 
 pub(super) fn fact(k: &Kit, label: &str, value: El) -> El {

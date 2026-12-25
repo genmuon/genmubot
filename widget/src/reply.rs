@@ -15,7 +15,9 @@ const SHOWN: &[&str] = &[
     "card", "text", "rows", "row", "pairs", "steps", "badge", "icon", "stat", "stack", "columns",
     "spread", "grid", "spacer", "bars", "line", "ring", "progress", "empty", "diff", "draw",
 ];
-const FIELDS: &[&str] = &["slider", "check", "toggle", "input", "filter", "details"];
+const FIELDS: &[&str] = &[
+    "slider", "check", "toggle", "input", "filter", "select", "details",
+];
 const TONES: &[&str] = &[
     "accent", "success", "warning", "danger", "info", "muted", "iris", "strong",
 ];
@@ -404,12 +406,16 @@ fn md_part(node: &Value, out: &mut Vec<String>, choices: bool) {
                 p["max"].as_f64().unwrap_or(100.0)
             ));
         }
-        "slider" | "input" | "filter" => {
+        "slider" | "input" | "filter" | "select" => {
             let lbl = s("label")
                 .or_else(|| s("placeholder"))
                 .or_else(|| s("key"))
                 .unwrap_or_default();
-            out.push(format!("{lbl}: {}", words(&p["value"])));
+            let shown = list(&p["options"])
+                .iter()
+                .find(|o| o["value"] == p["value"])
+                .map_or(&p["value"], |o| &o["label"]);
+            out.push(format!("{lbl}: {}", words(shown)));
         }
         "link" => {
             let url = s("url").unwrap_or_default();
@@ -1078,6 +1084,28 @@ pub fn field_key(key: &Value) -> bool {
     })
 }
 
+/// A select's option as its value and the words shown for it; either may stand for both.
+fn choice(option: &Value) -> Option<(String, String)> {
+    let (value, label) = match option {
+        Value::Object(o) => (
+            o.get("value").map_or(String::new(), words),
+            o.get("label").map_or(String::new(), words),
+        ),
+        plain => (words(plain), String::new()),
+    };
+    let label = decolor(if label.is_empty() {
+        value.clone()
+    } else {
+        label
+    });
+    let value = if value.is_empty() {
+        label.clone()
+    } else {
+        value
+    };
+    (!value.is_empty() && value.len() <= 128 && label.len() <= 128).then_some((value, label))
+}
+
 fn control(kind: &str, p: &mut Map<String, Value>) -> bool {
     let get = |k: &str| p.get(k).unwrap_or(&Value::Null);
     if kind == "button" {
@@ -1133,6 +1161,27 @@ fn control(kind: &str, p: &mut Map<String, Value>) -> bool {
                 options[0].clone()
             }
         }
+        "select" => {
+            let Some(options) = list(get("options"))
+                .iter()
+                .map(choice)
+                .collect::<Option<Vec<_>>>()
+                .filter(|o| (1..=64).contains(&o.len()))
+            else {
+                return false;
+            };
+            let chosen = words(value);
+            let chosen = options
+                .iter()
+                .find(|(v, l)| *v == chosen || *l == chosen)
+                .map_or_else(|| options[0].0.clone(), |(v, _)| v.clone());
+            let options = options
+                .into_iter()
+                .map(|(value, label)| json!({"value": value, "label": label}))
+                .collect();
+            p.insert("options".into(), options);
+            Value::String(chosen)
+        }
         "input" => {
             let text = words(value);
             if !matches!(
@@ -1168,6 +1217,7 @@ fn fields(node: &Value, edits: &Value, values: &mut Map<String, Value>) -> bool 
                     || (p["kind"] == "number" && edit.is_number())
             }
             "filter" => list(&p["items"]).contains(edit),
+            "select" => list(&p["options"]).iter().any(|o| o["value"] == *edit),
             "slider" => false,
             _ => edit.is_boolean(),
         };
@@ -1610,6 +1660,30 @@ mod tests {
             markdown(&resolve(&card, Some(&stale), false)),
             markdown(&resolve(&card, None, false))
         );
+    }
+
+    #[test]
+    fn a_select_keeps_its_options_and_shows_the_parts_of_its_choice() {
+        let card = json!([
+            {"t":"select","p":{"key":"plan","label":"Plan","value":"a","options":[
+                {"value":"a","label":"Basic"},{"value":"b","label":"Pro"},"Team",12]}},
+            {"t":"text","p":{"value":"$10","when":{"field":"plan","eq":"a"}}},
+            {"t":"text","p":{"value":"$20","when":{"field":"plan","eq":"b"}}},
+            {"t":"text","p":{"value":"$50","when":{"field":"plan","eq":12}}},
+            {"t":"select","p":{"key":"none","options":[]}},
+            {"t":"select","p":{"key":"bad","options":[{"label":""}]}}
+        ]);
+        let card = parse(&card.to_string()).unwrap();
+        assert_eq!(
+            list(&card["c"]).len(),
+            4,
+            "a select with no choice is left out"
+        );
+        let shown = |edits: Value| markdown(&resolve(&card, Some(&edits), false));
+        assert_eq!(shown(json!({})), "Plan: Basic\n$10");
+        assert_eq!(shown(json!({"plan":"b"})), "Plan: Pro\n$20");
+        assert_eq!(shown(json!({"plan":"12"})), "Plan: 12\n$50");
+        assert_eq!(shown(json!({"plan":"gone"})), "Plan: Basic\n$10");
     }
 
     #[test]

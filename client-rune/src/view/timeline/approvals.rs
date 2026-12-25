@@ -2,7 +2,7 @@
 use super::super::{icon_key::keeps_typing, quota::PHONE};
 use super::*;
 use crate::mail_operations::{Folder, Mailbox, Scope, role_name};
-use genmubot_client_core::i18n::{t, t_server};
+use genmubot_client_core::i18n::t;
 use rune_kit::ButtonVariant;
 
 fn value<'a>(input: &'a Value, key: &str) -> &'a str {
@@ -37,33 +37,9 @@ pub(super) fn source(action: &Value, k: &Kit) -> Option<El> {
     )
 }
 
-fn admin_approval_note(action: &Value) -> Option<&'static str> {
-    match value(&action["why"], "reason") {
-        "team_custom" => Some("团队自定义连接器的每次操作都需要管理员批准。"),
-        "production_ssh" => Some("正式环境的 SSH 命令和 SFTP 上传需要管理员批准。"),
-        _ => None,
-    }
-}
-
 /// Why a write waits for this card although a Bot may be set to go ahead on its own.
-pub(super) fn why(action: &Value, k: &Kit) -> Option<El> {
-    if action["status"] != "pending" || is_ssh_import(action) {
-        return None;
-    }
-    let why = &action["why"];
-    let bot = value(why, "bot");
-    let said = match value(why, "reason") {
-        "company" => t("公司设了这个服务的写操作每次都要批准。", &[]),
-        "ask" => t("{0} 的批准方式是「每次都问」。", &[bot]),
-        "auto" => t("{0} 的批准方式是「自动」，删除和对外发送要批准。", &[bot]),
-        "team_auto" => t("{0} 的批准方式是「自动」，此写入需要批准。", &[bot]),
-        "pulls" => t(
-            "这一轮正在自动跟进 PR。只有该 PR 的评论和回复，以及对其源分支的非强制更新可以免审批。其他写入操作，包括合并，都要批准。",
-            &[],
-        ),
-        _ => t_server(admin_approval_note(action)?),
-    };
-    Some(label(said, k).key("approval-why"))
+pub(super) fn why(_action: &Value, _k: &Kit) -> Option<El> {
+    None
 }
 
 pub(in crate::view) fn connector<'a>(s: &'a State, id: &'a str) -> &'a str {
@@ -327,27 +303,38 @@ fn names_width<'a>(k: &Kit, names: impl Iterator<Item = &'a str>) -> f32 {
     names
         .map(|name| rune::text::measure(name, &[], face, None).0.ceil())
         .fold(32., f32::max)
-        .min(112.)
+        .min(crate::theme::line(k, 128.))
 }
 
-/// A name in its column, level with the first `high` points of what stands beside it.
+/// A name in its column, level with the first `high` points of what stands beside it, wrapping
+/// cleanly onto two lines when the card is too narrow for side-by-side columns.
 fn named(k: &Kit, width: f32, high: f32, name: String, beside: El) -> El {
     let name = text(name)
         .font(panels::general::label_font(k))
         .color(k.c.text_muted)
-        .wrap_anywhere();
+        .shrink()
+        .min_w(0.);
     panels::settings_line()
+        .flex_wrap()
         .items_start()
         .py(4.)
-        .gap(16.)
+        .gaps(2., crate::view::field::BETWEEN)
         .child(
             row()
-                .w(width)
+                .grow(0.001)
+                .flex_basis(width)
+                .min_w(0.)
                 .min_h(high)
                 .center_y()
-                .child(name.min_w(0.).shrink()),
+                .child(name),
         )
-        .child(beside.grow(1.).shrink().min_w(0.))
+        .child(
+            row()
+                .grow(1.)
+                .flex_basis(crate::view::field::CONTROL)
+                .min_w(0.)
+                .child(beside.grow(1.).shrink().min_w(0.)),
+        )
 }
 
 fn fact(k: &Kit, width: f32, fact: Fact) -> El {
@@ -416,19 +403,27 @@ fn fact(k: &Kit, width: f32, fact: Fact) -> El {
                     }))
             });
             let said = !one.words.is_empty();
-            let side = side.map(|side| {
-                if PHONE || !said {
-                    side.w_full()
-                } else {
-                    side.w(more)
-                }
-            });
-            let line = if PHONE { col() } else { row().gap(16.) };
-            line.w_full()
+            if !said {
+                return col()
+                    .w_full()
+                    .min_w(0.)
+                    .items_start()
+                    .children(side.map(|side| side.w_full()));
+            }
+            row()
+                .w_full()
                 .min_w(0.)
+                .gaps(4., 16.)
+                .flex_wrap()
                 .items_start()
-                .children(said.then(|| words(one.words).grow(1.).shrink().min_w(0.)))
-                .children(side)
+                .child(
+                    words(one.words)
+                        .grow(1.)
+                        .flex_basis(140.)
+                        .shrink()
+                        .min_w(0.),
+                )
+                .children(side.map(|side| side.grow(0.001).flex_basis(more).min_w(0.)))
         }))
     };
     named(k, width, 24., fact.name, beside.py(2.9))
@@ -442,7 +437,7 @@ fn facts(rows: Vec<Fact>, k: &Kit) -> El {
         .key("approval-payload")
         .w_full()
         .min_w(0.)
-        .max_h(400.)
+        .max_h(260.)
         .scroll(ScrollSpec {
             stick_bottom: false,
         });
@@ -772,6 +767,24 @@ fn changes(s: &State, action: &Value, id: &str) -> Option<Vec<Value>> {
     Some(changed)
 }
 
+fn valid_number_text(text: &str) -> bool {
+    serde_json::from_str::<Value>(text.trim())
+        .ok()
+        .is_some_and(|v| v.is_number())
+}
+
+fn first_invalid_number(s: &State, action: &Value, id: &str) -> Option<String> {
+    for (at, _, was) in leaves(action) {
+        if editable(action, &at, &was) && was.is_number() {
+            let key = format!("{}{at}", editing_key(id));
+            if !valid_number_text(&s.edit(&key).text) {
+                return Some(key);
+            }
+        }
+    }
+    None
+}
+
 /// The request's values laid out to change in place: the text and numbers in fields, a yes or no
 /// as a switch, what cannot change (too long to show, masked) as it is.
 fn editor(s: &State, action: &Value, k: &Kit) -> El {
@@ -797,22 +810,24 @@ fn editor(s: &State, action: &Value, k: &Kit) -> El {
         } else if was.is_boolean() {
             let yes = s.edit(&key).text == "true";
             let flip = key.clone();
-            crate::theme::Toggle::new(yes)
-                .label(name)
+            let toggle = crate::theme::Toggle::new(yes)
+                .label(name.clone())
+                .hide_label()
                 .disabled(disabled)
                 .on_toggle(move |s: &mut State| {
                     let yes = s.edit(&flip).text == "true";
                     *s.edit_mut(&flip) = rune::TextEdit::new(if yes { "false" } else { "true" });
                 })
                 .build(k)
-                .w_full()
-                .min_h(32.)
-                .px(10.)
+                .min_h(32.);
+            panels::settings_line()
                 .py(4.)
+                .child(crate::view::field::field(k, name, false, toggle))
                 .key(format!("approval-field-{at}"))
         } else {
             let (bind, line) = (key.clone(), key.clone());
             let edit = s.edit(&key);
+            let bad_number = was.is_number() && !valid_number_text(&edit.text);
             let area = rune_kit::TextArea::new(&edit)
                 .label(name.clone())
                 .width(None)
@@ -834,12 +849,28 @@ fn editor(s: &State, action: &Value, k: &Kit) -> El {
                 })
                 .build(k)
                 .w_full();
-            let mut well = crate::theme::well(k, area, edit.focused).px(8.);
-            if !edit.focused {
+            let mut state = crate::view::field::state(s, &key, &edit).disabled(disabled);
+            if bad_number {
+                state = state.invalid(true);
+            }
+            let mut well = crate::theme::well_state(k, area, state).px(8.);
+            if !edit.focused && !state.invalid {
                 // Paper on the tint, as a form in a reply.
                 well = well.fill(crate::theme::raised_fill(k).alpha(1.));
             }
-            named(k, width, 32., name, well).key(format!("approval-field-{at}"))
+            let control = if bad_number {
+                col()
+                    .w_full()
+                    .gap(4.)
+                    .child(well)
+                    .child(crate::view::field::field_error(k, tr("回答格式无效")))
+            } else {
+                well
+            };
+            panels::settings_line()
+                .py(4.)
+                .child(crate::view::field::field(k, name, false, control))
+                .key(format!("approval-field-{at}"))
         };
         fields.push(field);
     }
@@ -1187,14 +1218,13 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
             };
             t("Bot 想{0}", &[&friendly])
         };
+        let reason = value(&request["body"], "reason").trim();
         return rows.icon(
             k,
             &super::super::panels::icons::SHIELD_CHECK,
             heading,
-            Some(
-                label(tr("这一步超出了它现在的权限，Bot 停在这里等你回答。"), k)
-                    .key("approval-permission-wait"),
-            ),
+            (!reason.is_empty())
+                .then(|| label(reason.to_owned(), k).key("approval-permission-wait")),
         );
     }
     if let Some(card) = s.hooks.decorators().approval_card(action) {
@@ -1380,7 +1410,7 @@ fn buttons(s: &State, action: &Value, id: &str, hash: &str, standing: bool, k: &
         } else {
             "拒绝"
         }),
-        ButtonVariant::Neutral,
+        ButtonVariant::Ghost,
         disabled,
         approve_action(bot, id, hash, false),
         k,
@@ -1419,27 +1449,27 @@ fn buttons(s: &State, action: &Value, id: &str, hash: &str, standing: bool, k: &
         && request["body"]["files"].is_null();
     if letter {
         let (request, approval, payload_hash) = (request.clone(), id.to_owned(), hash.to_owned());
-        choices.push(
-            crate::theme::Button::new(tr("修改"))
-                .variant(ButtonVariant::Neutral)
-                .disabled(disabled)
-                .on_press(move |s| {
-                    if s.ready
-                        && !s.busy
-                        && let Some((island, draft)) =
-                            super::super::mail::prepare_take_letter(s, &request)
-                    {
-                        s.dispatch(Action::TakeMailApproval {
-                            id: approval.clone(),
-                            payload_hash: payload_hash.clone(),
-                            island,
-                            draft,
-                        });
-                    }
-                })
-                .build_wrapped(k)
-                .key(format!("edit-letter-{id}")),
-        );
+        choices.push(card_button(
+            format!("edit-letter-{id}"),
+            tr("修改"),
+            ButtonVariant::Neutral,
+            disabled,
+            move |s| {
+                if s.ready
+                    && !s.busy
+                    && let Some((island, draft)) =
+                        super::super::mail::prepare_take_letter(s, &request)
+                {
+                    s.dispatch(Action::TakeMailApproval {
+                        id: approval.clone(),
+                        payload_hash: payload_hash.clone(),
+                        island,
+                        draft,
+                    });
+                }
+            },
+            k,
+        ));
     } else if can_edit(s, action) {
         // Every other write changes in place on the card, then runs as changed.
         let (start, action) = (editing_key(id), action.clone());
@@ -1487,7 +1517,7 @@ fn buttons(s: &State, action: &Value, id: &str, hash: &str, standing: bool, k: &
 }
 
 fn edit_buttons(
-    s: &State,
+    _s: &State,
     action: &Value,
     id: &str,
     hash: &str,
@@ -1510,7 +1540,6 @@ fn edit_buttons(
         id.to_owned(),
         hash.to_owned(),
     );
-    let ready = changes(s, action, id).is_some();
     let action = action.clone();
     let return_key = format!("edit-{id}");
     vec![
@@ -1527,10 +1556,16 @@ fn edit_buttons(
             format!("edit-approve-{id}"),
             tr("保存并批准"),
             ButtonVariant::Submit,
-            disabled || is_expired(&action) || !ready,
+            disabled || is_expired(&action),
             move |s| {
-                let Some(changes) = changes(s, &action, &approval).filter(|_| s.ready && !s.busy)
-                else {
+                if !s.ready || s.busy {
+                    return;
+                }
+                if let Some(bad_key) = first_invalid_number(s, &action, &approval) {
+                    crate::view::field::ask_for(s, &bad_key, |s| s.edit_mut(&bad_key));
+                    return;
+                }
+                let Some(changes) = changes(s, &action, &approval) else {
                     return;
                 };
                 // Nothing changed is a plain yes, so nothing records an edit that was not made.
@@ -1607,13 +1642,13 @@ pub(super) fn rule_preview(s: &State, action: &Value, k: &Kit) -> Option<El> {
         mono: true,
         ..Default::default()
     };
-    let preview = render_detail_lines(k, [line]).pop()?;
-    if s.developer {
-        return Some(preview);
-    }
+    let preview = crate::theme::inset(k)
+        .px(10.0)
+        .py(6.0)
+        .child(render_detail_lines(k, [line]).pop()?);
     let id = action["id"].as_str().unwrap_or("permission");
     let flag = format!("approval-tech-open-{id}");
-    let open = s.edits.contains_key(&flag);
+    let open = s.developer ^ s.edits.contains_key(&flag);
     let toggle_flag = flag.clone();
     Some(
         col()

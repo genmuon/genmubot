@@ -366,7 +366,7 @@ pub(super) fn offer_reset(root: &mut Value) {
     }
     fn scan(n: &Value, field: &mut bool, reset: &mut bool) {
         match n["t"].as_str() {
-            Some("slider" | "input" | "check" | "toggle" | "filter") => *field = true,
+            Some("slider" | "input" | "select" | "check" | "toggle" | "filter") => *field = true,
             Some("button") if n["p"]["action"] == "reset" => *reset = true,
             _ => {}
         }
@@ -732,11 +732,12 @@ pub(in crate::view) fn pane(s: &State, k: &Kit, id: &str, room: f32) -> El {
         .as_ref()
         .filter(|(c, _)| c == id)
         .map(|(_, why)| {
-            text(why.clone())
-                .key("pane-status")
-                .font(font(k, 12.0, 400.0))
-                .color(k.c.text_muted)
-                .wrap_anywhere()
+            T::card(k).key("pane-status").px(10.0).py(8.0).child(
+                text(why.clone())
+                    .font(font(k, 13.0, 400.0))
+                    .color(k.c.text_muted)
+                    .wrap_anywhere(),
+            )
         });
     let view = crate::view::parts::scrollbar(
         k,
