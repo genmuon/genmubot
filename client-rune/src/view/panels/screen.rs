@@ -3144,8 +3144,43 @@ pub(super) fn page(s: &State, k: &Kit) -> El {
     }
     let control = computer["control"].as_str().unwrap_or("bot");
     let held = control == "human";
+    let remote_permissions = (crate::view::bot_details::lacks_permission(computer)
+        && computer["online"] == true)
+        .then(|| {
+            let id = computer["id"].as_str().unwrap_or_default().to_owned();
+            let missing_msg = if computer["permissions"]["accessibility"] != true {
+                tr("还差辅助功能权限")
+            } else {
+                tr("还差录屏与系统录音权限")
+            };
+            let line = row()
+                .w_full()
+                .px(10.0)
+                .py(4.0)
+                .gap(8.0)
+                .center_y()
+                .justify_end()
+                .flex_wrap()
+                .child(
+                    crate::view::muted_selectable(missing_msg, k)
+                        .wrap_anywhere()
+                        .grow(1.0)
+                        .flex_basis(BESIDE)
+                        .min_w(0.0),
+                )
+                .child(super::line_action(
+                    k,
+                    "screen-permissions",
+                    "打开系统权限",
+                    !s.ready,
+                    move |s| {
+                        ask(s, Ask::Permissions(id.clone()));
+                    },
+                ));
+            crate::theme::card(k).child(line)
+        });
     // The computer on the page and what can be done with it, on one line.
-    let mut head = row()
+    let head = row()
         .w_full()
         .gap(8.0)
         .center_y()
@@ -3154,38 +3189,27 @@ pub(super) fn page(s: &State, k: &Kit) -> El {
         .child(devices(s, k).map_or_else(
             || el().grow(1.0),
             |list| list.grow(1.0).flex_basis(BESIDE).min_w(0.0),
-        ));
-    if crate::view::bot_details::lacks_permission(computer) && computer["online"] == true {
-        let id = computer["id"].as_str().unwrap_or_default().to_owned();
-        head = head.child(super::line_action(
+        ))
+        .child(small_action(
             k,
-            "screen-permissions",
-            "打开系统权限",
-            !s.ready,
+            "screen-control",
+            match control {
+                "bot" => "由我接管",
+                "taking" => "正在停止",
+                _ => "交回 Bot",
+            },
+            !s.ready || control == "taking" || s.screen.control.is_some(),
             move |s| {
-                ask(s, Ask::Permissions(id.clone()));
+                ask(s, Ask::Control(!held));
             },
         ));
-    }
-    let head = head.child(small_action(
-        k,
-        "screen-control",
-        match control {
-            "bot" => "由我接管",
-            "taking" => "正在停止",
-            _ => "交回 Bot",
-        },
-        !s.ready || control == "taking" || s.screen.control.is_some(),
-        move |s| {
-            ask(s, Ask::Control(!held));
-        },
-    ));
     let mobile = is_mobile(s);
     let mut page = page
+        .children(remote_permissions)
         .child(head)
         .child(controls::toolbar(s, k, mobile))
         .children(controls::transfer_banner(s, k))
-        .children(here_lacks(s, k));
+        .children((!here(s, computer)).then(|| here_lacks(s, k)).flatten());
     if let Some(failed) = &s.screen.failed {
         page = page.child(failure(s, k, failed));
     }

@@ -1776,7 +1776,14 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
                     )),
             );
         }
-        return content.child(row().w_full().gap(8.0).justify_end().child(cancel_button));
+        return content.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .justify_end()
+                .child(cancel_button),
+        );
     }
     let name_needed = draft.kind.is_key() && scope.bot().is_some();
     let duplicate = name_needed
@@ -1925,20 +1932,28 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
     let view_button = (details && scope != Scope::Shared).then(|| {
         let pending = s.edits.contains_key(VIEW_TICKET);
         let detail_draft = draft.clone();
-        theme::Button::new(tr(if visible { "隐藏" } else { "查看" }))
-            .compact()
-            .variant(ButtonVariant::Ghost)
-            .disabled(!visible && disabled)
-            .loading(pending)
-            .on_press(move |s| {
+        let label = tr(if visible { "隐藏" } else { "查看" });
+        let glyph = if visible {
+            &panels::icons::EYE_OFF
+        } else {
+            &panels::icons::EYE
+        };
+        super::icon_key::icon_key(
+            "vault-view",
+            label.clone(),
+            glyph,
+            panels::HEADING_KEY,
+            k,
+            super::icon_key::Look::default().disabled((!visible && disabled) || pending),
+            move |s| {
                 if visible {
                     hide_details(s);
                 } else {
                     request_details(s, detail_target.borrowed(), &detail_draft);
                 }
-            })
-            .build(k)
-            .key("vault-view")
+            },
+        )
+        .help(label)
     });
     let delete_button = draft.existing.then(|| {
         let confirm = confirming_delete;
@@ -2145,6 +2160,7 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
         row()
             .w_full()
             .center_y()
+            .flex_wrap()
             .gap(8.0)
             .children(left_delete)
             .child(rune::el().grow(1.0))
@@ -2207,7 +2223,7 @@ fn shared_details(s: &State, k: &Kit, draft: Draft) -> El {
             "vault-edit-shared",
             tr("编辑"),
             &panels::icons::PENCIL,
-            28.0,
+            panels::HEADING_KEY,
             k,
             !Scope::Shared.may_manage(s) || (matches!(kind, Kind::Credential(_)) && !visible),
             |s| {
@@ -2939,7 +2955,7 @@ pub fn menu(s: &State, name: &str) -> Option<(crate::view::menu::Menu, &'static 
             .icon(kind.glyph())
             .disabled(disabled)
         });
-        return Some((menu, "新项目"));
+        return Some((menu, "添加"));
     }
     let selected = selected_bot(s, answer)?["id"].as_str()?;
     let menu = bot_entries(answer).fold(menu, |menu, (id, bot)| {
@@ -3050,13 +3066,7 @@ fn category_label(category: Option<Kind>, items: &[Item<'_>]) -> String {
         .iter()
         .filter(|item| category.is_none_or(|kind| item.kind == kind))
         .count();
-    let label = category.map_or("全部", |kind| {
-        if kind == Kind::Card {
-            "支付"
-        } else {
-            kind.label()
-        }
-    });
+    let label = category.map_or("全部", Kind::label);
     format!("{} {count}", tr(label))
 }
 
@@ -3097,7 +3107,7 @@ fn list(s: &State, k: &Kit, scope: Scope<'_>, items: &[Item<'_>], left: Vec<El>)
         panels::primary_key(
             k,
             ADD_TRIGGER,
-            "新项目",
+            "添加",
             &icons::PLUS,
             !scope.may_manage(s),
             |s| {

@@ -503,21 +503,8 @@ fn channel_item(s: &State, k: &Kit, id: &str, channel: Channel, divider: bool) -
         } else {
             status_line(tr("配置中"), None, k)
         };
-        let cancel_path = path.clone();
-        let cancel = crate::theme::Button::new(tr("取消"))
-            .compact()
-            .variant(rune_kit::ButtonVariant::Ghost)
-            .disabled(locked(s))
-            .on_press(move |s: &mut State| {
-                if !locked(s) {
-                    *s.bot_details.channels.form_mut(channel) = Form::default();
-                    s.bot_details.errors.remove(&cancel_path);
-                }
-            })
-            .build_wrapped(k)
-            .key(format!("{slug}-cancel"));
         let detail = Some(body(s, k, id, channel, data, None));
-        (status, cancel, detail)
+        (status, el(), detail)
     } else if data.is_none() {
         (
             status_line(tr("加载中"), None, k).role("status"),
@@ -622,10 +609,23 @@ fn body(
             section = section.child(super::super::notice::danger(k, tr("令牌失效了，重新连接")));
         }
         return section
-            .child(setup(s, k, id, channel, data))
+            .child(setup(s, k, id, channel, data, None))
             .child(disconnect);
     }
-    section.child(setup(s, k, id, channel, data))
+    let cancel_path = path;
+    let cancel = crate::theme::Button::new(tr("取消"))
+        .control_size(ControlSize::Small)
+        .variant(rune_kit::ButtonVariant::Ghost)
+        .disabled(locked(s))
+        .on_press(move |s: &mut State| {
+            if !locked(s) {
+                *s.bot_details.channels.form_mut(channel) = Form::default();
+                s.bot_details.errors.remove(&cancel_path);
+            }
+        })
+        .build(k)
+        .key(format!("{slug}-cancel"));
+    section.child(setup(s, k, id, channel, data, Some(cancel)))
 }
 
 fn pairing(s: &State, k: &Kit, id: &str, channel: Channel, linked: &Value, section: El) -> El {
@@ -789,7 +789,14 @@ fn telegram_chat(s: &State, k: &Kit, id: &str, linked: &Value, mut section: El) 
 
 /// What comes before a link: the window that makes Telegram's bot, or the steps, the page they
 /// start on, and the tokens they end with.
-fn setup(s: &State, k: &Kit, id: &str, channel: Channel, data: Option<&Value>) -> El {
+fn setup(
+    s: &State,
+    k: &Kit,
+    id: &str,
+    channel: Channel,
+    data: Option<&Value>,
+    cancel: Option<El>,
+) -> El {
     let slug = slug(channel);
     let form = s.bot_details.channels.form(channel);
     let telegram = channel == Channel::Telegram;
@@ -798,25 +805,39 @@ fn setup(s: &State, k: &Kit, id: &str, channel: Channel, data: Option<&Value>) -
         return col()
             .gap(6.0)
             .child(copy(tr("在 Telegram 里点创建，这里会自动连上"), k))
-            .child(open_link(
-                s,
-                k,
-                id,
-                "telegram-open-create",
-                "打开 Telegram",
-                link.clone(),
-            ));
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .flex_wrap()
+                    .children(cancel)
+                    .child(open_link(
+                        s,
+                        k,
+                        id,
+                        "telegram-open-create",
+                        "打开 Telegram",
+                        link.clone(),
+                    )),
+            );
     }
     // Telegram asks for a token only after its own window could not make the bot.
     if !(telegram && form.open) {
         if data.is_none() {
-            return crate::view::loading(k);
+            return row()
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(crate::view::loading(k))
+                .children(cancel);
         }
         if telegram {
             return row()
                 .gap(6.0)
+                .center_y()
                 .flex_wrap()
                 .child(muted(tr("未连接"), k))
+                .children(cancel)
                 .child(start(s, k, id, channel));
         }
     }
@@ -893,14 +914,18 @@ fn setup(s: &State, k: &Kit, id: &str, channel: Channel, data: Option<&Value>) -
         || form.token.preedit().is_some()
         || (has_app_token(channel) && form.app_token.preedit().is_some());
     setup.child(crate::theme::hairline(k)).child(
-        super::super::panels::small_primary(
-            k,
-            &format!("{slug}-token-connect"),
-            "连接",
-            blocked,
-            move |s| connect(s, &bot, channel),
-        )
-        .self_start(),
+        row()
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .children(cancel)
+            .child(super::super::panels::small_primary(
+                k,
+                &format!("{slug}-token-connect"),
+                "连接",
+                blocked,
+                move |s| connect(s, &bot, channel),
+            )),
     )
 }
 

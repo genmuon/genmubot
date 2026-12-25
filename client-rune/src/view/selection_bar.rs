@@ -826,24 +826,7 @@ pub(crate) fn window<S: 'static>(
     .grow(1.0)
     .min_w(0.0);
     let can_send = !w.asking && w.edit.preedit().is_none() && !w.edit.text.trim().is_empty();
-    let mut line = row()
-        .gap(6.0)
-        .center_y()
-        .child(field)
-        .child(step_to_xs(icon_key_in(
-            "aside-send",
-            tr("发送"),
-            &icons::ARROW_UP_SEND,
-            28.0,
-            k,
-            Look::accent().disabled(!can_send),
-            move |s: &mut S| {
-                if can_send {
-                    act(s, Do::Send);
-                }
-            },
-            |base| base,
-        )));
+    let mut line = row().gap(6.0).center_y().child(field);
     if let Some(last) = last {
         line = line.child(step_to_xs(icon_key_in(
             "aside-copy",
@@ -856,6 +839,20 @@ pub(crate) fn window<S: 'static>(
             |base| base,
         )));
     }
+    let line = line.child(step_to_xs(icon_key_in(
+        "aside-send",
+        tr("发送"),
+        &icons::ARROW_UP_SEND,
+        28.0,
+        k,
+        Look::accent().disabled(!can_send),
+        move |s: &mut S| {
+            if can_send {
+                act(s, Do::Send);
+            }
+        },
+        |base| base,
+    )));
     let list = col()
         .key(REPLIES)
         .w_full()
@@ -936,9 +933,26 @@ pub(crate) fn buttons(s: &State, k: &Kit) -> Vec<(String, El)> {
 
 /// Same buttons for a host whose runtime state is `S` instead of [`State`].
 pub(crate) fn buttons_in<S: 'static>(s: &State, k: &Kit) -> Vec<(String, El)> {
+    use super::icon_key::{Look, icon_key_in};
     s.selection_bar
         .iter()
         .filter_map(|id| {
+            if id == "copy" {
+                let copy_label = tr("复制");
+                return Some((
+                    id.clone(),
+                    icon_key_in(
+                        "selection-copy",
+                        copy_label.clone(),
+                        &super::icons::COPY,
+                        28.0,
+                        k,
+                        Look::default(),
+                        |_: &mut S| {},
+                        |base| base.keeps_text_selection().help(copy_label),
+                    ),
+                ));
+            }
             let (label, name, lead) = button::<S>(s, k, id)?;
             Some((
                 id.clone(),
@@ -1010,6 +1024,7 @@ pub(crate) fn strip(items: Vec<El>) -> Option<El> {
             .gap(2.0)
             .padding(4.0)
             .center_y()
+            .flex_wrap()
             .children(items),
     )
 }

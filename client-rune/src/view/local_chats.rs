@@ -1088,30 +1088,31 @@ pub(super) fn picker_toggle(s: &State, k: &Kit) -> El {
     let state = &s.local_chats;
     let blocked = s.busy || !s.ready || state.locked();
     let label = toggle_label(state);
-    let toggle = super::text_link(k, "local-chat-toggle", &label, |s| {
-        let allow_cli = crate::capabilities::local_cli_chat_import(s);
-        let state = &mut s.local_chats;
-        state.expanded = !state.expanded;
-        if state.expanded && state.tab == Tab::LocalCli {
-            if !allow_cli {
-                state.tab = Tab::Paste;
-            } else {
-                state.observed_query = None;
-                state.listing = None;
-                state.listing_error = None;
-                state.query.focused = true;
+    let toggle = crate::theme::Button::new(label.clone())
+        .variant(rune_kit::ButtonVariant::Ghost)
+        .control_size(rune_kit::ControlSize::Small)
+        .disabled(blocked)
+        .on_press(|s: &mut State| {
+            let allow_cli = crate::capabilities::local_cli_chat_import(s);
+            let state = &mut s.local_chats;
+            state.expanded = !state.expanded;
+            if state.expanded && state.tab == Tab::LocalCli {
+                if !allow_cli {
+                    state.tab = Tab::Paste;
+                } else {
+                    state.observed_query = None;
+                    state.listing = None;
+                    state.listing_error = None;
+                    state.query.focused = true;
+                }
             }
-        }
-    })
-    .expanded(state.expanded);
-    let toggle = if blocked {
-        toggle.disabled(true).opacity(0.45)
-    } else {
-        toggle
-    };
+        })
+        .build(k)
+        .key("local-chat-toggle")
+        .expanded(state.expanded);
     // On a phone without room beside Cancel and Create it has the line over them.
     let natural = if super::island_dock::narrow(s) {
-        rune::text::measure(&label, &[], font(k, 13.0, 500.0), None)
+        rune::text::measure(&label, &[], font(k, 12.0, 600.0), None)
             .0
             .ceil()
             + 24.0

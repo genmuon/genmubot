@@ -223,10 +223,31 @@ pub(super) fn open(s: &mut State, path: &str) {
     ed.notes.edit.focused = true;
 }
 
-/// Comments above the page while it has open comments, or they are shown: opens or closes them.
-/// New ones start from the selection toolbar over selected words, which only an editable page
-/// has, so a read-only page always keeps it: readers may comment too.
+/// Comments in the card header while the page has comments, or they are shown: opens or closes
+/// them. New ones start from the selection toolbar over selected words, which only an editable
+/// page has, so a read-only page always keeps it: readers may comment too.
+#[cfg(test)]
 pub(super) fn toggle(k: &Kit, path: &str, ed: &Editor, writable: bool) -> Option<El> {
+    toggle_sized(
+        k,
+        path,
+        ed,
+        writable,
+        if crate::view::quota::PHONE {
+            36.0
+        } else {
+            28.0
+        },
+    )
+}
+
+pub(super) fn toggle_sized(
+    k: &Kit,
+    path: &str,
+    ed: &Editor,
+    writable: bool,
+    size: f32,
+) -> Option<El> {
     let list = ed.notes.list.as_ref().and_then(|list| list.as_ref().ok());
     let total = list.map_or(0, Vec::len);
     let unsettled = list.map_or(0, |list| list.iter().filter(|c| c["done"] != true).count());
@@ -238,18 +259,50 @@ pub(super) fn toggle(k: &Kit, path: &str, ed: &Editor, writable: bool) -> Option
         n => t("评论 {0}", &[&n.to_string()]),
     };
     let path = path.to_owned();
+    let press = move |s: &mut State| match s.pages.get_mut(&path) {
+        Some(ed) if ed.notes.open => ed.notes.open = false,
+        Some(_) => open(s, &path),
+        None => {}
+    };
+    // Open comments keep their count in sight.
+    if unsettled > 0 {
+        return Some(
+            crate::theme::Button::new(label.clone())
+                .compact()
+                .variant(rune_kit::ButtonVariant::Ghost)
+                .label_with(move |style, ink| {
+                    row()
+                        .gap(4.0)
+                        .center_y()
+                        .child(rune::icon(&crate::view::icons::REPLY, 14.0).color(ink))
+                        .child(text(unsettled.to_string()).font(style).color(ink))
+                })
+                .on_press(press)
+                .build(k)
+                .label(label.clone())
+                .help(label)
+                .px(8.0)
+                .keeps_text_selection()
+                .key("page-notes"),
+        );
+    }
+    let look = if ed.notes.open {
+        crate::view::icon_key::Look::secondary()
+    } else {
+        crate::view::icon_key::Look::default()
+    };
     Some(
-        crate::theme::Button::new(label)
-            .compact()
-            .variant(rune_kit::ButtonVariant::Ghost)
-            .on_press(move |s: &mut State| match s.pages.get_mut(&path) {
-                Some(ed) if ed.notes.open => ed.notes.open = false,
-                Some(_) => open(s, &path),
-                None => {}
-            })
-            .build(k)
-            .keeps_text_selection()
-            .key("page-notes"),
+        crate::view::icon_key::icon_key(
+            "page-notes",
+            label.clone(),
+            &crate::view::icons::REPLY,
+            size,
+            k,
+            look,
+            press,
+        )
+        .help(label)
+        .keeps_text_selection(),
     )
 }
 

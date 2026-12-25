@@ -1,6 +1,6 @@
 # AI Migration & Local CLI Chats
 
-Genmubot lets personal users migrate context, memories, rules, and conversations from other AI tools into a new Bot inside the **Create new Bot → Migrate from another AI** panel. Every migration goes through the same secret-scanning, redaction, and Bot self-summarization pipeline.
+Genmubot lets personal users migrate context, memories, rules, and conversations from other AI tools into a new Bot inside the **New Bot → Migrate from another AI** panel. Every migration goes through the same secret-scanning, redaction, and Bot self-summarization pipeline.
 
 ## Three Migration Layers
 

@@ -1,7 +1,7 @@
 //! Mailbox provider selection, sign-in forms, and Microsoft OAuth polling UI.
 use super::*;
 
-pub(super) fn cancel_relogin(s: &mut State) {
+fn cancel_relogin(s: &mut State) {
     if let Some(b) = s.mail.mailbox_mut() {
         b.relogin = false;
     }
@@ -88,18 +88,6 @@ pub(super) fn microsoft_wait(s: &View<'_>, wait: &MicrosoftWait, k: &Kit) -> El 
             row()
                 .gap(6.0)
                 .flex_wrap()
-                .child(btn(
-                    s,
-                    "mail-microsoft-open",
-                    "重新打开浏览器",
-                    false,
-                    k,
-                    |s| {
-                        if let Some(wait) = &s.mail.microsoft {
-                            s.mail.error = crate::desktop::open_private_url(&wait.url).err();
-                        }
-                    },
-                ))
                 // The server is not told: a sign-in nobody finishes expires there by itself.
                 .child(crate::view::panels::beside_chat(
                     s,
@@ -111,8 +99,32 @@ pub(super) fn microsoft_wait(s: &View<'_>, wait: &MicrosoftWait, k: &Kit) -> El 
                     s.action(|s| {
                         s.mail.microsoft = None;
                     }),
+                ))
+                .child(btn(
+                    s,
+                    "mail-microsoft-open",
+                    "重新打开浏览器",
+                    false,
+                    k,
+                    |s| {
+                        if let Some(wait) = &s.mail.microsoft {
+                            s.mail.error = crate::desktop::open_private_url(&wait.url).err();
+                        }
+                    },
                 )),
         )
+}
+
+fn relogin_cancel(s: &View<'_>, k: &Kit, blocked: bool) -> Option<El> {
+    (s.mail.mailbox().is_some_and(|b| b.relogin) && s.mail.microsoft.is_none()).then(|| {
+        crate::theme::Button::new(tr("取消"))
+            .control_size(ControlSize::Small)
+            .variant(ButtonVariant::Ghost)
+            .disabled(blocked)
+            .on_press(s.action(cancel_relogin))
+            .build_beside_chat(s, k)
+            .key("mail-relogin-cancel")
+    })
 }
 
 pub(super) fn sign_in(s: &View<'_>, k: &Kit) -> El {
@@ -162,7 +174,16 @@ pub(super) fn sign_in(s: &View<'_>, k: &Kit) -> El {
                 }
             })
             .collect();
-        return crate::view::divided(k, rows).key("mail-providers");
+        let list = crate::view::divided(k, rows).key("mail-providers");
+        return if let Some(cancel) = relogin_cancel(s, k, blocked) {
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(list)
+                .child(row().w_full().child(cancel))
+        } else {
+            list
+        };
     }
     let Some(p) = provider(&f.provider) else {
         return el();
@@ -198,18 +219,23 @@ pub(super) fn sign_in(s: &View<'_>, k: &Kit) -> El {
                 .w_full()
                 .gap(6.0)
                 .child(
-                    row().w_full().child(
-                        primary(
-                            s,
-                            "mail-google",
-                            "用已连接的 Google 账号",
-                            None,
-                            blocked,
-                            k,
-                            |s| invoke(s, MailAction::Google),
-                        )
-                        .default_button(),
-                    ),
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .flex_wrap()
+                        .children(relogin_cancel(s, k, blocked))
+                        .child(
+                            primary(
+                                s,
+                                "mail-google",
+                                "用已连接的 Google 账号",
+                                None,
+                                blocked,
+                                k,
+                                |s| invoke(s, MailAction::Google),
+                            )
+                            .default_button(),
+                        ),
                 )
                 .child(row().child(text_link(
                     s,
@@ -304,18 +330,23 @@ pub(super) fn sign_in(s: &View<'_>, k: &Kit) -> El {
     ));
     if outlook {
         rows.push(
-            row().w_full().child(
-                primary(
-                    s,
-                    "mail-microsoft",
-                    "用 Microsoft 账号登录",
-                    None,
-                    blocked || crate::view::quota::PHONE,
-                    k,
-                    submit_action,
-                )
-                .default_button(),
-            ),
+            row()
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .children(relogin_cancel(s, k, blocked))
+                .child(
+                    primary(
+                        s,
+                        "mail-microsoft",
+                        "用 Microsoft 账号登录",
+                        None,
+                        blocked || crate::view::quota::PHONE,
+                        k,
+                        submit_action,
+                    )
+                    .default_button(),
+                ),
         );
         return crate::view::divided(k, rows).gap(3.5);
     }
@@ -404,18 +435,23 @@ pub(super) fn sign_in(s: &View<'_>, k: &Kit) -> El {
         ));
     }
     rows.push(
-        row().w_full().child(
-            primary(
-                s,
-                "mail-login-submit",
-                "登录邮箱",
-                None,
-                blocked,
-                k,
-                submit_action,
-            )
-            .default_button(),
-        ),
+        row()
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .children(relogin_cancel(s, k, blocked))
+            .child(
+                primary(
+                    s,
+                    "mail-login-submit",
+                    "登录邮箱",
+                    None,
+                    blocked,
+                    k,
+                    submit_action,
+                )
+                .default_button(),
+            ),
     );
     crate::view::divided(k, rows).gap(3.5)
 }

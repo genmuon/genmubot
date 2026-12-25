@@ -293,7 +293,7 @@ pub fn menu(s: &State, k: &Kit) -> Option<Menu> {
             menu,
             s,
             "bot-menu-move",
-            tr("移至"),
+            tr("移至分组"),
             Aside::Groups,
             disabled,
         );
@@ -318,7 +318,7 @@ pub fn menu(s: &State, k: &Kit) -> Option<Menu> {
                 tr(if is_room {
                     "成员和名称"
                 } else {
-                    "重命名 Bot"
+                    "重命名"
                 }),
                 move |s| {
                     if is_room {
@@ -335,22 +335,15 @@ pub fn menu(s: &State, k: &Kit) -> Option<Menu> {
             menu,
             s,
             "bot-menu-send",
-            tr("转给…"),
+            tr("转给同事"),
             Aside::People,
             disabled,
         );
     }
-    let copied = id.to_owned();
-    menu = menu
-        .item_tx("bot-menu-copy-id", tr("复制对话 ID"), move |s, tx| {
-            tx.copy(copied.clone());
-            s.panel = None;
-        })
-        .trailing(&super::icons::COPY);
     if bot["main"] != true {
         let target = id.to_owned();
         menu = menu
-            .item("bot-menu-hide", tr("从侧边栏隐藏"), move |s| {
+            .item("bot-menu-hide", tr("隐藏"), move |s| {
                 write(
                     s,
                     BotAction::SetHidden {
@@ -412,8 +405,8 @@ fn aside_item(
 /// The open SubMenu's row in the menu, and what the SubMenu is called.
 pub fn aside_row(s: &State) -> (&'static str, &'static str) {
     match s.bot_menu.aside {
-        Aside::Groups => ("bot-menu-move", "移至"),
-        Aside::People => ("bot-menu-send", "转给…"),
+        Aside::Groups => ("bot-menu-move", "移至分组"),
+        Aside::People => ("bot-menu-send", "转给同事"),
     }
 }
 

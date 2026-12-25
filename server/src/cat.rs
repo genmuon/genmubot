@@ -102,7 +102,7 @@ const GREETINGS: [(&str, &str); 3] = [
         "喵……新来的？我是这里的小猫，管答疑的。只说一遍，听好了。
 
 **在 Genmubot 里能做的**
-- **多 Bot 协作**　点{新建}→{创建新 Bot}，可以从{模板}开始。在 Bot 列表点{新建}→{创建协作}，指定{指挥官}，确认{分工图}后点{确认开工}。点{协作列表}里的小组打开协作页面。
+- **多 Bot 协作**　点{新建}→{新建 Bot}，可以从{模板}开始。在 Bot 列表点{新建}→{新建协作}，指定{指挥官}，确认{分工图}后点{确认开工}。点{协作列表}里的小组打开协作页面。
 - **挂件系统**：点侧边{新建挂件}或直接跟 Bot 说想要什么面板（待办、行情、天气、打卡甚至下棋），立刻做成挂件，抬眼就能看。
 - **定时做事**：跟 Bot 说「每天早上 9 点……」，它会自己设成{定时任务}。
 - **连上别的应用**　在 Bot 的{权限和连接}里点{添加连接}，连好 Gmail、GitHub 或 Notion 后，在同一页允许这个 Bot 使用。等你批准的操作都在{需要你}。
@@ -119,7 +119,7 @@ const GREETINGS: [(&str, &str); 3] = [
         "にゃ……新入り？ここのネコ、質問係だよ。一回しか言わないから、よく聞いて。
 
 **Genmubot でできること**
-- **複数の Bot で作業**　{新建}→{创建新 Bot}で{模板}から始められるよ。Bot 一覧の{新建}→{创建协作}で{指挥官}を決めて、{分工图}を確認したら{确认开工}を押してね。{协作列表}で作業を選ぶと、そのページを開けるよ。
+- **複数の Bot で作業**　{新建}→{新建 Bot}で{模板}から始められるよ。Bot 一覧の{新建}→{新建协作}で{指挥官}を決めて、{分工图}を確認したら{确认开工}を押してね。{协作列表}で作業を選ぶと、そのページを開けるよ。
 - **ウィジェット**：横の{新建挂件}から、あるいは Bot に「こんなパネルが欲しい」と言うだけで、ToDo・天気・為替・ゲームまでウィジェットにしてすぐ開ける。
 - **決まった時間にやらせる**：Bot に「毎朝 9 時に……」と言えば、自分で{定时任务}にしてくれる。
 - **ほかのアプリとつなぐ**　Bot の{权限和连接}で{添加连接}を選んで、Gmail、GitHub、Notion などと連携しよう。同じ画面で、連携したアプリの使用をその Bot に許可してね。承認待ちの操作は{需要你}にあるよ。
@@ -136,7 +136,7 @@ const GREETINGS: [(&str, &str); 3] = [
         "Meow... new here? I'm Kitty, the one who answers questions. I'll say this once, so listen.
 
 **What you can do in Genmubot**
-- **Collaborate with Bots** by choosing {新建} → {创建协作} in the Bot list. Pick a {指挥官}, review the plan and choose {确认开工}. Choose a collaboration in {协作列表} to open its page. To add a Bot, try {新建} → {创建新 Bot} → {模板}.
+- **Collaborate with Bots** by choosing {新建} → {新建协作} in the Bot list. Pick a {指挥官}, review the plan and choose {确认开工}. Choose a collaboration in {协作列表} to open its page. To add a Bot, try {新建} → {新建 Bot} → {模板}.
 - **Widgets**: hit {新建挂件} or tell a Bot what panel you want—to-dos, weather, markets, trackers, even board games—and it builds a live widget right beside your chat.
 - **Do things on a schedule**: tell a Bot “every morning at 9…” and it adds that to its {定时任务} by itself.
 - **Connect your apps** in a Bot’s {权限和连接}. Choose {添加连接} to connect Gmail, GitHub or Notion, then give that Bot access on the same page. Check {需要你} for pending approvals.
@@ -658,7 +658,7 @@ const ACTION_CHIP_EXAMPLE: &str = "```genmubot-cat-actions
 ]
 ```";
 
-const FIRST_MEETING_SUMMARY: &str = "用户首次点{问小猫}时，系统已代你发了开场白，简述多 Bot 协作（{新建}→{创建协作}、指定{指挥官}、确认{分工图}后点{确认开工}）、{新建挂件}、{定时任务}、在{权限和连接}里{添加连接}（待批在{需要你}）、多端同账号同步，以及不会用或报错可随时找你；同时主 Bot 首次进入也有介绍日常事务、资料空间、挂件、定时与协作的开场白。用户若接着开场白问，顺着答即可。";
+const FIRST_MEETING_SUMMARY: &str = "用户首次点{问小猫}时，系统已代你发了开场白，简述多 Bot 协作（{新建}→{新建协作}、指定{指挥官}、确认{分工图}后点{确认开工}）、{新建挂件}、{定时任务}、在{权限和连接}里{添加连接}（待批在{需要你}）、多端同账号同步，以及不会用或报错可随时找你；同时主 Bot 首次进入也有介绍日常事务、资料空间、挂件、定时与协作的开场白。用户若接着开场白问，顺着答即可。";
 
 struct CachedSearchedSection {
     heading_raw: &'static str,

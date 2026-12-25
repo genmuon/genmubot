@@ -20,6 +20,13 @@ pub const TEAM: &str = "/connectors?shared=1";
 use crate::view::quota::PHONE;
 const WAIT_TIME: Duration = Duration::from_secs(2);
 const AUTH_TIME: Duration = Duration::from_secs(600);
+const MORE: &str = "connection-more";
+
+fn close_more_menu(s: &mut State) {
+    if crate::view::select_open(s, MORE) {
+        s.edits.remove(crate::view::SELECT_OPEN);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -313,6 +320,7 @@ pub(crate) fn leave_page(s: &mut State) {
 }
 
 fn reset(s: &mut State) {
+    close_more_menu(s);
     s.connections = ConnectionState {
         serial: s.connections.serial,
         pending: s.connections.pending.clone(),
@@ -329,6 +337,7 @@ pub(crate) fn reset_session(s: &mut State) {
 }
 
 pub(crate) fn select(s: &mut State, id: Option<String>) {
+    close_more_menu(s);
     let state = &mut s.connections;
     state.selected = id;
     state.adding = false;
@@ -2140,26 +2149,28 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
         .as_str()
         .filter(|account| !account.is_empty() && item["status"] == "connected");
     let mut actions = Vec::new();
-    if item["status"] == "configured_unverified" && !typed {
+    let unverified_verify = item["status"] == "configured_unverified" && !typed;
+    if unverified_verify {
         actions.push(
             crate::theme::Button::new(tr("重新验证"))
+                .variant(if form_shown {
+                    ButtonVariant::Neutral
+                } else {
+                    ButtonVariant::Submit
+                })
                 .disabled(!can_request(s, item, Kind::Verify))
                 .loading(pending_kind == Some(Kind::Verify))
                 .on_press(|s| request(s, Kind::Verify))
                 .build(k)
                 .key("connection-verify"),
         );
-    }
-    if !settled && !saved_below {
+    } else if (disconnected || operation == Kind::Save) && !settled && !saved_below {
         actions.push(primary);
     }
-    if !disconnected || own(item) {
-        actions.push(leave(
-            s,
-            k,
-            own(item),
-            pending_kind == Some(Kind::Disconnect),
-        ));
+    let menu_reconnect = !disconnected && operation == Kind::Connect && !settled && !saved_below;
+    let menu_leave = !disconnected || own(item);
+    if menu_reconnect || menu_leave {
+        actions.push(more_trigger(k));
     }
     // The app's own card: who it is and how it stands, then what the server last knew of it.
     let mut facts = vec![
@@ -2327,39 +2338,45 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
                             .min_w(0.0),
                     )
                     .child(
-                        crate::theme::Button::new(tr(if github {
-                            "打开 GitHub"
-                        } else {
-                            "打开浏览器"
-                        }))
-                        .compact()
-                        .on_press(|s: &mut State| {
-                            if let Some(auth) = &s.connections.authorization {
-                                s.connections.error =
-                                    crate::desktop::open_private_url(&auth.url).err();
-                            }
-                        })
-                        .build(k)
-                        .key("connection-auth-open"),
-                    )
-                    .child(crate::view::icon_button(
-                        "connection-auth-refresh",
-                        tr("刷新"),
-                        &crate::view::icons::REFRESH,
-                        24.0,
-                        k,
-                        refresh_catalog,
-                    ))
-                    .child(
-                        crate::theme::Button::new(tr("取消"))
-                            .compact()
-                            .variant(ButtonVariant::Ghost)
-                            .on_press(|s: &mut State| {
-                                cancel_wait(s);
-                                s.connections.widget = None;
-                            })
-                            .build(k)
-                            .key("connection-auth-cancel"),
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .flex_wrap()
+                            .child(
+                                crate::theme::Button::new(tr("取消"))
+                                    .compact()
+                                    .variant(ButtonVariant::Ghost)
+                                    .on_press(|s: &mut State| {
+                                        cancel_wait(s);
+                                        s.connections.widget = None;
+                                    })
+                                    .build(k)
+                                    .key("connection-auth-cancel"),
+                            )
+                            .child(crate::view::icon_button(
+                                "connection-auth-refresh",
+                                tr("刷新"),
+                                &crate::view::icons::REFRESH,
+                                24.0,
+                                k,
+                                refresh_catalog,
+                            ))
+                            .child(
+                                crate::theme::Button::new(tr(if github {
+                                    "打开 GitHub"
+                                } else {
+                                    "打开浏览器"
+                                }))
+                                .compact()
+                                .on_press(|s: &mut State| {
+                                    if let Some(auth) = &s.connections.authorization {
+                                        s.connections.error =
+                                            crate::desktop::open_private_url(&auth.url).err();
+                                    }
+                                })
+                                .build(k)
+                                .key("connection-auth-open"),
+                            ),
                     ),
             ),
         );
@@ -2483,14 +2500,87 @@ fn own(item: &Value) -> bool {
     is_custom(item) && item["company"] != true
 }
 
-fn leave(s: &State, k: &Kit, custom: bool, loading: bool) -> El {
-    crate::theme::Button::new(tr(if custom { "移除" } else { "断开" }))
-        .danger_ghost()
-        .disabled(!available(s))
-        .loading(loading)
-        .on_press(|s| s.connections.confirm = true)
-        .build(k)
-        .key("connection-disconnect")
+fn more_trigger(k: &Kit) -> El {
+    let label = tr("更多操作");
+    crate::view::icon_key::icon_key(
+        format!("{MORE}-trigger"),
+        label.clone(),
+        &crate::view::icons::DOTS,
+        super::KEY,
+        k,
+        crate::view::icon_key::Look::default(),
+        |s: &mut State| crate::view::toggle_select(s, MORE),
+    )
+    .help(label)
+}
+
+pub(super) fn overlays(s: &State, k: &Kit) -> Vec<El> {
+    if !active(s)
+        || s.connections.adding
+        || s.connections.confirm
+        || s.connections.invite
+        || !crate::view::select_open(s, MORE)
+    {
+        return Vec::new();
+    }
+    let Some(item) = item(s) else {
+        return Vec::new();
+    };
+    let state = &s.connections;
+    let oauth = oauth_client(item);
+    let editing_oauth = oauth && state.disclosure;
+    let keyed = keyed(s, item);
+    let typed = typed(s);
+    let disconnected = item["status"] == "disconnected";
+    let connected = item["status"] == "connected";
+    let custom = item["custom"].as_str();
+    let stdio = is_stdio(item);
+    let operation = if keyed || typed || editing_oauth {
+        Kind::Save
+    } else {
+        Kind::Connect
+    };
+    let settled =
+        stdio || (connected && (custom.is_some() || (operation == Kind::Save && !editing_oauth)));
+    let advanced = !stdio && (!connected || oauth) && !credential_fields(item).is_empty();
+    let form_shown = (keyed && !connected) || (advanced && state.disclosure);
+    let saved_below = operation == Kind::Save && form_shown;
+    let menu_reconnect = !disconnected && operation == Kind::Connect && !settled && !saved_below;
+    let menu_leave = !disconnected || own(item);
+    if !menu_reconnect && !menu_leave {
+        return Vec::new();
+    }
+    let mut list = crate::view::menu::Menu::new(220.0);
+    if menu_reconnect {
+        list = list
+            .item(
+                "connection-primary",
+                tr(if PHONE {
+                    "在电脑上连接"
+                } else {
+                    "重新连接"
+                }),
+                |s: &mut State| {
+                    close_more_menu(s);
+                    request(s, Kind::Connect);
+                },
+            )
+            .disabled(!can_request(s, item, Kind::Connect));
+    }
+    if menu_leave {
+        list = list
+            .item(
+                "connection-disconnect",
+                tr(if own(item) { "移除" } else { "断开" }),
+                |s: &mut State| {
+                    close_more_menu(s);
+                    s.connections.confirm = true;
+                },
+            )
+            .danger()
+            .disabled(!available(s));
+    }
+    crate::view::hung_menu(s, k, MORE, &tr("更多操作"), list, 160.0).into()
 }
 
 struct AddField<'a> {

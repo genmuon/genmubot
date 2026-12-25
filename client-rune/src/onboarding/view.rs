@@ -956,7 +956,7 @@ fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) 
     let active = o.selected_preset();
     let active_id = o.vendor_preset.as_deref().unwrap_or("custom");
     let name = active.map_or_else(
-        || tr("自定义供应商"),
+        || tr("自定义"),
         |p| p["name"].as_str().unwrap_or(active_id).to_owned(),
     );
     let label = tr("模型供应商");
@@ -976,8 +976,7 @@ fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) 
             let id = preset["id"].as_str()?;
             Some((Some(id), preset["name"].as_str().unwrap_or(id).to_owned()))
         });
-        for (preset, title) in presets.chain(custom_allowed.then(|| (None, tr("自定义供应商"))))
-        {
+        for (preset, title) in presets.chain(custom_allowed.then(|| (None, tr("自定义")))) {
             let id = preset.unwrap_or("custom");
             let pick = preset.map(str::to_owned);
             list = list
@@ -1667,18 +1666,19 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                     actions([
                         styled_button(
                             k,
+                            "onboarding-cancel-browser",
+                            &tr("取消"),
+                            busy,
+                            ButtonVariant::Ghost,
+                            move |s| s.onboarding.call(Call::BrowserCancel(id.clone())),
+                        ),
+                        styled_button(
+                            k,
                             "onboarding-reopen-browser",
                             &tr("重新打开"),
                             false,
                             ButtonVariant::Neutral,
                             move |s| s.onboarding.browser_open = Some(url.clone()),
-                        ),
-                        button(
-                            k,
-                            "onboarding-cancel-browser",
-                            &tr("取消"),
-                            busy,
-                            move |s| s.onboarding.call(Call::BrowserCancel(id.clone())),
                         ),
                     ])
                     .pt(8.0),

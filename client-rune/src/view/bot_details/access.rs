@@ -1792,9 +1792,11 @@ fn computers(s: &State, k: &Kit, bot: &str) -> El {
                         .gap(8.0)
                         .center_y()
                         .child(muted(tr("正在读取电脑状态…"), k).grow(1.0).min_w(0.0))
-                        .child(super::super::compact_off(
+                        .child(super::super::icon_button_off(
                             "bot-computers-reload",
                             tr("重新读取"),
+                            &super::super::icons::REFRESH,
+                            super::super::panels::HEADING_KEY,
                             k,
                             !s.ready,
                             move |s| {
@@ -1868,26 +1870,43 @@ fn computers(s: &State, k: &Kit, bot: &str) -> El {
                 },
             ));
         }
+        items.push(line);
         if lacks_permission(computer) {
             let target = bot.to_owned();
             let computer_id = id.clone();
-            line = line.child(super::super::compact_off(
-                format!("bot-computer-permissions-{id}"),
-                tr("打开系统权限"),
-                k,
-                disabled,
-                move |s| {
-                    queue(
-                        s,
-                        BotAction::RequestComputerPermissions {
-                            bot: target.clone(),
-                            computer: computer_id.clone(),
+            let missing_msg = if computer["permissions"]["accessibility"] != true {
+                tr("还差辅助功能权限")
+            } else {
+                tr("还差录屏与系统录音权限")
+            };
+            items.push(
+                row()
+                    .w_full()
+                    .min_h(32.0)
+                    .px(10.0)
+                    .py(6.0)
+                    .gap(8.0)
+                    .center_y()
+                    .flex_wrap()
+                    .justify_end()
+                    .child(muted(missing_msg, k).grow(1.0).flex_basis(160.0).min_w(0.0))
+                    .child(super::super::compact_off(
+                        format!("bot-computer-permissions-{id}"),
+                        tr("打开系统权限"),
+                        k,
+                        disabled,
+                        move |s| {
+                            queue(
+                                s,
+                                BotAction::RequestComputerPermissions {
+                                    bot: target.clone(),
+                                    computer: computer_id.clone(),
+                                },
+                            )
                         },
-                    )
-                },
-            ));
+                    )),
+            );
         }
-        items.push(line);
     }
     if err.is_none() && items.is_empty() {
         return el();
@@ -2320,16 +2339,33 @@ fn repositories(s: &State, k: &Kit, bot: &Value, disabled: bool) -> Vec<El> {
         None => tr("全部仓库"),
         Some(repos) => genmubot_client_core::i18n::t("{0} 个仓库", &[&repos.len().to_string()]),
     };
+    let repos_open = s.bot_details.repos_open;
+    let repos_label = format!("{}\u{2003}{summary}", tr("仓库"));
     let mut rows = vec![
-        line("仓库", k).child(
-            super::super::compact_off("bot-github-repos", summary, k, false, move |s| {
-                s.bot_details.repos_open = !s.bot_details.repos_open;
-                if s.bot_details.repos_open {
-                    crate::view::connector_widget::read_bot_repositories(s, team);
-                }
-            })
-            .expanded(s.bot_details.repos_open),
-        ),
+        crate::view::list_row::states(
+            k,
+            line("仓库", k)
+                .key("bot-github-repos")
+                .role("button")
+                .label(repos_label)
+                .expanded(repos_open)
+                .focusable(true)
+                .radius(crate::theme::radius::MD)
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(muted(summary, k))
+                        .child(crate::view::disclosure_chevron(k, repos_open)),
+                ),
+            false,
+        )
+        .on_press(move |s: &mut State| {
+            s.bot_details.repos_open = !s.bot_details.repos_open;
+            if s.bot_details.repos_open {
+                crate::view::connector_widget::read_bot_repositories(s, team);
+            }
+        }),
     ];
     if !s.bot_details.repos_open {
         return rows;
@@ -2441,16 +2477,27 @@ fn repositories(s: &State, k: &Kit, bot: &Value, disabled: bool) -> Vec<El> {
         };
         let mut repo_row = if preview {
             line("", k)
-                .child(copy(name.as_str(), k).grow(1.0).min_w(0.0))
-                .child(super::preview::toggle(s, k, team, name))
-                .child(toggle(
-                    k,
-                    format!("bot-github-repo-{name}"),
-                    genmubot_client_core::i18n::t("允许使用 {0}", &[name]),
-                    on,
-                    repo_disabled,
-                    flip,
-                ))
+                .child(
+                    copy(name.as_str(), k)
+                        .grow(1.0)
+                        .flex_basis(140.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .flex_wrap()
+                        .child(super::preview::toggle(s, k, team, name))
+                        .child(toggle(
+                            k,
+                            format!("bot-github-repo-{name}"),
+                            genmubot_client_core::i18n::t("允许使用 {0}", &[name]),
+                            on,
+                            repo_disabled,
+                            flip,
+                        )),
+                )
         } else {
             switch_line(
                 k,

@@ -29,13 +29,13 @@ pub(crate) use compose::{prepare_take_letter, take_rejected_letter};
 use confirm::reconcile_transfer;
 pub(super) use confirm::{confirm_layer, dismiss_confirm, to_chat, widget_question};
 pub(super) use list::{FOLDERS_MENU, folder_menu_items, folders_anchor, folders_menu, menu_items};
-use list::{TAB_ROLES, list, list_tools, star_button};
+use list::{TAB_ROLES, list, list_tools, quote_mails_to_chat, star_button};
 #[cfg(test)]
-use list::{folder_title, other_folders, quote_mails_to_chat, tab_folders};
+use list::{folder_title, other_folders, tab_folders};
 pub(super) use reader::{chat_letter, clear_cache, split_quote, when};
 use reader::{letter, letter_tools};
 use settings::{close_settings_account, settings_body};
-use sign_in::{begin_relogin, cancel_relogin, logo, provider_of, sign_in};
+use sign_in::{begin_relogin, logo, provider_of, sign_in};
 
 fn note(line: impl rune::el::IntoTextStr, k: &Kit) -> El {
     copy(line, k).color(k.c.text_muted)
@@ -182,7 +182,7 @@ fn composing(s: &View<'_>) -> bool {
     !s.docked && signed_in(s) && s.mail.writing && s.mail.compose().is_some()
 }
 
-pub(crate) fn card(state: &State, k: &Kit, width: f32) -> El {
+pub(crate) fn card(state: &State, k: &Kit, _width: f32) -> El {
     let fallback = MailUi::default();
     let view = View::new(state, state.mail.card.clone(), false, &fallback);
     let id = state.mail.card.clone().unwrap_or_default();
@@ -216,7 +216,7 @@ pub(crate) fn card(state: &State, k: &Kit, width: f32) -> El {
         })
         .child(head(&view, k, &id))
         .child(body)
-        .children(foot(&view, k, width))
+        .children(foot(&view, k))
 }
 
 pub(super) fn widget(state: &State, k: &Kit, id: &str, [width, height]: [f32; 2]) -> El {
@@ -228,7 +228,7 @@ pub(super) fn widget(state: &State, k: &Kit, id: &str, [width, height]: [f32; 2]
     let mut tools = signed_in(&view).then(|| {
         super::island_dock::glance::toolbar(state, id, list_tools(&view, k, width).px(12.0).pt(4.0))
     });
-    // Multi-select can grow to several rows. Keep the whole pane scrollable then,
+    // Multi-select can grow the header to several rows. Keep the whole pane scrollable then,
     // and when the user stacks the mailbox in a very short space.
     let pinned = height >= 260.0 && view.mail.mailbox().is_some_and(|b| !b.selecting);
     let fixed = if pinned { tools.take() } else { None };
@@ -560,6 +560,7 @@ pub(super) fn header_menu(
     let menu = super::menu::Menu::new(200.);
     if signed_in(&s) {
         menu.item("mail-refresh", tr("刷新"), pick(|s| s.mail.refresh()))
+            .icon(&super::icons::REFRESH)
             .disabled(blocked)
             .item("mail-assistant", tr("邮件助手"), pick(assistant))
             .disabled(blocked)
@@ -569,13 +570,276 @@ pub(super) fn header_menu(
     }
 }
 
+fn card_header_key_size() -> f32 {
+    if super::quota::PHONE { 36.0 } else { 28.0 }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn card_header_tool(
+    view: &View<'_>,
+    key: &'static str,
+    label: &str,
+    glyph: &'static rune::Icon,
+    disabled: bool,
+    help: Option<String>,
+    k: &Kit,
+    action: impl Fn(&mut State) + 'static,
+) -> El {
+    let words = tr(label);
+    let tip = help.unwrap_or_else(|| words.clone());
+    crate::view::conversation::goes_on_typing(
+        view,
+        super::icon_key::icon_key_corner(
+            key,
+            words,
+            glyph,
+            card_header_key_size(),
+            crate::theme::radius::MD,
+            k,
+            super::icon_key::Look::default().disabled(disabled),
+            view.action(action),
+        )
+        .help(tip),
+    )
+}
+
+/// What is chosen, for the title row, and what to do with it, for the row under it.
+fn selection_header(s: &View<'_>, k: &Kit, b: &Mailbox) -> (El, El) {
+    let blocked = s.mail.busy || !s.ready || s.mail.session.is_none();
+    let none = blocked || b.selected.is_empty();
+    let visible_ids: Vec<String> = b
+        .page()
+        .map(|page| {
+            page.list
+                .iter()
+                .filter(|item| b.filter != Filter::Starred || item.flagged == Some(true))
+                .map(|item| item.id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let count = b.selected.len();
+    let all_selected =
+        !visible_ids.is_empty() && visible_ids.iter().all(|id| b.selected.contains(id));
+    let select_label = tr(if all_selected {
+        "取消全选"
+    } else {
+        "全选"
+    });
+    let toggle_ids = visible_ids.clone();
+    let select_all = super::conversation::goes_on_typing(
+        s,
+        Checkbox::new(all_selected)
+            .mixed(count > 0 && !all_selected)
+            .label(select_label.clone())
+            .hide_label()
+            .disabled(visible_ids.is_empty() || blocked)
+            .on_toggle(s.action(move |s| {
+                if let Some(b) = s.mail.mailbox_mut() {
+                    if all_selected {
+                        b.selected.clear();
+                    } else {
+                        for id in &toggle_ids {
+                            b.selected.insert(id.clone());
+                        }
+                    }
+                }
+            }))
+            .build(k),
+    )
+    .key("mail-select-all")
+    .cursor(rune::Cursor::Default)
+    .help(select_label);
+    let summary = row()
+        .key("mail-selection-bar")
+        .grow(1.0)
+        .min_w(104.0)
+        .gap(4.0)
+        .center_y()
+        .child(tool(
+            s,
+            "mail-select-cancel",
+            "取消",
+            &super::icons::X,
+            false,
+            k,
+            |s| {
+                if let Some(b) = s.mail.mailbox_mut() {
+                    b.selecting = false;
+                    b.selected.clear();
+                }
+            },
+        ))
+        .child(select_all)
+        .child(
+            text(t("已选 {0} 封", &[&count.to_string()]))
+                .key("mail-selected-count")
+                .font(crate::theme::tnum(crate::theme::font(k, 13.0, 600.0)))
+                .color(k.c.text_base)
+                .max_lines(1)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    let all_starred = !b.selected.is_empty()
+        && b.selected
+            .iter()
+            .all(|selected_id| b.is_flagged(selected_id));
+    let role = b.role();
+    let archive_folder = b
+        .named("archive")
+        .filter(|_| role != Some("archive"))
+        .map(str::to_owned);
+    let mut actions = row()
+        .gap(2.0)
+        .center_y()
+        .flex_wrap()
+        .child(tool(
+            s,
+            "mail-mark-true",
+            "标为已读",
+            &super::icons::CHECK,
+            none,
+            k,
+            |s| {
+                let ids = ids(s);
+                invoke(s, |scope| MailAction::Mark {
+                    scope,
+                    ids,
+                    seen: Some(true),
+                    flagged: None,
+                });
+            },
+        ))
+        .child(tool(
+            s,
+            "mail-mark-false",
+            "标为未读",
+            &super::panels::icons::MAIL,
+            none,
+            k,
+            |s| {
+                let ids = ids(s);
+                invoke(s, |scope| MailAction::Mark {
+                    scope,
+                    ids,
+                    seen: Some(false),
+                    flagged: None,
+                });
+            },
+        ))
+        .child(tool(
+            s,
+            "mail-mark-star",
+            if all_starred {
+                "取消标星"
+            } else {
+                "标星"
+            },
+            &super::icons::STAR,
+            none,
+            k,
+            move |s| {
+                let ids = ids(s);
+                invoke(s, |scope| MailAction::Mark {
+                    scope,
+                    ids,
+                    seen: None,
+                    flagged: Some(!all_starred),
+                });
+            },
+        ));
+    if let Some(archive) = archive_folder {
+        actions = actions.child(tool(
+            s,
+            "mail-select-archive",
+            "归档",
+            &super::icons::ARCHIVE,
+            none,
+            k,
+            move |s| {
+                let ids = ids(s);
+                let to = archive.clone();
+                invoke(s, |scope| MailAction::Move { scope, ids, to });
+            },
+        ));
+    }
+    if role == Some("junk") {
+        actions = actions.child(tool(
+            s,
+            "mail-select-not-junk",
+            "不是垃圾邮件",
+            &super::icons::INBOX,
+            none,
+            k,
+            |s| {
+                let ids = ids(s);
+                invoke(s, |scope| MailAction::Move {
+                    scope,
+                    ids,
+                    to: "INBOX".into(),
+                });
+            },
+        ));
+    } else if let Some(junk) = b.named("junk").map(str::to_owned) {
+        actions = actions.child(tool(
+            s,
+            "mail-select-junk",
+            "标为垃圾邮件",
+            &super::icons::TRIANGLE_ALERT,
+            none,
+            k,
+            move |s| {
+                let ids = ids(s);
+                let to = junk.clone();
+                invoke(s, |scope| MailAction::Move { scope, ids, to });
+            },
+        ));
+    }
+    actions = actions
+        .child(tool(
+            s,
+            "mail-delete",
+            if b.permanent_delete() {
+                "彻底删除"
+            } else {
+                "删除"
+            },
+            &super::icons::TRASH_2,
+            none,
+            k,
+            |s| {
+                let result = s.mail.request_delete(ids(s));
+                action_result(s, result);
+            },
+        ))
+        .child(tool(
+            s,
+            "mail-select-to-chat",
+            "引用到对话",
+            &super::icons::QUOTE_TEXT,
+            none,
+            k,
+            |s| {
+                let selected_ids = ids(s);
+                if let Some(island) = s.mail.current.clone() {
+                    quote_mails_to_chat(s, &island, &selected_ids);
+                }
+                if let Some(b) = s.mail.mailbox_mut() {
+                    b.selecting = false;
+                    b.selected.clear();
+                }
+            },
+        ));
+    (summary, actions)
+}
+
 fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
     let blocked = s.mail.busy || !s.ready || s.mail.session.is_none();
     let name = island_name(s, id);
     let name = name.as_str();
     if !s.docked {
         let bar = super::reader::bar("mail-widget-header").px(CARD_SIDE);
-        let bar = if composing(s) {
+        let mut bar = if composing(s) {
             let address = s
                 .mail
                 .mailbox()
@@ -629,16 +893,147 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
                 name.to_owned(),
             ))
         };
-        let bar = bar.child(tool(
+        if !composing(s)
+            && signed_in(s)
+            && let Some(b) = s.mail.mailbox()
+            && let Some(l) = b.letter.as_ref()
+        {
+            if !b.pop() {
+                let role = b.role();
+                if let Some(archive) = b
+                    .named("archive")
+                    .filter(|_| role != Some("archive"))
+                    .map(str::to_owned)
+                {
+                    bar = bar.child(card_header_tool(
+                        s,
+                        "mail-archive",
+                        "归档",
+                        &super::icons::ARCHIVE,
+                        blocked,
+                        None,
+                        k,
+                        move |s| {
+                            let ids = ids(s);
+                            let to = archive.clone();
+                            invoke(s, |scope| MailAction::Move { scope, ids, to });
+                        },
+                    ));
+                }
+                if role == Some("junk") {
+                    bar = bar.child(card_header_tool(
+                        s,
+                        "mail-not-junk",
+                        "不是垃圾邮件",
+                        &super::icons::INBOX,
+                        blocked,
+                        None,
+                        k,
+                        |s| {
+                            let ids = ids(s);
+                            invoke(s, |scope| MailAction::Move {
+                                scope,
+                                ids,
+                                to: "INBOX".into(),
+                            });
+                        },
+                    ));
+                } else if let Some(junk) = b.named("junk").map(str::to_owned) {
+                    bar = bar.child(card_header_tool(
+                        s,
+                        "mail-junk",
+                        "标为垃圾邮件",
+                        &super::icons::TRIANGLE_ALERT,
+                        blocked,
+                        None,
+                        k,
+                        move |s| {
+                            let ids = ids(s);
+                            let to = junk.clone();
+                            invoke(s, |scope| MailAction::Move { scope, ids, to });
+                        },
+                    ));
+                }
+            }
+            bar = bar.child(card_header_tool(
+                s,
+                "mail-delete",
+                if b.permanent_delete() {
+                    "彻底删除"
+                } else {
+                    "删除"
+                },
+                &super::icons::TRASH_2,
+                blocked,
+                None,
+                k,
+                |s| {
+                    let result = s.mail.request_delete(ids(s));
+                    action_result(s, result);
+                },
+            ));
+            if let Some(island) = s.mail.current.clone() {
+                let reference = MailRef {
+                    island,
+                    folder: b.folder.clone(),
+                    id: l.id.clone(),
+                };
+                let to_chat_help = if s.mail.transfer_needs_retry {
+                    Some(tr("请先处理待重试的同步"))
+                } else if s.attachment_scope().is_none() {
+                    Some(tr("请先在左侧选择一个聊天对话"))
+                } else if !s.attachments_ready() {
+                    Some(tr("当前聊天暂不支持添加附件"))
+                } else {
+                    None
+                };
+                bar = bar.child(card_header_tool(
+                    s,
+                    "mail-to-chat",
+                    "带到当前聊天",
+                    &super::icons::PAPERCLIP,
+                    blocked
+                        || s.mail.transfer_needs_retry
+                        || !s.attachments_ready()
+                        || s.attachment_scope().is_none(),
+                    to_chat_help,
+                    k,
+                    move |s| to_chat(s, reference.clone()),
+                ));
+            }
+        }
+        let bar = bar.child(card_header_tool(
             s,
             "mail-card-close",
             "关闭面板",
             &super::icons::X,
             s.mail.busy,
+            None,
             k,
             close_card,
         ));
         return super::reader::head(k, bar);
+    }
+    if signed_in(s)
+        && let Some(b) = s.mail.mailbox().filter(|b| b.selecting && !b.pop())
+    {
+        // The window keeps its menu, its minimize key and its handle while mail is chosen.
+        let (summary, actions) = selection_header(s, k, b);
+        let bar = super::island_dock::header_actions(
+            s,
+            k,
+            id,
+            "mail-widget-header",
+            super::island_dock::header("mail-widget-header")
+                .label(name.to_owned())
+                .child(summary),
+            None,
+            "mail-minimize",
+        );
+        return col()
+            .w_full()
+            .child(bar)
+            .child(actions.w_full().px(12.0).pb(4.0));
     }
     let mut head = super::island_dock::header("mail-widget-header")
         .label(name.to_owned())
@@ -686,7 +1081,7 @@ fn panel_body(s: &View<'_>, k: &Kit) -> El {
     let Some(status) = b.status.as_ref() else {
         if s.mail.error.is_some() {
             return body.child(
-                compact_btn(s, "mail-refresh", "刷新", s.mail.busy, k, |s| {
+                compact_btn(s, "mail-refresh", "重试", s.mail.busy, k, |s| {
                     s.mail.refresh()
                 })
                 .self_start(),
@@ -695,18 +1090,7 @@ fn panel_body(s: &View<'_>, k: &Kit) -> El {
         return body.child(super::loading(k).key("mail-loading"));
     };
     if status.address.is_none() || b.relogin {
-        body = body.child(group(k).child(sign_in(s, k)));
-        if b.relogin && s.mail.microsoft.is_none() {
-            body = body.child(row().child(text_link(
-                s,
-                "mail-relogin-cancel",
-                tr("取消"),
-                s.mail.busy,
-                k,
-                |s, _| cancel_relogin(s),
-            )));
-        }
-        return body;
+        return body.child(group(k).child(sign_in(s, k)));
     }
     let writing = composing(s);
     if !writing && let Some(notice) = &s.mail.notice {
@@ -757,7 +1141,7 @@ fn panel_body(s: &View<'_>, k: &Kit) -> El {
 }
 
 /// Reading and composing both keep their actions outside the scroll viewport.
-fn foot(s: &View<'_>, k: &Kit, width: f32) -> Option<El> {
+fn foot(s: &View<'_>, k: &Kit) -> Option<El> {
     let b = s.mail.mailbox()?;
     if !signed_in(s) {
         return None;
@@ -765,7 +1149,7 @@ fn foot(s: &View<'_>, k: &Kit, width: f32) -> Option<El> {
     let tools = if composing(s) {
         return Some(compose_tools(s, k).px(CARD_SIDE).pt(8.0).pb(14.0));
     } else if b.letter.is_some() {
-        letter_tools(s, k, width - 2.0 * CARD_SIDE)
+        letter_tools(s, k)
     } else {
         return None;
     };

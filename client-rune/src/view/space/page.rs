@@ -6,7 +6,7 @@
 //! persona, memory, skills and the shared memory open here too: they are pages to the server.
 use crate::model::JsonExt;
 use crate::model::{Action, State, TeamChange, TeamReply};
-use crate::theme::{font, line, radius, tr};
+use crate::theme::{FocusHalo as _, font, line, radius, tr};
 use genmubot_client_core::collab::{self, Kind, live::Replica, yrs::Doc};
 use genmubot_client_core::i18n::t;
 use rune::{Color, El, ScrollSpec, TextEdit, TextHighlight, col, el, row, text};
@@ -1485,8 +1485,8 @@ fn ask_card(s: &State, k: &Kit, path: &str, ask: &Ask) -> El {
                     .flex_wrap()
                     .center_y()
                     .child(input)
-                    .child(go)
-                    .child(drop),
+                    .child(drop)
+                    .child(go),
             )
         }
         None => {
@@ -1650,7 +1650,7 @@ pub(crate) fn changed_note(s: &State, k: &Kit, path: &str) -> Option<El> {
         line = line.child(
             crate::theme::Button::new(tr("看改了什么"))
                 .compact()
-                .variant(rune_kit::ButtonVariant::Ghost)
+                .variant(rune_kit::ButtonVariant::Neutral)
                 .disabled(!s.ready)
                 .on_press(move |s: &mut State| {
                     let op = super::Op::ReadBaseline {
@@ -1892,183 +1892,110 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
     let mem_cap = mem_scope
         .as_ref()
         .map(|scope| memory_capacity(scope, &words_now));
-    let history_open = s.pages.get(path).is_some_and(|ed| ed.history_open);
-    let copy_key = format!("page-copy:{path}");
-    let copied = s.copied(&copy_key);
-    let show_copy = !words_now.trim().is_empty();
     let pane_width = rune::memo::layout_size("space-page").map_or(0.0, |size| size[0]);
     let narrow = mem_scope.is_some() && pane_width < 640.0;
-    let mut top = row()
-        .key("page-toolbar")
-        .w_full()
-        .min_h(36.0)
-        .gap(8.0)
-        .center_y()
-        .px(16.0)
-        .py(6.0);
-    if !writable {
-        top = top.child(crate::view::badge::badge(
-            tr("只读"),
-            crate::view::badge::Tone::Plain,
-            k,
-        ));
-    }
-    if let (Some(_scope), Some(cap)) = (&mem_scope, mem_cap) {
-        let kb = format!("{:.1}", cap.bytes as f64 / 1024.0);
-        let meter = if cap.persona {
-            format!("{kb} KB\u{2003}64 KB")
-        } else {
-            format!("{kb} KB\u{2003}8 KB")
-        };
-        let ratio = (cap.bytes as f32 / cap.display_limit.max(1) as f32).clamp(0.0, 1.0);
-        let bar_fill = if cap.over_prompt_limit {
-            crate::theme::danger(k)
-        } else if cap.near_limit {
-            k.c.warning.fg
-        } else {
-            k.c.border_focus
-        };
-        let ink = if cap.over_prompt_limit {
-            crate::theme::danger(k)
-        } else if cap.near_limit {
-            k.c.warning.fg
-        } else {
-            k.c.text_muted
-        };
-        let track_w = if narrow { 48.0 } else { 72.0 };
-        let bar = el()
-            .key("memory-capacity-bar")
-            .w(track_w)
-            .h(5.0)
-            .radius(radius::PILL)
-            .fill(k.c.text_base.alpha(0.12))
-            .a11y_hidden()
-            .child(
-                el().w((track_w * ratio).max(if cap.bytes > 0 { 4.0 } else { 0.0 }))
-                    .h(5.0)
-                    .radius(radius::PILL)
-                    .fill(bar_fill),
-            );
-        let mut meter_row = row()
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(8.0)
-            .center_y()
-            .child(bar)
-            .child(
-                text(meter)
-                    .key("memory-capacity-meter")
-                    .font(crate::theme::tnum(font(k, 12.0, 500.0)))
-                    .color(ink)
-                    .min_w(0.0)
-                    .shrink()
-                    .max_lines(1),
-            );
-        if !cap.persona && cap.near_limit {
-            meter_row = meter_row.help(tr(if cap.over_prompt_limit {
-                "记忆已超过 8 KB，新对话将只加载前 8 KB，建议让 AI 整理去重。"
-            } else {
-                "记忆接近 8 KB 新对话可见上限，建议让 AI 整理去重。"
-            }));
-        }
-        top = top.child(meter_row);
-    } else {
-        top = top.child(el().grow(1.0));
-    }
-    if narrow {
-        page = page.child(top.min_h(0.0).pb(0.0));
-        top = row()
-            .w_full()
-            .flex_wrap()
-            .center_y()
-            .px(16.0)
-            .py(6.0)
-            .gap(8.0);
-    }
     let show_compact_banner = mem_scope.as_ref().is_some_and(|scope| !scope.persona)
         && mem_cap.is_some_and(|cap| cap.near_limit);
-    if let Some(scope) = &mem_scope {
-        if writable
+    let show_inline_compact = mem_scope.as_ref().is_some_and(|scope| {
+        writable
             && !scope.persona
             && !show_compact_banner
             && !words_now.trim().is_empty()
             && compaction_bot(s, scope).is_some()
-        {
-            top = top.child(compact_button(
-                s,
+    });
+    if !writable || mem_scope.is_some() {
+        let mut top = row().w_full().gap(8.0).center_y().px(16.0).py(6.0);
+        if !writable {
+            top = top.child(crate::view::badge::badge(
+                tr("只读"),
+                crate::view::badge::Tone::Plain,
                 k,
-                path,
-                "memory-compact",
-                shared.error.is_some(),
             ));
         }
-        if narrow {
-            top = top.child(el().grow(1.0));
-        }
-        let history_path = path.to_owned();
-        let history_scope = scope.scope.clone();
-        let toggle = move |s: &mut State| {
-            let ed = s.pages.entry(history_path.clone()).or_default();
-            ed.history_open = !ed.history_open;
-            if ed.history_open {
-                s.dispatch(Action::ReadPanel(memory_history_path(&history_scope)));
-            }
-        };
-        let history = {
-            use crate::view::icon_key::{Look, icon_key};
-            icon_key(
-                "memory-history-toggle",
-                tr("历史版本"),
-                &super::HISTORY,
-                24.0,
-                k,
-                if history_open {
-                    Look::accent()
+        if let (Some(_scope), Some(cap)) = (&mem_scope, mem_cap) {
+            let kb = format!("{:.1}", cap.bytes as f64 / 1024.0);
+            let meter = if cap.persona {
+                format!("{kb} KB\u{2003}64 KB")
+            } else {
+                format!("{kb} KB\u{2003}8 KB")
+            };
+            let ratio = (cap.bytes as f32 / cap.display_limit.max(1) as f32).clamp(0.0, 1.0);
+            let bar_fill = if cap.over_prompt_limit {
+                crate::theme::danger(k)
+            } else if cap.near_limit {
+                k.c.warning.fg
+            } else {
+                k.c.border_focus
+            };
+            let ink = if cap.over_prompt_limit {
+                crate::theme::danger(k)
+            } else if cap.near_limit {
+                k.c.warning.fg
+            } else {
+                k.c.text_muted
+            };
+            let track_w = if narrow { 48.0 } else { 72.0 };
+            let bar = el()
+                .key("memory-capacity-bar")
+                .w(track_w)
+                .h(5.0)
+                .radius(radius::PILL)
+                .fill(k.c.text_base.alpha(0.12))
+                .a11y_hidden()
+                .child(
+                    el().w((track_w * ratio).max(if cap.bytes > 0 { 4.0 } else { 0.0 }))
+                        .h(5.0)
+                        .radius(radius::PILL)
+                        .fill(bar_fill),
+                );
+            let mut meter_row = row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(bar)
+                .child(
+                    text(meter)
+                        .key("memory-capacity-meter")
+                        .font(crate::theme::tnum(font(k, 12.0, 500.0)))
+                        .color(ink)
+                        .min_w(0.0)
+                        .shrink()
+                        .max_lines(1),
+                );
+            if !cap.persona && cap.near_limit {
+                meter_row = meter_row.help(tr(if cap.over_prompt_limit {
+                    "记忆已超过 8 KB，新对话将只加载前 8 KB，建议让 AI 整理去重。"
                 } else {
-                    Look::default()
-                },
-                toggle,
-            )
-            .help(tr("历史版本"))
-        };
-        top = top.child(history);
-    }
-    if show_copy {
-        let content_copy = words_now.as_ref().to_owned();
-        let label = if copied {
-            tr("已复制")
+                    "记忆接近 8 KB 新对话可见上限，建议让 AI 整理去重。"
+                }));
+            }
+            top = top.child(meter_row);
+        }
+        if show_inline_compact {
+            let compact = compact_button(s, k, path, "memory-compact", shared.error.is_some());
+            if narrow {
+                page = page
+                    .child(top.pb(0.0))
+                    .child(
+                        row()
+                            .w_full()
+                            .flex_wrap()
+                            .center_y()
+                            .px(16.0)
+                            .py(6.0)
+                            .gap(8.0)
+                            .child(compact),
+                    )
+                    .child(crate::theme::hairline(k));
+            } else {
+                page = page
+                    .child(top.child(compact))
+                    .child(crate::theme::hairline(k));
+            }
         } else {
-            tr("复制")
-        };
-        let copy = move |s: &mut State, tx: &mut rune::Tx| {
-            tx.copy(content_copy.clone());
-            s.mark_copied(&copy_key);
-            tx.wake_after(std::time::Duration::from_secs(2));
-        };
-        let button = {
-            use crate::view::{icon_key, icons};
-            let glyph = if copied { &icons::CHECK } else { &icons::COPY };
-            icon_key::icon_key_tx(
-                "page-copy",
-                label.clone(),
-                glyph,
-                24.0,
-                k,
-                icon_key::Look::default(),
-                copy,
-            )
-            .help(label)
-        };
-        top = top.child(button);
-    }
-    if let Some(ed) = editor {
-        top = top.children(
-            notes::toggle(k, path, ed, writable)
-                .map(|key| crate::view::conversation::goes_on_typing(s, key)),
-        );
-    }
-    if !writable || mem_scope.is_some() || show_copy || editor.is_some() {
-        page = page.child(top).child(crate::theme::hairline(k));
+            page = page.child(top).child(crate::theme::hairline(k));
+        }
     }
     if let (Some(scope), Some(cap)) = (&mem_scope, mem_cap)
         && (if scope.persona {
@@ -2228,6 +2155,10 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
                                 enter(ed, target);
                             }
                         });
+                    // A memory page is edited section by section, from the keyboard too.
+                    if mem_scope.is_some() {
+                        block = block.focusable(true).focus_halo(k, radius::XS);
+                    }
                 }
                 block
             }
@@ -2352,49 +2283,15 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
                     1.0,
                     3.0,
                     Color::BLACK.alpha(if k.dark { 0.22 } else { 0.05 }),
-                )
-                .hover_group();
+                );
             if let Some((h_idx, h_span)) = heading {
-                let edit_target = blocks.first().copied().unwrap_or((h_idx, h_span));
-                let edit_path = path.to_owned();
-                let header_editing = typing.is_some_and(|ed| ed.span == h_span);
-                let mut head_row = row()
+                let head_row = row()
                     .w_full()
                     .px(16.0)
                     .py(10.0)
                     .gap(8.0)
                     .center_y()
                     .child(render_block(h_idx, h_span).grow(1.0).min_w(0.0));
-                if writable && !header_editing {
-                    head_row = head_row.child(
-                        crate::view::icon_button(
-                            format!("memory-section-edit-{sec_idx}"),
-                            tr("编辑"),
-                            &crate::view::panels::icons::PENCIL,
-                            24.0,
-                            k,
-                            move |s: &mut State| {
-                                if s.pages
-                                    .get(&edit_path)
-                                    .is_some_and(|ed| ed.block.preedit().is_some())
-                                {
-                                    return;
-                                }
-                                if s.pages.get(&edit_path).is_some_and(|ed| ed.block.focused) {
-                                    with(s, &edit_path, sync);
-                                }
-                                if let Some(ed) = s.pages.get_mut(&edit_path) {
-                                    let target = spans(&ed.edit.text)
-                                        .get(edit_target.0)
-                                        .copied()
-                                        .unwrap_or(edit_target.1);
-                                    enter(ed, target);
-                                }
-                            },
-                        )
-                        .group_opacity(0.0, 1.0),
-                    );
-                }
                 card = card.child(head_row);
                 if !blocks.is_empty() {
                     card = card.child(crate::theme::hairline(k));
@@ -2717,6 +2614,88 @@ pub(crate) fn select(ed: &mut Editor, anchor: usize, focus: usize) {
 /// Someone else in a page scene: client id, name, and the words their caret follows.
 #[cfg(any(test, feature = "fixtures"))]
 pub(crate) type ScenePeer<'a> = (&'a str, &'a str, &'a [&'a str]);
+
+pub(super) fn header_tools(s: &State, k: &Kit, path: &str, size: f32) -> Vec<El> {
+    if collab::plain(path) {
+        return Vec::new();
+    }
+    let mut tools = Vec::new();
+    let editor = s.pages.get(path).filter(|ed| ed.base.is_some());
+    if let Some(link) = super::document(s, path) {
+        let shared = link.shared.lock().unwrap();
+        if let Some(r) = shared.replica.as_ref() {
+            let writable = r.writable && !shared.gone;
+            let words_now: std::borrow::Cow<'_, str> = match editor {
+                Some(ed) => std::borrow::Cow::Borrowed(&ed.edit.text),
+                None => std::borrow::Cow::Owned(r.text()),
+            };
+            if !words_now.trim().is_empty() {
+                let copy_key = format!("page-copy:{path}");
+                let copied = s.copied(&copy_key);
+                let content_copy = words_now.into_owned();
+                let label = if copied {
+                    tr("已复制")
+                } else {
+                    tr("复制")
+                };
+                let glyph = if copied {
+                    &crate::view::icons::CHECK
+                } else {
+                    &crate::view::icons::COPY
+                };
+                tools.push(
+                    crate::view::icon_key::icon_key_tx(
+                        "page-copy",
+                        label.clone(),
+                        glyph,
+                        size,
+                        k,
+                        crate::view::icon_key::Look::default(),
+                        move |s: &mut State, tx: &mut rune::Tx| {
+                            tx.copy(content_copy.clone());
+                            s.mark_copied(&copy_key);
+                            tx.wake_after(std::time::Duration::from_secs(2));
+                        },
+                    )
+                    .help(label),
+                );
+            }
+            if let Some(ed) = editor
+                && let Some(toggle) = notes::toggle_sized(k, path, ed, writable, size)
+            {
+                tools.push(crate::view::conversation::goes_on_typing(s, toggle));
+            }
+        }
+    }
+    if let Some(scope) = memory_scope(path) {
+        let history_open = s.pages.get(path).is_some_and(|ed| ed.history_open);
+        let history_path = path.to_owned();
+        let history_scope = scope.scope;
+        tools.push(
+            crate::view::icon_key::icon_key(
+                "memory-history-toggle",
+                tr("历史版本"),
+                &super::HISTORY,
+                size,
+                k,
+                if history_open {
+                    crate::view::icon_key::Look::secondary()
+                } else {
+                    crate::view::icon_key::Look::default()
+                },
+                move |s: &mut State| {
+                    let ed = s.pages.entry(history_path.clone()).or_default();
+                    ed.history_open = !ed.history_open;
+                    if ed.history_open {
+                        s.dispatch(Action::ReadPanel(memory_history_path(&history_scope)));
+                    }
+                },
+            )
+            .help(tr("历史版本")),
+        );
+    }
+    tools
+}
 
 #[cfg(any(test, feature = "fixtures"))]
 pub(crate) fn scene(s: &mut State, path: &str, text: &str, peers: &[ScenePeer]) {

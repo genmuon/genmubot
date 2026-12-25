@@ -249,26 +249,35 @@ pub(super) fn select_button(s: &State, k: &Kit) -> Option<El> {
     let p = current(s).filter(|_| askable(s))?;
     p.image.as_ref()?;
     p.scope.as_ref()?;
-    let label = if p.selecting {
+    let label = tr(if p.selecting {
         "取消圈选"
     } else {
         "圈选区域"
-    };
+    });
+    let look = if p.selecting {
+        crate::view::icon_key::Look::secondary()
+    } else {
+        crate::view::icon_key::Look::default()
+    }
+    .disabled(!can_select(s, p));
     Some(
-        crate::theme::Button::new(tr(label))
-            .compact()
-            .variant(rune_kit::ButtonVariant::Ghost)
-            .disabled(!can_select(s, p))
-            .on_press(|s| {
+        crate::view::icon_key::icon_key(
+            "image-region-select",
+            label,
+            &crate::view::icons::SQUARE,
+            28.0,
+            k,
+            look,
+            |s| {
                 if let Some(p) = &mut s.image_region {
                     p.selecting = !p.selecting;
                     p.drawing = None;
                     p.selection = None;
                     s.content_status = None;
                 }
-            })
-            .build(k)
-            .key("image-region-select"),
+            },
+        )
+        .expanded(p.selecting),
     )
 }
 
@@ -495,9 +504,26 @@ pub(super) fn panel(s: &State, k: &Kit, p: &Preview) -> El {
                 .w_full()
                 .center_y()
                 .justify_end()
+                .flex_wrap()
                 .gap(8.0)
                 .px(12.0)
                 .pt(8.0)
+                .child(
+                    crate::theme::Button::new(tr("取消"))
+                        .control_size(rune_kit::ControlSize::Small)
+                        .variant(rune_kit::ButtonVariant::Ghost)
+                        .disabled(p.preparing.is_some())
+                        .on_press(|s| {
+                            if let Some(p) = &mut s.image_region {
+                                p.selecting = false;
+                                p.drawing = None;
+                                p.selection = None;
+                                s.content_status = None;
+                            }
+                        })
+                        .build(k)
+                        .key("image-region-cancel"),
+                )
                 .child(
                     crate::theme::Button::new(tr("问 Bot"))
                         .control_size(rune_kit::ControlSize::Small)

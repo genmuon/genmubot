@@ -1,157 +1,61 @@
 //! Message reader layout, text/quote parsing cache, and attachment rendering.
 use super::*;
 
-pub(super) fn letter_tools(s: &View<'_>, k: &Kit, width: f32) -> El {
+pub(super) fn letter_tools(s: &View<'_>, k: &Kit) -> El {
     let b = s.mail.mailbox().unwrap();
     let l = b.letter.as_ref().unwrap();
     let blocked = s.mail.busy || !s.ready || s.mail.session.is_none();
     let drafts = b.role() == Some("drafts");
     let elsewhere = drafts && (!l.attachments.is_empty() || l.truncated || !l.bcc.is_empty());
-    let mut tools: Vec<FootTool> = Vec::new();
-    if !elsewhere {
-        tools.push(FootTool {
-            key: "mail-letter-reply",
-            labels: [match (s.mail.compose().is_some(), drafts) {
-                (true, _) => "继续草稿",
-                (false, true) => "继续写",
-                (false, false) => "回复",
-            }; 2],
-            glyph: if drafts {
-                &crate::view::panels::icons::PENCIL
-            } else {
-                &crate::view::icons::REPLY
-            },
-            disabled: blocked,
-            help: None,
-            action: Box::new(|s| {
-                let result = s.mail.reply();
-                action_result(s, result);
-            }),
-        });
-        if !drafts && s.mail.compose().is_none() {
-            if MailState::can_reply_all(l) {
-                tools.push(FootTool {
-                    key: "mail-letter-reply-all",
-                    labels: ["全部回复"; 2],
-                    glyph: &crate::view::icons::USERS,
-                    disabled: blocked,
-                    help: None,
-                    action: Box::new(|s| {
-                        let result = s.mail.reply_all();
-                        action_result(s, result);
-                    }),
-                });
-            }
+    if elsewhere {
+        return row().key("mail-letter-footer").w_full().child(note(
+            tr("这份草稿带附件、密送或太长，请在原来的邮箱里接着写"),
+            k,
+        ));
+    }
+    let mut tools = vec![FootTool {
+        key: "mail-letter-reply",
+        label: match (s.mail.compose().is_some(), drafts) {
+            (true, _) => "继续草稿",
+            (false, true) => "继续写",
+            (false, false) => "回复",
+        },
+        glyph: if drafts {
+            &crate::view::panels::icons::PENCIL
+        } else {
+            &crate::view::icons::REPLY
+        },
+        disabled: blocked,
+        action: Box::new(|s| {
+            let result = s.mail.reply();
+            action_result(s, result);
+        }),
+    }];
+    if !drafts && s.mail.compose().is_none() {
+        if MailState::can_reply_all(l) {
             tools.push(FootTool {
-                key: "mail-letter-forward",
-                labels: ["转发"; 2],
-                glyph: &crate::view::icons::ARROW_RIGHT,
+                key: "mail-letter-reply-all",
+                label: "全部回复",
+                glyph: &crate::view::icons::USERS,
                 disabled: blocked,
-                help: None,
                 action: Box::new(|s| {
-                    let result = s.mail.forward();
+                    let result = s.mail.reply_all();
                     action_result(s, result);
                 }),
             });
         }
+        tools.push(FootTool {
+            key: "mail-letter-forward",
+            label: "转发",
+            glyph: &crate::view::icons::ARROW_RIGHT,
+            disabled: blocked,
+            action: Box::new(|s| {
+                let result = s.mail.forward();
+                action_result(s, result);
+            }),
+        });
     }
-    if !b.pop() {
-        let role = b.role();
-        let to = |to: String| -> Box<dyn Fn(&mut State)> {
-            Box::new(move |s| {
-                let ids = ids(s);
-                let to = to.clone();
-                invoke(s, |scope| MailAction::Move { scope, ids, to });
-            })
-        };
-        if let Some(archive) = b.named("archive").filter(|_| role != Some("archive")) {
-            tools.push(FootTool {
-                key: "mail-archive",
-                labels: ["归档"; 2],
-                glyph: &crate::view::icons::ARCHIVE,
-                disabled: blocked,
-                help: None,
-                action: to(archive.to_owned()),
-            });
-        }
-        if role == Some("junk") {
-            tools.push(FootTool {
-                key: "mail-not-junk",
-                labels: ["不是垃圾邮件", "收件箱"],
-                glyph: &crate::view::icons::INBOX,
-                disabled: blocked,
-                help: None,
-                action: to("INBOX".to_owned()),
-            });
-        } else if let Some(junk) = b.named("junk") {
-            tools.push(FootTool {
-                key: "mail-junk",
-                labels: ["标为垃圾邮件", "垃圾邮件"],
-                glyph: &crate::view::icons::TRIANGLE_ALERT,
-                disabled: blocked,
-                help: None,
-                action: to(junk.to_owned()),
-            });
-        }
-    }
-    tools.push(FootTool {
-        key: "mail-delete",
-        labels: if b.permanent_delete() {
-            ["彻底删除", "彻底删除"]
-        } else {
-            ["删除", "删除"]
-        },
-        glyph: &crate::view::icons::TRASH_2,
-        disabled: blocked,
-        help: None,
-        action: Box::new(|s| {
-            let result = s.mail.request_delete(ids(s));
-            action_result(s, result);
-        }),
-    });
-    let reference = MailRef {
-        island: s.mail.current.clone().unwrap(),
-        folder: b.folder.clone(),
-        id: l.id.clone(),
-    };
-    let to_chat_help = if s.mail.transfer_needs_retry {
-        Some(tr("请先处理待重试的同步"))
-    } else if s.attachment_scope().is_none() {
-        Some(tr("请先在左侧选择一个聊天对话"))
-    } else if !s.attachments_ready() {
-        Some(tr("当前聊天暂不支持添加附件"))
-    } else {
-        None
-    };
-    tools.push(FootTool {
-        key: "mail-to-chat",
-        labels: ["带到当前聊天", "带到聊天"],
-        glyph: &crate::view::icons::PAPERCLIP,
-        disabled: blocked
-            || s.mail.transfer_needs_retry
-            || !s.attachments_ready()
-            || s.attachment_scope().is_none(),
-        help: to_chat_help,
-        action: Box::new(move |s| to_chat(s, reference.clone())),
-    });
-    let keys = foot_row(
-        s,
-        k,
-        width,
-        (!elsewhere).then_some("mail-letter-reply"),
-        tools,
-    );
-    if elsewhere {
-        col()
-            .gap(6.0)
-            .child(note(
-                tr("这份草稿带附件、密送或太长，请在原来的邮箱里接着写"),
-                k,
-            ))
-            .child(keys)
-    } else {
-        keys
-    }
+    foot_row(s, k, tools)
 }
 
 pub(super) const LETTER_CACHE_CAP: usize = 32;

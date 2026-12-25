@@ -2195,7 +2195,6 @@ pub fn pull_card_menu(s: &mut State) {
     s.context_menu = Some(view::context_menu::Target::Card {
         selected: Some(loc(s, "卡片窗", "Card window", "カードウィンドウ").into()),
         link: view::connector_widget::pull::link(s).zip(Some("在 GitHub 打开")),
-        news: false,
     });
 }
 
@@ -5452,6 +5451,14 @@ mod localization_tests {
                 }) {
                     let path = format!("{}/", b.path);
                     let [x, y, w, h] = b.rect;
+                    // Copy and Reset are glyphs, with no words inside to check.
+                    checked += 1;
+                    assert!(
+                        x >= -0.5 && x + w <= 320.5,
+                        "{lang} {} leaves the window: {:?}",
+                        b.path,
+                        b.rect
+                    );
                     for el in elements
                         .iter()
                         .filter(|el| el.path.starts_with(&path) && el.text.is_some())

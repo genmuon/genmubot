@@ -268,10 +268,6 @@ pub(super) fn notice(s: &State, k: &Kit, width: f32, reduced: bool) -> Option<El
 
 pub(super) fn unhidden(s: &State) -> bool {
     s.panel.is_none()
-        || matches!(
-            s.context_menu,
-            Some(super::context_menu::Target::Card { news: true, .. })
-        )
 }
 
 pub(super) fn notice_dismissed(s: &State) -> bool {
@@ -388,10 +384,9 @@ pub(super) fn content(s: &State, k: &Kit, width: f32) -> Option<El> {
     .min_h(52.0)
     .padding(12.0)
     .gap(12.0);
+    let startup = s.startup_update;
     let action_btn = action.map(|(label, command)| {
-        crate::theme::Button::new(label)
-            .variant(ButtonVariant::Submit)
-            .control_size(ControlSize::Regular)
+        let btn = crate::theme::Button::new(label)
             .disabled(s.update_command.is_some())
             .on_press(move |s: &mut State| {
                 let current = matches!(
@@ -405,11 +400,16 @@ pub(super) fn content(s: &State, k: &Kit, width: f32) -> Option<El> {
                 {
                     s.update_command = Some(command);
                 }
-            })
-            .build_beside_chat(s, k)
-            .key("desktop-update-action")
+            });
+        let btn = if startup {
+            btn.variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Regular)
+        } else {
+            btn.compact().variant(ButtonVariant::Neutral)
+        };
+        btn.build_beside_chat(s, k).key("desktop-update-action")
     });
-    let dismissible = !s.startup_update
+    let dismissible = !startup
         && matches!(
             status,
             UpdateNotice::Downloading(_) | UpdateNotice::Ready(_) | UpdateNotice::Failed(_)
@@ -419,7 +419,7 @@ pub(super) fn content(s: &State, k: &Kit, width: f32) -> Option<El> {
             "desktop-update-dismiss",
             tr("稍后"),
             &super::icons::X,
-            28.0,
+            24.0,
             k,
             s.update_command.is_some(),
             |s: &mut State| {
@@ -427,12 +427,13 @@ pub(super) fn content(s: &State, k: &Kit, width: f32) -> Option<El> {
             },
         )
     });
-    if s.startup_update {
+    if startup {
         content = content.children(action_btn);
     } else if action_btn.is_some() || dismiss_btn.is_some() {
         content = content.child(
             row()
                 .gap(8.0)
+                .flex_wrap()
                 .center_y()
                 .children(action_btn)
                 .children(dismiss_btn),
@@ -753,14 +754,7 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
         .child(header)
         .child(col().w_full().grow(1.0).min_h(0.0).mt(14.0).child(list))
         .child(footer);
-    let card = super::readable::readable(card).on_secondary_press(|s: &mut State, at, tx| {
-        let target = super::context_menu::Target::Card {
-            selected: super::context_menu::selection(tx),
-            link: None,
-            news: true,
-        };
-        super::context_menu::open(s, target, at)
-    });
+    let card = super::readable::readable(card);
 
     if super::popout::in_prompt(s) {
         return vec![
@@ -1264,7 +1258,8 @@ mod tests {
         rt.settle_all();
         rt.frame(0.0);
         assert!(rt.find("release-notes").is_some());
-        let (x, y) = rt.find("context-item-1").expect("关闭");
+        assert!(rt.state.panel.is_none());
+        let (x, y) = rt.find("release-notes-close").unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);

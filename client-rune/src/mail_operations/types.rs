@@ -70,9 +70,6 @@ pub struct MailUi {
     /// The mailbox just signed in: once its status names the address, ask to make its
     /// assistant, as the web does after a sign-in.
     pub offer_bot: Option<String>,
-    /// The key of the draft's foot under the pointer: it opens out into words, the rest are
-    /// glyphs. None is Send.
-    pub foot_hover: Option<&'static str>,
 }
 
 impl MailUi {

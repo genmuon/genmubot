@@ -63,6 +63,12 @@ pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
         layer = screen::overlays(s, k, view);
     } else if page == Some(routines::PAGE) {
         layer = routines::overlays(s, k, view);
+    } else if s.panel.is_none()
+        && !super::bot_details::showing(s)
+        && super::stage::shows(s, super::stage::MARKET)
+        && s.stage.market == super::market::sheet::APPS
+    {
+        layer = connections::overlays(s, k);
     }
     if !layer.is_empty() {
         return layer;
@@ -880,42 +886,56 @@ pub(crate) fn owned_team_rows(
             ),
             None => title.grow(1.0).min_w(0.0),
         };
-        let action = if deleting {
+        if deleting {
             let key = format!("owned-team-retry-deletion-{id}");
             let id = id.to_owned();
             // The relay reserves the team only after the initial deletion was confirmed.
-            (!super::quota::PHONE).then(|| {
+            let action = (!super::quota::PHONE).then(|| {
                 small_action(k, &key, "删除团队", busy, move |s| {
                     retry_deletion(s, id.clone(), online)
                 })
-            })
-        } else {
-            let id = id.to_owned();
-            let connect = small_action(
-                k,
-                &format!("owned-team-open-{id}"),
-                "连接",
-                busy || !online,
-                move |s| select(s, Some(id.clone())),
-            );
-            // A greyed key says why when the pointer rests on it.
-            Some(if online {
-                connect
-            } else {
+            });
+            rows.push(
                 row()
-                    .help(tr(owned_team_server_status(team)))
-                    .child(connect)
-            })
-        };
-        rows.push(
-            row()
+                    .w_full()
+                    .min_h(32.0)
+                    .center_y()
+                    .gap(8.0)
+                    .padding(8.0)
+                    .child(words)
+                    .children(action),
+            );
+        } else {
+            let disabled = busy || !online;
+            let id = id.to_owned();
+            let mut line = row()
+                .key(format!("owned-team-open-{id}"))
+                .role("button")
+                .label(name.to_owned())
+                .focusable(!disabled)
+                .disabled(disabled)
                 .w_full()
+                .min_h(32.0)
                 .center_y()
                 .gap(8.0)
                 .padding(8.0)
+                .radius(crate::theme::radius::MD)
                 .child(words)
-                .children(action),
-        );
+                .child(
+                    rune::icon(&super::icons::CHEVRON_RIGHT, 14.0)
+                        .color(k.c.icon_base)
+                        .a11y_hidden(),
+                );
+            if !online {
+                line = line.help(tr(owned_team_server_status(team)));
+            }
+            rows.push(if disabled {
+                line.opacity(0.5)
+            } else {
+                super::list_row::states(k, line, false)
+                    .on_press(move |s: &mut State| select(s, Some(id.clone())))
+            });
+        }
     }
     list(k, rows)
 }
@@ -1173,7 +1193,7 @@ fn title(panel: &str) -> &str {
         "providers" => "模型供应商",
         vault::PERSONAL_PAGE => "保险箱",
         "usage" => "用量",
-        routines::PAGE => "自动化中心",
+        routines::PAGE => "定时任务",
         super::conversation::READINESS_PANEL => "检查开发环境",
         super::conversation::COMPUTER_GRANTS_PANEL => super::conversation::COMPUTER_GRANTS_TITLE,
         "mail" => "邮箱",
@@ -1659,7 +1679,7 @@ fn settings_nav(s: &State, current: &str, k: &Kit, mobile: bool) -> El {
                     super::nav_row(
                         k,
                         "settings-routines",
-                        &tr("自动化中心"),
+                        &tr("定时任务"),
                         &icons::CALENDAR_CLOCK,
                         false,
                         MOBILE_ROW,
@@ -1981,9 +2001,9 @@ fn new_bot(s: &State, k: &Kit) -> El {
         k,
         "new-bot-dialog",
         &tr(if team {
-            "创建团队 Bot"
+            "新建团队 Bot"
         } else {
-            "创建新 Bot"
+            "新建 Bot"
         }),
         body,
         (!team && crate::capabilities::local_chat_import(s))
@@ -2984,7 +3004,7 @@ mod tests {
                     }
                     if id == "usage"
                         && let Some(prev) =
-                            seen.insert(icons::CALENDAR_CLOCK.name, "routines(自动化中心)".into())
+                            seen.insert(icons::CALENDAR_CLOCK.name, "routines(定时任务)".into())
                     {
                         panic!(
                             "duplicate mobile settings icon {}: {prev} and routines",

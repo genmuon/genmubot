@@ -2926,17 +2926,16 @@ fn calendar(s: &State, k: &Kit, id: &str, kind: &'static str) -> (Option<El>, El
                 .truncate(),
             )
     } else {
-        theme::Button::new(week_range_label(week))
-            .control_size(rune_kit::ControlSize::Small)
-            .variant(rune_kit::ButtonVariant::Neutral)
-            .disabled(!s.ready)
-            .on_press(nav(0))
-            .build_beside_chat(s, k)
-            .key(format!("calendar-today{tail}"))
-            .help(tr("回到今天"))
-            .min_h(28.0)
-            .grow(1.0)
-            .min_w(0.0)
+        row().grow(1.0).min_w(0.0).h(28.0).center().child(
+            theme::Button::new(week_range_label(week))
+                .compact()
+                .variant(rune_kit::ButtonVariant::Neutral)
+                .disabled(!s.ready)
+                .on_press(nav(0))
+                .build_beside_chat(s, k)
+                .key(format!("calendar-today{tail}"))
+                .help(tr("回到今天")),
+        )
     };
     let tool = |part, tip, glyph: &'static rune::Icon, off, on: fn(&mut State, &'static str)| {
         icon_button_off(

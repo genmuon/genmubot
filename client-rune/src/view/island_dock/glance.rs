@@ -412,18 +412,20 @@ pub(super) fn menu(
         return list;
     };
     let (stack, target) = (stack_menu(s, id), id.to_owned());
-    list = list.item(
-        "glance-preview",
-        tr("速览"),
-        close_and(move |s| {
-            if stack {
-                s.island_dock.glance.dismiss();
-                press(s, &target);
-            } else {
-                enter(s, &target, true);
-            }
-        }),
-    );
+    if stack || current(s) != Some(id) {
+        list = list.item(
+            "glance-preview",
+            tr("速览"),
+            close_and(move |s| {
+                if stack {
+                    s.island_dock.glance.dismiss();
+                    press(s, &target);
+                } else {
+                    enter(s, &target, true);
+                }
+            }),
+        );
+    }
     if let Some(fam) = links::family(s, &b)
         && links::members(s, fam).len() > 1
     {
@@ -431,9 +433,9 @@ pub(super) fn menu(
         list = list.item(
             "glance-stack",
             tr(if group(s, id).is_some() {
-                "拆分书签"
+                "分开显示"
             } else {
-                "堆叠同类书签"
+                "合并同类图标"
             }),
             close_and(move |s| toggle_stack(s, &target)),
         );
@@ -445,7 +447,7 @@ pub(super) fn menu(
         let target = id.to_owned();
         list = list.item(
             "glance-remove",
-            tr("移除书签"),
+            tr("从边栏移除"),
             close_and(move |s| links::remove(s, &target)),
         );
     }

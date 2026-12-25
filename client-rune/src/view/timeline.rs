@@ -2702,86 +2702,90 @@ pub(super) fn tools_menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
     if menu.reactions_only {
         return Some(super::menu::Menu::new(148.0).raw(emojis, 128.0, 32.0));
     }
-    let mut list = super::menu::Menu::new(232.0)
-        .raw(emojis, 128.0, 32.0)
-        .item("message-reply", tr("回复"), |s| {
-            let Some((menu, message)) = tools_target(s) else {
-                return;
-            };
-            let entry = menu.entry;
-            let user = message["role"] == "user";
-            let text = message_text(message);
-            let name = (!user).then(|| {
-                let selected = s
-                    .bots
-                    .iter()
-                    .find(|b| b["id"].as_str() == s.selected.as_deref());
-                selected
-                    .and_then(|room| super::room::speaker(s, room, message))
-                    .and_then(|b| b["name"].as_str())
-                    .or_else(|| message["from"].as_str())
-                    .or_else(|| selected.and_then(|b| b["name"].as_str()))
-                    .unwrap_or("Bot")
-                    .to_owned()
-            });
-            let from = if user {
-                ReplyFrom::User
-            } else {
-                ReplyFrom::Bot
-            };
-            s.queue_reply(entry, from, &text, name);
-            super::panels::close(s);
-        })
-        .icon(&icons::REPLY)
-        .item_tx("message-copy", tr("复制"), |s, tx| {
-            let picked = s
-                .message_menu
-                .as_ref()
-                .and_then(|menu| menu.selected.clone());
-            if let Some(text) =
-                picked.or_else(|| tools_target(s).map(|(_, message)| message_text(message)))
-            {
-                tx.copy(text);
-                super::panels::close(s);
-            }
-        })
-        .icon(&icons::COPY);
-    let latest = latest_turn(s);
-    if let Some(task) = editable_turn(s, message, latest).map(str::to_owned) {
+    let pointer_menu = s.menu_at.is_some();
+    let mut list = super::menu::Menu::new(232.0);
+    if pointer_menu {
         list = list
-            .item("message-edit", tr("编辑"), move |s| {
-                let valid = s.ready
-                    && !s.busy
-                    && !s.running
-                    && !s.chat_loading
-                    && tools_target(s)
-                        .and_then(|(_, message)| editable_turn(s, message, latest_turn(s)))
-                        == Some(task.as_str());
-                if valid {
-                    edit_turn(s, &task);
-                }
+            .raw(emojis, 128.0, 32.0)
+            .item("message-reply", tr("回复"), |s| {
+                let Some((menu, message)) = tools_target(s) else {
+                    return;
+                };
+                let entry = menu.entry;
+                let user = message["role"] == "user";
+                let text = message_text(message);
+                let name = (!user).then(|| {
+                    let selected = s
+                        .bots
+                        .iter()
+                        .find(|b| b["id"].as_str() == s.selected.as_deref());
+                    selected
+                        .and_then(|room| super::room::speaker(s, room, message))
+                        .and_then(|b| b["name"].as_str())
+                        .or_else(|| message["from"].as_str())
+                        .or_else(|| selected.and_then(|b| b["name"].as_str()))
+                        .unwrap_or("Bot")
+                        .to_owned()
+                });
+                let from = if user {
+                    ReplyFrom::User
+                } else {
+                    ReplyFrom::Bot
+                };
+                s.queue_reply(entry, from, &text, name);
                 super::panels::close(s);
             })
-            .icon(&super::panels::icons::PENCIL)
-            .disabled(off);
-    }
-    if let Some(task) = regenerable_turn(message, latest).map(str::to_owned) {
-        list = list
-            .item("message-regenerate", tr("重新生成"), move |s| {
-                let valid = s.ready
-                    && !s.busy
-                    && !s.running
-                    && !s.chat_loading
-                    && tools_target(s)
-                        .and_then(|(_, message)| regenerable_turn(message, latest_turn(s)))
-                        == Some(task.as_str());
-                if valid {
-                    s.dispatch(Action::Retry(task.clone()));
+            .icon(&icons::REPLY)
+            .item_tx("message-copy", tr("复制"), |s, tx| {
+                let picked = s
+                    .message_menu
+                    .as_ref()
+                    .and_then(|menu| menu.selected.clone());
+                if let Some(text) =
+                    picked.or_else(|| tools_target(s).map(|(_, message)| message_text(message)))
+                {
+                    tx.copy(text);
+                    super::panels::close(s);
                 }
-                super::panels::close(s);
             })
-            .icon(&icons::REFRESH)
-            .disabled(off);
+            .icon(&icons::COPY);
+        let latest = latest_turn(s);
+        if let Some(task) = editable_turn(s, message, latest).map(str::to_owned) {
+            list = list
+                .item("message-edit", tr("编辑"), move |s| {
+                    let valid = s.ready
+                        && !s.busy
+                        && !s.running
+                        && !s.chat_loading
+                        && tools_target(s)
+                            .and_then(|(_, message)| editable_turn(s, message, latest_turn(s)))
+                            == Some(task.as_str());
+                    if valid {
+                        edit_turn(s, &task);
+                    }
+                    super::panels::close(s);
+                })
+                .icon(&super::panels::icons::PENCIL)
+                .disabled(off);
+        }
+        if let Some(task) = regenerable_turn(message, latest).map(str::to_owned) {
+            list = list
+                .item("message-regenerate", tr("重新生成"), move |s| {
+                    let valid = s.ready
+                        && !s.busy
+                        && !s.running
+                        && !s.chat_loading
+                        && tools_target(s)
+                            .and_then(|(_, message)| regenerable_turn(message, latest_turn(s)))
+                            == Some(task.as_str());
+                    if valid {
+                        s.dispatch(Action::Retry(task.clone()));
+                    }
+                    super::panels::close(s);
+                })
+                .icon(&icons::REFRESH)
+                .disabled(off);
+        }
     }
     list = list
         .item("message-save", tr("存到资料空间"), |s| {
@@ -2799,11 +2803,7 @@ pub(super) fn tools_menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
         list = list
             .item(
                 "message-bookmark",
-                tr(if bookmarked {
-                    "取消收藏"
-                } else {
-                    "收藏消息"
-                }),
+                tr(if bookmarked { "取消收藏" } else { "收藏" }),
                 move |s| {
                     super::panels::close(s);
                     if s.ready && !s.busy {
@@ -2821,7 +2821,7 @@ pub(super) fn tools_menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
     if let Some(task_id) = forkable_task(s, message, &menu.scope.conversation.bot) {
         let fork_off = off || s.handoff_in_flight.is_some();
         list = list
-            .item("message-fork", tr("从此处分叉"), move |s| {
+            .item("message-fork", tr("从这里新开对话"), move |s| {
                 super::panels::close(s);
                 s.queue_fork_thread(task_id.clone());
             })

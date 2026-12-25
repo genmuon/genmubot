@@ -144,19 +144,6 @@ impl<'a> View<'a> {
             state.mail.current = previous;
         }
     }
-    /// Hover is not a choice of mailbox: it reaches this pane's own state and leaves the
-    /// active one as it was.
-    pub fn hover(
-        &self,
-        f: impl Fn(&mut State, bool) + 'static,
-    ) -> impl Fn(&mut State, bool, &mut rune::Tx) + 'static {
-        let owner = self.owner.clone();
-        move |state, inside, _| {
-            let previous = std::mem::replace(&mut state.mail.current, owner.island.clone());
-            f(state, inside);
-            state.mail.current = previous;
-        }
-    }
     pub fn secondary(
         &self,
         f: impl Fn(&mut State, rune::PointerPress, &mut rune::Tx) + 'static,

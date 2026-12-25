@@ -2260,7 +2260,7 @@ fn message_reactions_and_turn_deletion_use_the_selected_entry() {
     })];
     let mut rt = runtime(s, (1120.0, 780.0));
     hover(&mut rt, "message-bubble");
-    rt.tap_key("message-tools-7");
+    rt.tap_key("message-react-7");
     let menu = rect(&rt, "workbench-menu");
     let more = rect(&rt, "message-reaction-more");
     assert!(menu[2] < 200.0, "the menu is {} wide", menu[2]);

@@ -2266,13 +2266,14 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
     let path = item["path"].as_str().unwrap_or_default();
     let kind = item["kind"].as_str().unwrap_or_default();
     let versions = kind == "history";
+    let key_size = if super::quota::PHONE { 36.0 } else { 28.0 };
     let mut header = super::reader::bar("space-card-header");
     if versions {
         header = header.child(icon_button(
             "space-card-back",
             tr("返回"),
             &icons::ARROW_LEFT,
-            28.0,
+            key_size,
             k,
             back,
         ));
@@ -2285,7 +2286,7 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
             "space-card-read",
             tr("返回"),
             &icons::ARROW_LEFT,
-            28.0,
+            key_size,
             k,
             move |s| {
                 close_card(s);
@@ -2315,7 +2316,7 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
                                 "space-card-chat",
                                 genmubot_client_core::i18n::t("和 {0} 聊", &[&bot_name]),
                                 &super::panels::icons::BOT,
-                                28.0,
+                                key_size,
                                 k,
                                 move |s| {
                                     close_card(s);
@@ -2327,16 +2328,37 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
                     .flatten(),
             )
             .children(
-                ((matches!(kind, "page" | "table" | "text") || sheet::is_sheet(item))
+                (!versions && kind == "table")
+                    .then(|| grid::csv_button(s, k, path, key_size))
+                    .flatten(),
+            )
+            .children(if !versions && matches!(kind, "page" | "text") {
+                page::header_tools(s, k, path, key_size)
+            } else {
+                Vec::new()
+            })
+            .children(
+                (!versions
+                    && (matches!(kind, "page" | "table" | "text") || sheet::is_sheet(item))
                     && page::memory_scope(path).is_none())
-                .then(|| icon_button("space-history", tr("历史"), &HISTORY, 28.0, k, open_history)),
+                .then(|| {
+                    icon_button(
+                        "space-history",
+                        tr("历史"),
+                        &HISTORY,
+                        key_size,
+                        k,
+                        open_history,
+                    )
+                    .help(tr("历史"))
+                }),
             )
             .child(super::full_key(s, k))
             .child(icon_button(
                 "space-card-close",
                 tr("关闭面板"),
                 &icons::X,
-                28.0,
+                key_size,
                 k,
                 close_card,
             ));
@@ -3316,12 +3338,33 @@ pub(super) fn menu_anchor(s: &State, panel: &str) -> Option<String> {
     if matches!(panel, ADD | CRUMBS | BATCH_MOVE) {
         return Some(panel.to_owned());
     }
-    let path = s.space.menu.as_ref()?["path"].as_str()?;
+    let item = s.space.menu.as_ref()?;
+    if item["trashed"] == true {
+        let id = item["id"].as_str()?;
+        return s
+            .menu_at
+            .is_none()
+            .then(|| format!("space-trash-more-{id}"));
+    }
+    let path = item["path"].as_str()?;
     s.menu_at.is_none().then(|| format!("space-more-{path}"))
 }
 
 pub(super) fn item_menu(s: &State) -> Option<super::menu::Menu> {
     let item = s.space.menu.clone()?;
+    if item["trashed"] == true {
+        let id = item["id"].as_str()?.to_owned();
+        let gone = item;
+        return Some(
+            super::menu::Menu::new(200.0)
+                .item(format!("space-purge-{id}"), tr("彻底删除"), move |s| {
+                    super::panels::close(s);
+                    s.space.deleting = Some(gone.clone());
+                })
+                .icon(&icons::TRASH_2)
+                .danger(),
+        );
+    }
     let path = item["path"].as_str()?.to_owned();
     let name = item["name"].as_str().unwrap_or_default().to_owned();
     let deleting = item.clone();
@@ -3568,6 +3611,14 @@ fn rename(s: &State, k: &Kit, path: &str) -> El {
             .key("space-rename-input")
             .grow(1.0)
             .min_w(0.0),
+        )
+        .child(
+            crate::theme::Button::new(tr("取消"))
+                .control_size(rune_kit::ControlSize::Small)
+                .variant(rune_kit::ButtonVariant::Ghost)
+                .on_press(|s: &mut State| s.space.renaming = None)
+                .build_beside_chat(s, k)
+                .key("space-rename-cancel"),
         )
         .child(
             crate::theme::Button::new(tr("保存"))
@@ -3825,6 +3876,7 @@ fn moving(s: &State, k: &Kit, item: &Value, writable: bool) -> El {
             row()
                 .w_full()
                 .gap(8.0)
+                .flex_wrap()
                 .center_y()
                 .child(
                     text(genmubot_client_core::i18n::t(
@@ -3888,7 +3940,11 @@ fn trash(s: &State, k: &Kit) -> El {
                     let id = item["id"].as_str().unwrap_or_default().to_owned();
                     let path = item["path"].as_str().unwrap_or_default().to_owned();
                     let lead = mark(item).el(24.0, k);
-                    let (back, gone) = ((path.clone(), id.clone()), item.clone());
+                    let (back, mut trashed) = ((path.clone(), id.clone()), item.clone());
+                    trashed["trashed"] = true.into();
+                    let more_key = format!("space-trash-more-{id}");
+                    s.motion.mark_mounted_anchor(&more_key);
+                    let menu_item = trashed.clone();
                     let trailing = row()
                         .gap(2.0)
                         .center_y()
@@ -3909,19 +3965,20 @@ fn trash(s: &State, k: &Kit) -> El {
                             )
                             .help(tr("恢复")),
                         )
-                        .child(super::icon_button_off_corner(
-                            format!("space-purge-{id}"),
-                            tr("彻底删除"),
-                            &icons::TRASH_2,
-                            28.0,
-                            crate::theme::radius::XS,
-                            k,
-                            off,
-                            move |s| {
-                                s.space.deleting = Some(gone.clone());
-                            },
-                        ));
-                    list_row(
+                        .child(
+                            super::icon_button_off_corner(
+                                more_key,
+                                tr("更多操作"),
+                                &MORE,
+                                28.0,
+                                crate::theme::radius::XS,
+                                k,
+                                off,
+                                move |s| open_menu(s, &menu_item, None),
+                            )
+                            .help(tr("更多操作")),
+                        );
+                    let mut line = list_row(
                         k,
                         format!("space-trashed-{id}"),
                         lead,
@@ -3931,7 +3988,13 @@ fn trash(s: &State, k: &Kit) -> El {
                         Some(trailing),
                     )
                     // Where it goes back to; beside the name it left the name no room.
-                    .help(place_name(s, &path))
+                    .help(place_name(s, &path));
+                    if !off {
+                        line = line.on_secondary_press(move |s, at, _| {
+                            open_menu(s, &trashed, Some(at));
+                        });
+                    }
+                    line
                 })
                 .collect();
             super::grouped(k, rows)
@@ -4214,7 +4277,19 @@ fn version(s: &State, k: &Kit, path: &str, id: &str, said: &Result<String, Strin
             }
         }
     };
-    let mut buttons = row().gap(8.0).self_start().child(
+    let mut buttons = row().gap(8.0).flex_wrap().self_start();
+    if !whole && !first {
+        buttons = buttons.child(
+            crate::theme::Button::new(tr("撤销这次改动"))
+                .control_size(rune_kit::ControlSize::Small)
+                .variant(rune_kit::ButtonVariant::Ghost)
+                .disabled(off)
+                .on_press(send(true))
+                .build_beside_chat(s, k)
+                .key("space-version-undo"),
+        );
+    }
+    buttons = buttons.child(
         crate::theme::Button::new(tr("恢复这一版"))
             .control_size(rune_kit::ControlSize::Small)
             .variant(rune_kit::ButtonVariant::Submit)
@@ -4225,17 +4300,6 @@ fn version(s: &State, k: &Kit, path: &str, id: &str, said: &Result<String, Strin
     );
     if whole {
         return col().w_full().child(buttons);
-    }
-    if !first {
-        buttons = buttons.child(
-            crate::theme::Button::new(tr("撤销这次改动"))
-                .control_size(rune_kit::ControlSize::Small)
-                .variant(rune_kit::ButtonVariant::Ghost)
-                .disabled(off)
-                .on_press(send(true))
-                .build_beside_chat(s, k)
-                .key("space-version-undo"),
-        );
     }
     let version = list_viewport(
         "space-version",

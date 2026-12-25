@@ -116,7 +116,7 @@ pub(super) fn title(s: &State) -> &'static str {
     } else if s.room.id.is_some() {
         "成员和名称"
     } else {
-        "创建协作"
+        "新建协作"
     }
 }
 
@@ -689,7 +689,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                     } else if editing {
                         "保存"
                     } else {
-                        "创建协作"
+                        "新建协作"
                     }))
                     .variant(ButtonVariant::Submit)
                     .disabled(if editing && choosing && !room.needs_lead {

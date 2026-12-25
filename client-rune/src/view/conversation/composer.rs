@@ -356,7 +356,7 @@ pub(crate) fn goes_on_typing(s: &State, key: El) -> El {
     if typing(s, super::quota::PHONE) {
         super::icon_key::keeps_typing(key, super::quota::PHONE)
     } else {
-        key
+        key.preserve_focus_on_press(false)
     }
 }
 
@@ -532,29 +532,29 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
         };
         let promote = if message.held {
             let (task, expected) = (task.clone(), expected.clone());
-            let resume = link_capsule(
-                k,
-                &format!("queue-resume-{task}"),
-                &tr("继续"),
-                k.c.text_accent,
-                None,
+            let resume_label = tr("继续");
+            Some(
+                super::icon_key::icon_key(
+                    format!("queue-resume-{task}"),
+                    resume_label.clone(),
+                    &icons::PLAY,
+                    size,
+                    k,
+                    super::icon_key::Look::accent().disabled(disabled || message.receiving),
+                    move |s: &mut State| {
+                        if let Some(scope) = s.composition_scope() {
+                            s.dispatch(Action::EditQueued {
+                                scope,
+                                task: task.clone(),
+                                expected: expected.clone(),
+                                content: expected.clone(),
+                                resume: true,
+                            });
+                        }
+                    },
+                )
+                .help(resume_label),
             )
-            .disabled(disabled)
-            .on_press(move |s: &mut State| {
-                if let Some(scope) = s.composition_scope() {
-                    s.dispatch(Action::EditQueued {
-                        scope,
-                        task: task.clone(),
-                        expected: expected.clone(),
-                        content: expected.clone(),
-                        resume: true,
-                    });
-                }
-            });
-            Some(super::icon_key::keeps_typing(
-                resume.h(size),
-                super::quota::PHONE,
-            ))
         } else {
             // Up, as the send key: this one goes ahead of the turn that is running.
             can_promote_queued(s, message).then(|| {
@@ -1751,14 +1751,32 @@ pub(super) fn composer(
                 .role("status")
             }))
             .children(editing_this.then(|| {
-                banner_row(
-                    k,
-                    "composer-editing-turn",
-                    None,
-                    (tr("编辑"), k.c.text_muted, false),
-                    ("cancel-edit-turn", tr("取消")),
-                    |s| s.cancel_edit_turn(),
-                )
+                let cancel_label = tr("取消");
+                row()
+                    .key("composer-editing-turn")
+                    .w_full()
+                    .pl(16.0)
+                    .pr(if super::quota::PHONE { 8.0 } else { 12.0 })
+                    .pt(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(tr("编辑"))
+                            .font(font(k, 12.0, 500.0))
+                            .color(k.c.text_muted)
+                            .grow(1.0),
+                    )
+                    .child(
+                        icon_button(
+                            "cancel-edit-turn",
+                            cancel_label.clone(),
+                            &icons::X,
+                            if super::quota::PHONE { 28.0 } else { 24.0 },
+                            k,
+                            |s| s.cancel_edit_turn(),
+                        )
+                        .help(cancel_label),
+                    )
             }))
             // What is being answered rides in the box with the answer.
             .children(

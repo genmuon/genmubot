@@ -9,27 +9,6 @@ const PIN_BYTES: usize = 384 * 1024;
 const RECENT: usize = 128;
 const EDIT_BYTES: usize = 128 * 1024;
 
-thread_local! {
-    static COPY_WIDTH_CACHE: Cell<Option<(u32, &'static str, f32)>> = const { Cell::new(None) };
-}
-
-fn copy_button_width(k: &Kit, copy: &str, copied: &str) -> f32 {
-    let key = (
-        T::line(k, 12.0).to_bits(),
-        genmubot_client_core::i18n::current(),
-    );
-    if let Some((bits, lang, w)) = COPY_WIDTH_CACHE.get()
-        && (bits, lang) == key
-    {
-        return w;
-    }
-    let face = font(k, 12.0, 600.0);
-    let m = |s| rune::text::measure(s, &[], face, None).0;
-    let w = m(copy).max(m(copied)).ceil() + 24.0;
-    COPY_WIDTH_CACHE.set(Some((key.0, key.1, w)));
-    w
-}
-
 #[derive(Default)]
 pub(crate) struct Replies {
     fields: VecDeque<(String, Value)>,
@@ -409,25 +388,51 @@ pub(super) fn button(
         s.backend_session,
         missing_widget(s, p, owner),
     );
-    let mut width = None;
     let b = match p["action"].as_str() {
-        Some("reset") => Button::new(tr("恢复默认"))
-            .disabled(s.replies.values(&id).is_none())
-            .on_press(move |s| {
-                if s.backend_session == session {
-                    reset(s, &id);
-                }
-            }),
+        Some("reset") => {
+            let disabled = s.replies.values(&id).is_none();
+            return crate::view::icon_key::icon_key(
+                "widget-reset",
+                tr("恢复默认"),
+                &crate::view::icons::RESET,
+                crate::view::panels::KEY,
+                k,
+                crate::view::icon_key::Look::default().disabled(disabled),
+                move |s| {
+                    if s.backend_session == session {
+                        reset(s, &id);
+                    }
+                },
+            );
+        }
         Some("copy") => {
-            let (copy, copied) = (tr("复制"), tr("已复制"));
-            width = Some(copy_button_width(k, &copy, &copied));
+            let done = s.copied(&id);
+            let label = tr(if done { "已复制" } else { "复制" });
+            let glyph = if done {
+                &crate::view::icons::CHECK
+            } else {
+                &crate::view::icons::COPY
+            };
             let content = root.clone();
-            Button::new(if s.copied(&id) { copied } else { copy }).on_press_tx(move |s, tx| {
-                if s.backend_session == session {
-                    tx.copy(reply::markdown(&content));
-                    s.mark_copied(&id);
-                }
-            })
+            let look = if done {
+                crate::view::icon_key::Look::accent()
+            } else {
+                crate::view::icon_key::Look::default()
+            };
+            return crate::view::icon_key::icon_key_tx(
+                "widget-copy",
+                label,
+                glyph,
+                crate::view::panels::KEY,
+                k,
+                look,
+                move |s, tx| {
+                    if s.backend_session == session {
+                        tx.copy(reply::markdown(&content));
+                        s.mark_copied(&id);
+                    }
+                },
+            );
         }
         Some(action @ ("github" | "mail" | "reply" | "widget")) => {
             if !drawn(s, p) {
@@ -486,21 +491,13 @@ pub(super) fn button(
         }
         _ => return el(),
     };
-    let button = b
-        .variant(match p["action"].as_str() {
-            Some("reset") => V::Ghost,
-            Some("copy") if facts.has_input && !facts.has_primary => V::Submit,
-            Some("copy") => V::Neutral,
-            _ if gone || (p["secondary"] == true && facts.has_primary) => V::Neutral,
-            _ => V::Submit,
-        })
-        .control_size(rune_kit::ControlSize::Small)
-        .build_wrapped(k);
-    if let Some(w) = width {
-        button.w(w)
+    b.variant(if gone || (p["secondary"] == true && facts.has_primary) {
+        V::Neutral
     } else {
-        button
-    }
+        V::Submit
+    })
+    .control_size(rune_kit::ControlSize::Small)
+    .build_wrapped(k)
 }
 
 fn live_id<'a>(s: &State, root: &'a Value, owner: &str) -> Option<&'a str> {

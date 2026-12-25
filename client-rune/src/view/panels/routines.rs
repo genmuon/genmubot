@@ -629,14 +629,16 @@ pub(crate) fn header_actions(s: &State, k: &Kit) -> El {
     let can_create = !off && !no_bots;
     let mut actions = row().gap(4.0).center_y();
     if !form_open {
-        let mut create = super::primary_key(
-            k,
+        let mut create = super::super::icon_key::icon_key(
             "routines-new",
-            "新建",
+            tr("新建"),
             &crate::view::icons::PLUS,
-            !can_create,
+            28.0,
+            k,
+            super::super::icon_key::Look::accent().disabled(!can_create),
             |s| open_create(s, None),
-        );
+        )
+        .help(tr("新建"));
         if no_bots {
             create = create.help(tr("暂无可创建定时任务的 Bot"));
         }
@@ -644,7 +646,7 @@ pub(crate) fn header_actions(s: &State, k: &Kit) -> El {
             "routines-refresh",
             tr("刷新"),
             &icons::REFRESH,
-            super::KEY,
+            28.0,
             k,
             off,
             refresh,

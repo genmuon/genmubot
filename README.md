@@ -48,8 +48,8 @@ Quit other editions first. The default profile (`~/.genmubot-rune`) and port (44
 1. **Open Genmubot Personal.** It starts its own local server. No sign-up.
 2. **Connect one model provider.** Genmubot can use a CLI you’re already signed in to. If prompted, pick one CLI, enter an API key, or choose OpenCode’s free models. Confirm the appearance and set up your main Bot. You can add more providers later in *Settings → Model providers*.
 3. **Talk to your main Bot** (the one with the star). Try: *"Make me a daily to-do widget with checkboxes and due dates."*
-4. **Add more Bots** with *New → Create new Bot*, one per job. To bring your context along, choose *Migrate from another AI*.
-5. **Work with several Bots.** Choose *New → Create collaboration*, select 2–6 Bots and choose a lead. Send the lead your request, review the task flow and select *Confirm and start*.
+4. **Add more Bots** with *New → New Bot*, one per job. To bring your context along, choose *Migrate from another AI*.
+5. **Work with several Bots.** Choose *New → New collaboration*, select 2–6 Bots and choose a lead. Send the lead your request, review the task flow and select *Confirm and start*.
 
 For help, choose *Ask Kitty* from the avatar menu or beside an error. *Back* returns you to your conversation.
 
@@ -105,7 +105,7 @@ Writing code? Turn on **Developer mode** in *Settings → General* for the GitHu
 - **Multi-Engine Bot Workbench** — Run long-lived bots via Codex, Claude Code, OpenCode, Antigravity, Grok Build, or the built-in direct HTTP API bridge (OpenAI, Anthropic, Google Gemini). Native session resume, mid-run steering, per-bot private workspaces, persistent `MEMORY.md`, `skills/`, routines, and global search.
 - **Bot access and approvals** — Each Bot has its own access level (`Read-only`, `Workspace`, `Full`). On macOS and Linux, Bots you create start with `Full`. You can reduce access at any time. Find pending questions and approvals under **Needs you** in the Bot sidebar. Open a question to reply in its original chat. Review high-risk actions such as SSH deployments, sending mail, computer use and destructive GitHub writes in the main window. See [docs/security.md](docs/security.md) for the exact trust model and sandbox boundaries.
 - **Dynamic Island & Desktop Widgets** — Drag the Bot list or any widget out of the main window onto your desktop, then shrink it to an icon. The Bot list, Usage, Mail, GitHub and Calendar can also become a Dynamic Island. While a Bot works or something waits for you, the Bot list's island widens to say so and shows how many requests are waiting; click it to open the list, then answer in the chat.
-- **Zero-Friction AI Migration** — Migrate from ChatGPT, Claude, Gemini, DeepSeek, or local CLI tools right inside *Create new Bot → Migrate from another AI*:
+- **Zero-Friction AI Migration** — Migrate from ChatGPT, Claude, Gemini, DeepSeek, or local CLI tools right inside *New Bot → Migrate from another AI*:
   1. **Paste Memory** (one-click export prompt to summarize your context from any AI)
   2. **Import Files** (ChatGPT & Claude official `.zip` / `conversations.json` / `memories.json`, `CLAUDE.md`, `AGENTS.md`, `.cursorrules`, and open migration JSON)
   3. **Local CLI** (read-only Codex & Claude Code JSONL transcripts with automatic secret scanning & redaction)

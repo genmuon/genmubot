@@ -131,28 +131,14 @@ pub(super) fn settings_body(s: &View<'_>, k: &Kit) -> El {
             account = account.child(crate::theme::hairline(k));
             account = if let Some(b) = s.mail.mailbox().filter(|b| b.status.is_some()) {
                 if address.is_none() || b.relogin {
-                    account = account
+                    account
                         .child(crate::view::field::field(
                             k,
                             tr("邮箱挂件名"),
                             false,
                             copy(name, k),
                         ))
-                        .child(sign_in(s, k));
-                    if b.relogin && s.mail.microsoft.is_none() {
-                        account = account.child(
-                            row().w_full().justify_end().child(
-                                crate::theme::Button::new(tr("取消"))
-                                    .control_size(ControlSize::Small)
-                                    .variant(ButtonVariant::Ghost)
-                                    .disabled(blocked)
-                                    .on_press(s.action(cancel_relogin))
-                                    .build_beside_chat(s, k)
-                                    .key("mail-relogin-cancel"),
-                            ),
-                        );
-                    }
-                    account
+                        .child(sign_in(s, k))
                 } else {
                     account.child(settings(s, k))
                 }

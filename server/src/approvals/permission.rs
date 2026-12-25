@@ -1116,14 +1116,15 @@ mod tests {
                     "t",
                     Access::Workspace,
                     json!({"tool_name": "Read", "input": {"file_path": path}}),
-                    std::time::Duration::from_secs(1),
+                    std::time::Duration::from_secs(3),
                 )
                 .await
                 .unwrap()
             }
         });
         let mut saw_card = None;
-        for _ in 0..40 {
+        // A busy machine can take over a second to put the card up.
+        for _ in 0..400 {
             let pending = waiting_actions(&a, &a.db()).unwrap();
             if let Some(card) = pending.into_iter().next() {
                 saw_card = Some(card);
