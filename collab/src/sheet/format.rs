@@ -38,8 +38,9 @@ pub(crate) fn builtin(id: u32) -> Option<&'static str> {
     })
 }
 
-/// The code without quoted text, escapes and [colour] or [$-411] brackets.
-fn bare(code: &str) -> String {
+/// The code without quoted text, escapes and [colour] or [$-411] brackets. Of a count such as `[h]`
+/// its `[` stays.
+pub(super) fn bare(code: &str) -> String {
     let mut out = String::new();
     let mut chars = code.chars();
     while let Some(c) = chars.next() {
@@ -55,16 +56,25 @@ fn bare(code: &str) -> String {
                 chars.next();
             }
             '[' => {
-                for c in chars.by_ref() {
-                    if c == ']' {
-                        break;
-                    }
+                let inside: String = chars.by_ref().take_while(|&c| c != ']').collect();
+                if elapsed(&inside).is_some() {
+                    out.push('[');
                 }
             }
             c => out.push(c),
         }
     }
     out
+}
+
+/// The seconds in what `[h]`, `[mm]` or `[s]` counts, whatever was in its brackets.
+fn elapsed(inside: &str) -> Option<i64> {
+    match inside.to_lowercase().as_str() {
+        "h" | "hh" => Some(3600),
+        "m" | "mm" => Some(60),
+        "s" | "ss" => Some(1),
+        _ => None,
+    }
 }
 
 pub(super) fn is_date(code: &str) -> bool {
@@ -92,7 +102,8 @@ pub fn show(value: f64, code: &str) -> String {
     if code == "@" {
         return general(value);
     }
-    if is_date(code) {
+    // `[h]` alone is no date, and edits as its number, but shows a count of hours.
+    if is_date(code) || bare(code).contains('[') {
         return date(value, code);
     }
     let shown = number(if negative { -value } else { value }, code);
@@ -128,7 +139,8 @@ pub fn general(value: f64) -> String {
 /// Halves away from zero, as Excel rounds; `format!` rounds them to even.
 fn rounded(value: f64, decimals: usize) -> f64 {
     let scale = 10f64.powi(decimals as i32);
-    let scaled = value * scale;
+    // Of the digits Excel goes by: 1.005 is a half there and not in binary.
+    let scaled = super::formula::fifteen(value * scale);
     if scaled.is_finite() && scaled.abs() < 1e15 {
         scaled.round() / scale
     } else {
@@ -503,11 +515,12 @@ fn date(value: f64, code: &str) -> String {
                     .position(|&c| c == ']')
                     .map_or(chars.len(), |p| i + p);
                 let inside: String = chars[i + 1..end].iter().collect();
-                let lower = inside.to_lowercase();
-                if lower == "h" || lower == "hh" {
-                    let hours = (value * 24.0).floor() as i64;
-                    out.push_str(&hours.to_string());
-                    last_was_hour = true;
+                if let Some(unit) = elapsed(&inside) {
+                    // From whole seconds, as the minutes beside it: 14 hours is a little less in
+                    // binary.
+                    let count = ((value * 86400.0).round() as i64).div_euclid(unit);
+                    out.push_str(&format!("{count:0width$}", width = inside.len()));
+                    last_was_hour = unit == 3600;
                 }
                 i = end + 1;
                 continue;
@@ -627,6 +640,11 @@ mod tests {
         assert_eq!(show(-5.0, "0;(0)"), "(5)");
         assert_eq!(show(12345.0, "0.00E+00"), "1.23E+04");
         assert_eq!(show(3.0, "0\"件\""), "3件");
+        // Halves that binary has a little below.
+        assert_eq!(show(1.005, "0.00"), "1.01");
+        assert_eq!(show(-1.015, "#,##0.00"), "-1.02");
+        assert_eq!(show(0.285, "0%"), "29%");
+        assert_eq!(show(1.0049, "0.00"), "1.00");
     }
 
     #[test]
@@ -638,6 +656,21 @@ mod tests {
         assert_eq!(show(0.5, "h:mm AM/PM"), "12:00 PM");
         assert_eq!(show(45000.0, "d-mmm-yy"), "15-Mar-23");
         assert_eq!(serial(2023, 3, 15), 45000.0);
+        let hours = |n: f64| n / 24.0;
+        for (value, code, shown) in [
+            (hours(8.0) + hours(6.0), "[h]:mm", "14:00"),
+            (hours(30.5), "[h]:mm:ss", "30:30:00"),
+            (hours(5.0), "[hh]:mm", "05:00"),
+            (hours(1.5) + 30.0 / 86400.0, "[mm]:ss", "90:30"),
+            (hours(0.5), "[ss]", "1800"),
+            (hours(30.0), "[h]", "30"),
+            (3.0, "[Red]0", "3"),
+            // A unit in brackets, as words, is no count.
+            (5.0, "0.00\" [m]\"", "5.00 [m]"),
+            (5.0, "0.0\\ \\[m]", "5.0 [m]"),
+        ] {
+            assert_eq!(show(value, code), shown, "{code}");
+        }
         // What a date cell gives to edit is what a save reads back.
         for (value, code, shown) in [
             (45000.0, "yyyy\"年\"m\"月\"d\"日\"", "2023/3/15"),

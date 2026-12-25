@@ -549,6 +549,10 @@ fn reads_and_writes_in_a_bots_folder_never_follow_a_link() {
         std::fs::read_to_string(theirs.join("credentials.json")).unwrap(),
         "secret"
     );
+    // A name as long as a disk takes leaves no room to build another from it.
+    let long = bot.join("n".repeat(255));
+    workspace_files::write_strict(&long, b"long").unwrap();
+    std::fs::remove_file(long).unwrap();
     let mode = std::fs::metadata(bot.join("MEMORY.md"))
         .unwrap()
         .permissions()

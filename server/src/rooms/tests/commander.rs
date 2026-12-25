@@ -802,6 +802,84 @@ async fn cancelled_and_unknown_actions_settle_commander_room_steps_to_failed() {
     assert_eq!(recovered["tasks"][0]["status"], "failed");
 }
 
+async fn delete_bot(a: &App, id: &str) {
+    // The fixture's hold on the Bot's lane ends first.
+    a.db()
+        .execute(
+            "UPDATE tasks SET status='completed' WHERE id='hold-'||?1",
+            [id],
+        )
+        .unwrap();
+    let _ = bot_config::delete(State(a.clone()), Path(id.to_owned()))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn deleting_a_worker_closes_its_card_and_fails_its_step() {
+    let (a, _dir, room) = fixture().await;
+    let (_, worker, _) = started(&a, &room).await;
+    let card = worker_card(&a, &worker, "one");
+    finish(&a, &worker, "Waiting on approval");
+    assert_eq!(board(&a, &room)["tasks"][0]["status"], "running");
+    delete_bot(&a, "a").await;
+    assert_eq!(board(&a, &room)["tasks"][0]["status"], "failed");
+    let closed: i64 = a
+        .db()
+        .query_row(
+            "SELECT count(*) FROM events WHERE task_id=?1 AND kind='connector_action_finished'
+             AND json_extract(data,'$.action_id')=?2",
+            params![worker, card["id"].as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(closed, 1);
+}
+
+#[tokio::test]
+async fn a_plan_whose_commander_was_deleted_can_be_given_another() {
+    for phase in ["proposed", "review", "failed", "paused"] {
+        let (a, _dir, room) = fixture().await;
+        let lead = request(&a, &room, "Plan it").await;
+        input(&a, &lead);
+        propose(&a, &lead, &plan());
+        a.db()
+            .execute(
+                "UPDATE room_coordination SET plan=json_set(plan,'$.phase',?2) WHERE room_id=?1",
+                params![room, phase],
+            )
+            .unwrap();
+        let reseat = || {
+            let seats = json!({"members":["c","a","d"]});
+            set_members(
+                State(a.clone()),
+                Path(room.clone()),
+                Json(serde_json::from_value(seats).unwrap()),
+            )
+        };
+        assert_eq!(reseat().await.unwrap_err().0, StatusCode::CONFLICT);
+        delete_bot(&a, "b").await;
+        // A member still at work keeps the seats as they are.
+        a.db()
+            .execute_batch(&format!(
+                "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('busy','c','','queued','busy');
+                 INSERT INTO room_runs(task_id,room_id,hops) VALUES('busy','{room}',0);"
+            ))
+            .unwrap();
+        assert_eq!(reseat().await.unwrap_err().0, StatusCode::CONFLICT);
+        a.db()
+            .execute("UPDATE tasks SET status='completed' WHERE id='busy'", [])
+            .unwrap();
+        let _ = reseat().await.unwrap();
+        let board = board(&a, &room);
+        assert_eq!(
+            (&board["commander"], &board["phase"]),
+            (&json!("c"), &json!("idle")),
+            "{phase}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn wake_queues_commander_chat_even_when_isolated_report_is_queued() {
     let (a, _dir, room) = fixture().await;

@@ -263,7 +263,7 @@ pub(super) fn wake(
         return Ok(false);
     }
     if interrupt {
-        quiet_down(a, tx, room, member)?;
+        quiet_down(tx, room, member)?;
     }
     queue_turn(a, tx, room, member, "")?;
     Ok(true)
@@ -322,21 +322,21 @@ pub fn supplement(
     let task =
         supplement_target(c, room, author)?.ok_or_else(|| conflict("请在协作页面管理成员"))?;
     let lead = coordination::lead(c, room)?;
-    bot_workbench::steer_as(a, c, &lead, &thread(room), "", author)?;
+    bot_workbench::steer_as(c, &lead, &thread(room), "", author)?;
     let turn = queue_turn(a, c, room, &lead, SUPPLEMENTED)?;
     bot_workbench::go_first(c, &task, &turn)?;
     delivered(c, said)?;
     Ok(vec![lead])
 }
 /// Cuts short what a member is saying in this room, so the new round hears it fresh.
-fn quiet_down(a: &App, c: &Connection, room: &str, member: &str) -> Result<(), ApiError> {
+fn quiet_down(c: &Connection, room: &str, member: &str) -> Result<(), ApiError> {
     let running: i64 = c.query_row(
         "SELECT count(*) FROM room_runs r JOIN tasks t ON t.id=r.task_id WHERE r.room_id=?1 AND t.bot_id=?2 AND t.status='running'",
         params![room, member],
         |r| r.get(0),
     )?;
     if running > 0 {
-        bot_workbench::steer_as(a, c, member, &thread(room), "", None)?;
+        bot_workbench::steer_as(c, member, &thread(room), "", None)?;
     }
     Ok(())
 }

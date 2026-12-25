@@ -1,8 +1,12 @@
 //! Stdio MCP bridge. Holds no credentials: everything goes through the run's tool lease.
 use crate::tool_proxy::ProxyConfig;
+use futures_util::{stream::FuturesUnordered, StreamExt};
 use serde_json::{json, Value};
-use std::io;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+use std::{cell::Cell, io};
+use tokio::{
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt},
+    sync::RwLock,
+};
 
 const VERSION: &str = "2025-06-18";
 const MAX_LINE: usize = 2 * 1024 * 1024;
@@ -34,18 +38,21 @@ fn tool_page(tools: Value, cursor: &Value) -> Option<Value> {
 
 struct Bridge {
     proxy: ProxyConfig,
-    initialized: bool,
-    ready: bool,
+    initialized: Cell<bool>,
+    ready: Cell<bool>,
+    /// The lease's own rule, kept here too so calls wait their turn in the order they came.
+    busy: RwLock<()>,
 }
 impl Bridge {
     fn new(proxy: ProxyConfig) -> Self {
         Self {
             proxy,
-            initialized: false,
-            ready: false,
+            initialized: Cell::new(false),
+            ready: Cell::new(false),
+            busy: RwLock::new(()),
         }
     }
-    async fn handle(&mut self, request: Value) -> Option<Value> {
+    async fn handle(&self, request: Value) -> Option<Value> {
         let id = request.get("id").cloned();
         if !request.is_object()
             || request["jsonrpc"] != "2.0"
@@ -58,8 +65,8 @@ impl Bridge {
         }
         let method = request["method"].as_str().unwrap();
         let Some(id) = id else {
-            if method == "notifications/initialized" && self.initialized {
-                self.ready = true;
+            if method == "notifications/initialized" && self.initialized.get() {
+                self.ready.set(true);
             }
             // Notifications never invoke tools or generate a response.
             return None;
@@ -70,7 +77,7 @@ impl Bridge {
         }
         let result = match method {
             "initialize" => {
-                if self.initialized {
+                if self.initialized.get() {
                     return Some(error(id, -32600, "Already initialized"));
                 }
                 if !params["protocolVersion"].is_string()
@@ -79,11 +86,11 @@ impl Bridge {
                 {
                     return Some(error(id, -32602, "Invalid initialization parameters"));
                 }
-                self.initialized = true;
+                self.initialized.set(true);
                 json!({"protocolVersion": VERSION, "capabilities":{"tools":{"listChanged":false}}, "serverInfo":{"name":"genmubot", "version":env!("CARGO_PKG_VERSION")}, "instructions":INSTRUCTIONS})
             }
             "ping" => json!({}),
-            _ if !self.ready => return Some(error(id, -32000, "Initialize first")),
+            _ if !self.ready.get() => return Some(error(id, -32000, "Initialize first")),
             "tools/list" => match self.proxy.list().await {
                 Ok(tools) => match tool_page(tools, &params["cursor"]) {
                     Some(page) => page,
@@ -96,6 +103,7 @@ impl Bridge {
                     return Some(error(id, -32602, "Missing tool name"));
                 };
                 let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+                let _permit = crate::tool_proxy::permit(&self.busy, name).await;
                 match self.proxy.call(name, arguments).await {
                     // Tools that return more than text (screenshots) shape their own content.
                     Ok(value) => match value.get("mcp_content") {
@@ -149,18 +157,44 @@ async fn read_line<R: AsyncBufRead + Unpin>(input: &mut R) -> io::Result<Option<
 async fn serve<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     mut input: R,
     mut output: W,
-    mut bridge: Bridge,
+    bridge: Bridge,
 ) -> io::Result<()> {
-    while let Some(line) = read_line(&mut input).await? {
-        let response = match serde_json::from_slice(&line) {
-            Ok(request) => bridge.handle(request).await,
-            Err(_) => Some(error(Value::Null, -32700, "Parse error")),
+    let bridge = &bridge;
+    let mut running = FuturesUnordered::new();
+    loop {
+        let line = {
+            let mut next = std::pin::pin!(read_line(&mut input));
+            loop {
+                tokio::select! {
+                    // Each request starts, and takes its place in line, before the next is read.
+                    biased;
+                    Some(response) = running.next() => answer(&mut output, response).await?,
+                    line = &mut next => break line,
+                }
+            }
         };
-        if let Some(response) = response {
-            output.write_all(response.to_string().as_bytes()).await?;
-            output.write_all(b"\n").await?;
-            output.flush().await?;
-        }
+        let line = match line {
+            Ok(Some(line)) => line,
+            ended => {
+                while let Some(response) = running.next().await {
+                    answer(&mut output, response).await?;
+                }
+                return ended.map(drop);
+            }
+        };
+        running.push(async move {
+            match serde_json::from_slice(&line) {
+                Ok(request) => bridge.handle(request).await,
+                Err(_) => Some(error(Value::Null, -32700, "Parse error")),
+            }
+        });
+    }
+}
+async fn answer<W: AsyncWrite + Unpin>(output: &mut W, response: Option<Value>) -> io::Result<()> {
+    if let Some(response) = response {
+        output.write_all(response.to_string().as_bytes()).await?;
+        output.write_all(b"\n").await?;
+        output.flush().await?;
     }
     Ok(())
 }
@@ -222,9 +256,85 @@ mod tests {
         .unwrap();
         let text = String::from_utf8(output).unwrap();
         assert!(!text.contains(&lease.config().token));
-        text.lines()
+        by_id(&text)
+    }
+    /// Answers come as they are ready. Each is told by its id.
+    fn by_id(text: &str) -> Vec<Value> {
+        let mut answers: Vec<Value> = text
+            .lines()
             .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
+            .collect();
+        answers.sort_by_key(|answer| answer["id"].as_i64());
+        answers
+    }
+    #[tokio::test]
+    async fn a_waiting_permission_card_holds_up_no_other_call() {
+        use std::sync::{Arc, Mutex};
+        const CARD: &str = crate::approvals::permission::TOOL;
+        let decided = Arc::new(tokio::sync::Notify::new());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let seen = log.clone();
+        let exec: crate::tool_proxy::Executor = Arc::new(move |name, args| {
+            let (decided, log) = (decided.clone(), log.clone());
+            Box::pin(async move {
+                if name == CARD {
+                    decided.notified().await;
+                    return Ok(json!({"behavior":"allow"}));
+                }
+                let step = format!("{name} {}", args["n"]);
+                log.lock().unwrap().push(format!("{step} starts"));
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                log.lock().unwrap().push(format!("{step} ends"));
+                if args["n"] == 4 {
+                    decided.notify_one();
+                }
+                Ok(json!(step))
+            })
+        });
+        let tools = json!([{"name":CARD},{"name":"write"},{"name":"space_read"}]);
+        let lease = crate::tool_proxy::ToolLease::start(tools, exec, None)
+            .await
+            .unwrap();
+        let call = |id: i64, name: &str| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":{"n":id}}});
+        let input = [
+            init(),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            call(2, CARD),
+            call(3, "write"),
+            call(4, "space_read"),
+        ]
+        .map(|request| request.to_string())
+        .join("\n");
+        let mut output = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            serve(
+                input.as_bytes(),
+                &mut output,
+                Bridge::new(lease.config().clone()),
+            ),
+        )
+        .await
+        .expect("the card held up the other calls")
+        .unwrap();
+        let answers = by_id(std::str::from_utf8(&output).unwrap());
+        assert_eq!(answers.len(), 4);
+        for (answer, text) in answers[1..]
+            .iter()
+            .zip(["allow", "write 3", "space_read 4"])
+        {
+            assert!(answer.to_string().contains(text), "{answer}");
+        }
+        // A read sent after a write still waits for it.
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "write 3 starts",
+                "write 3 ends",
+                "space_read 4 starts",
+                "space_read 4 ends"
+            ]
+        );
     }
     #[tokio::test]
     async fn mcp_reaches_tools_through_the_lease() {
@@ -333,11 +443,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let responses: Vec<Value> = String::from_utf8(output)
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
+        let responses = by_id(std::str::from_utf8(&output).unwrap());
         let text_out = responses[1]["result"]["content"][0]["text"]
             .as_str()
             .unwrap();

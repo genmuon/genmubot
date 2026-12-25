@@ -211,7 +211,6 @@ pub async fn serve(
         .route("/setup/start", post(start))
         .route("/setup/resend", post(resend))
         .route("/setup/verify", post(verify))
-        .route("/setup/move", post(take_place))
         .with_state(s.clone());
     let waiting = s.clone();
     let served = axum::serve(listener, router)
@@ -274,17 +273,9 @@ async fn status(
     Query(asked): Query<HashMap<String, String>>,
 ) -> Json<Value> {
     let locale = asked.get("locale").map_or("en", String::as_str);
-    let mut moving = s.a.hooks.lifecycle().primary_move_status(&s.a);
-    if let Some(error) = moving["error"]
-        .as_str()
-        .map(|error| settings::translated(locale, "server", error).to_owned())
-    {
-        moving["error"] = json!(error);
-    }
     Json(json!({
         "problem": s.problem.as_ref().map(|problem| problem.in_language(locale)),
         "done": s.done.load(Ordering::SeqCst),
-        "move": moving,
     }))
 }
 
@@ -349,7 +340,7 @@ async fn end(s: &Setup, asked: &Asked) -> ApiResult {
         return Err(conflict("已经设置好了"));
     }
     match (s.finish)(s.a.clone()).await {
-        // The GenmuID has another primary: the page asks whether this one takes its place.
+        // The GenmuID has another primary: the page says so and stays open for another account.
         Ok(done) if done["kind"] == "elsewhere" => {
             s.done.store(false, Ordering::SeqCst);
             Ok(Json(done))
@@ -363,81 +354,6 @@ async fn end(s: &Setup, asked: &Asked) -> ApiResult {
             Err(error)
         }
     }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Moving {
-    code: String,
-    #[serde(default)]
-    locale: String,
-    /// A backup folder on this machine, when the old primary is gone.
-    #[serde(default)]
-    from: Option<std::path::PathBuf>,
-    #[serde(default)]
-    empty: bool,
-}
-
-async fn take_place(State(s): State<Arc<Setup>>, Json(moving): Json<Moving>) -> ApiResult {
-    let locale = moving.locale.clone();
-    replace(&s, moving)
-        .await
-        .map_err(|error| in_language(&locale, error))
-}
-
-/// This server in place of the GenmuID's primary, once the page signed in. Done, it is set up
-/// and restarts with the data it took over: the container's restart policy brings it back.
-async fn replace(s: &Arc<Setup>, moving: Moving) -> ApiResult {
-    let asked = Asked {
-        code: moving.code,
-        email: String::new(),
-        locale: String::new(),
-        otp: String::new(),
-    };
-    s.allow(&asked)?;
-    if !s.verified.load(Ordering::SeqCst) {
-        return Err(conflict("请先登录 GenmuID"));
-    }
-    if s.done.swap(true, Ordering::SeqCst) {
-        return Err(conflict("已经设置好了"));
-    }
-    let task =
-        s.a.hooks
-            .lifecycle()
-            .primary_move_take_place(&s.a, json!({"from": moving.from, "empty": moving.empty}))
-            .await;
-    let task = match task {
-        Ok(task) => task,
-        Err(error) => {
-            s.done.store(false, Ordering::SeqCst);
-            return Err(error);
-        }
-    };
-    let after = s.clone();
-    tokio::spawn(async move {
-        if matches!(task.await, Ok(Ok(()))) {
-            mark_done(&after.a.data_dir());
-            // Long enough for the page, asking every 2 seconds, to read that it is done.
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            after.closed.notify_one();
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-            restart();
-        } else {
-            after.done.store(false, Ordering::SeqCst);
-        }
-    });
-    Ok(Json(s.a.hooks.lifecycle().primary_move_status(&s.a)))
-}
-
-/// Stops as a SIGTERM would, so the data that was taken over is opened afresh on the way back.
-fn restart() {
-    #[cfg(unix)]
-    // SAFETY: signalling this process itself; the server's own handler takes it.
-    unsafe {
-        libc::kill(libc::getpid(), libc::SIGTERM);
-    }
-    #[cfg(not(unix))]
-    std::process::exit(0);
 }
 
 #[cfg(test)]
@@ -560,7 +476,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn another_primary_leaves_setup_open_and_moving_needs_the_sign_in() {
+    async fn another_primary_is_reported_without_a_takeover_and_leaves_setup_open() {
         let finish: Finish = Box::new(|_| {
             Box::pin(async { Ok(json!({"kind": "elsewhere", "name": "Studio", "online": true})) })
         });
@@ -574,17 +490,6 @@ mod tests {
             finish,
             closed: Notify::new(),
         });
-        let moving = || Moving {
-            code: "ABCDEFGH".into(),
-            locale: String::new(),
-            from: None,
-            empty: true,
-        };
-        assert!(replace(&s, moving())
-            .await
-            .unwrap_err()
-            .1
-            .contains("请先登录"));
         // Signed in already, so finishing asks the relay only.
         s.verified.store(true, Ordering::SeqCst);
         let asked = Asked {
@@ -596,9 +501,9 @@ mod tests {
         let Json(done) = end(&s, &asked).await.unwrap();
         assert_eq!(done["kind"], "elsewhere");
         assert!(!s.done.load(Ordering::SeqCst));
-        // A move that cannot start leaves the page free to try again.
-        assert!(replace(&s, moving()).await.is_err());
-        assert!(!s.done.load(Ordering::SeqCst));
+        let page = include_str!("setup.html");
+        assert!(page.contains(r#"t("elsewhere", done.name)"#));
+        assert!(!page.contains("/setup/move"));
     }
 
     #[test]

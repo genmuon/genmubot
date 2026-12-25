@@ -60,7 +60,8 @@ pub struct SyncHub {
     islands: AtomicU64,
     prefs: AtomicU64,
     waiting: AtomicU64,
-    chat_rev: RwLock<HashMap<String, u64>>,
+    /// Each chat's revision, and how many of its bumps were more than a running reply's stream.
+    chat_rev: RwLock<HashMap<String, (u64, u64)>>,
     etag_cache: RwLock<HashMap<EtagRouteKey, EtagCacheEntry>>,
     notify: Notify,
     // Subscribers are idle while a model streams. Wake them only on a new input.
@@ -134,13 +135,24 @@ impl SyncHub {
     }
 
     pub fn bump_chat(&self, bot_id: &str) {
-        if bot_id.is_empty() {
-            return;
+        self.bump_shared(bot_id, false);
+    }
+
+    /// `stream`: only output of a running reply was added, which a short poll carries whole.
+    pub(crate) fn bump_shared(&self, bot_id: &str, stream: bool) {
+        if !bot_id.is_empty() {
+            self.bump_keys(&[bot_id], 1, stream);
         }
+    }
+
+    fn bump_keys(&self, keys: &[&str], first: u64, stream: bool) {
         {
             let mut map = self.chat_rev.write().unwrap_or_else(|e| e.into_inner());
-            let rev = map.entry(bot_id.to_owned()).or_insert(1);
-            *rev = rev.saturating_add(1);
+            for key in keys {
+                let (rev, details) = map.entry((*key).to_owned()).or_insert((first, 0));
+                *rev = rev.saturating_add(1);
+                *details = details.saturating_add(u64::from(!stream));
+            }
         }
         self.notify.notify_waiters();
     }
@@ -148,19 +160,16 @@ impl SyncHub {
     /// Bump a member-scoped private thread revision on a shared team bot (and the admin aggregate
     /// key for that bot) without bumping the shared `bot_id` key read by other members.
     pub fn bump_private_chat(&self, bot_id: &str, owner: &str) {
+        self.bump_private(bot_id, owner, false);
+    }
+
+    fn bump_private(&self, bot_id: &str, owner: &str, stream: bool) {
         if bot_id.is_empty() || owner.is_empty() {
             return;
         }
         let user_key = Self::user_chat_key(bot_id, owner);
         let admin_key = Self::admin_chat_key(bot_id);
-        {
-            let mut map = self.chat_rev.write().unwrap_or_else(|e| e.into_inner());
-            let u = map.entry(user_key).or_insert(0);
-            *u = u.saturating_add(1);
-            let a = map.entry(admin_key).or_insert(0);
-            *a = a.saturating_add(1);
-        }
-        self.notify.notify_waiters();
+        self.bump_keys(&[&user_key, &admin_key], 0, stream);
     }
 
     /// Prune all chat revision entries (shared and private-scoped) for a deleted/purged bot.
@@ -195,8 +204,9 @@ impl SyncHub {
         self.waiting.fetch_add(1, Ordering::SeqCst);
         {
             let mut map = self.chat_rev.write().unwrap_or_else(|e| e.into_inner());
-            for rev in map.values_mut() {
+            for (rev, details) in map.values_mut() {
                 *rev = rev.saturating_add(1);
+                *details = details.saturating_add(1);
             }
         }
         self.etag_cache
@@ -278,12 +288,21 @@ impl SyncHub {
 
     pub fn chat_revision(&self, bot_id: &str) -> u64 {
         let map = self.chat_rev.read().unwrap_or_else(|e| e.into_inner());
-        map.get(bot_id).copied().unwrap_or(1)
+        map.get(bot_id).map_or(1, |(rev, _)| *rev)
     }
 
     pub fn scoped_chat_revision(&self, key: &str) -> u64 {
         let map = self.chat_rev.read().unwrap_or_else(|e| e.into_inner());
-        map.get(key).copied().unwrap_or(0)
+        map.get(key).map_or(0, |(rev, _)| *rev)
+    }
+
+    /// Moves when a chat changed in more than its running reply. `user` is whose private
+    /// conversation or read marks count too. A short poll that returns an old value is answered
+    /// in full, so every plain bump reaches the client and only the stream writer opts out.
+    pub(crate) fn chat_details(&self, bot_id: &str, user: Option<&str>) -> u64 {
+        let map = self.chat_rev.read().unwrap_or_else(|e| e.into_inner());
+        let details = |key: &str| map.get(key).map_or(0, |(_, details)| *details);
+        details(bot_id) + user.map_or(0, |user| details(&Self::user_chat_key(bot_id, user)))
     }
 
     pub fn snapshot(&self, bot: Option<&str>) -> SyncSnapshot {
@@ -302,13 +321,18 @@ impl SyncHub {
 /// Bump chat revision for `bot`, scoping `u-*` private conversations on shared team bots to
 /// the thread's owner (plus admins) so other members viewing the same team bot do not see activity.
 pub fn bump_chat_for_thread(a: &crate::App, bot: &str, thread: &str) {
+    bump_thread(a, bot, thread, false);
+}
+
+/// [`bump_chat_for_thread`], or only for the stream of a running reply ([`SyncHub::bump_shared`]).
+pub(crate) fn bump_thread(a: &crate::App, bot: &str, thread: &str, stream: bool) {
     if a.hooks.policy().shared(a) {
         if let Some(owner) = a.hooks.policy().central_private_thread_owner(bot, thread) {
-            a.sync.bump_private_chat(bot, owner);
+            a.sync.bump_private(bot, owner, stream);
             return;
         }
     }
-    a.sync.bump_chat(bot);
+    a.sync.bump_shared(bot, stream);
 }
 
 #[derive(Clone, Copy, Debug, Default)]

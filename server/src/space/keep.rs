@@ -226,11 +226,15 @@ pub fn version_bytes(keep: &FsPath, key: &str, id: &str) -> Option<Vec<u8>> {
     std::fs::read(dir.join(id)).ok()
 }
 
-/// `bytes` in place of `path`, all at once: a reader sees the old file or the new one.
+/// `bytes` in place of `path`, all at once: a reader sees the old file or the new one. Who may
+/// read it stays the same.
 pub fn save_bytes(path: &FsPath, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
     let mut saved = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(FsPath::new(".")))?;
     saved.write_all(bytes)?;
+    if let Ok(metadata) = std::fs::symlink_metadata(path) {
+        let _ = saved.as_file().set_permissions(metadata.permissions());
+    }
     saved.persist(path)?;
     Ok(())
 }
@@ -393,6 +397,8 @@ fn at_or_under(path: &str, key: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Moves the history at `from` with its payload. The caller found nothing at `to`, so a history
+/// there outlived a file deleted outside the app and goes once the payload is in its place.
 /// Detaches the old shelves before the payload moves. At their destination, the old path in
 /// shelf.json keeps them private until the payload commits. The second result is registration
 /// of the history after that commit; its failure must never undo permissions on a live item.
@@ -402,17 +408,19 @@ pub fn with_moved_history<T>(
     to: &str,
     move_payload: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<(T, io::Result<()>)> {
-    let shelves = shelves(keep, |path| {
+    let (orphans, shelves): (Vec<_>, Vec<_>) = shelves(keep, |path| {
         at_or_under(path, from) || at_or_under(path, to)
-    })?;
-    if shelves
-        .iter()
-        .any(|(_, shelf)| at_or_under(&shelf.path, to))
-    {
-        return Err(io::ErrorKind::AlreadyExists.into());
-    }
+    })?
+    .into_iter()
+    .partition(|(_, shelf)| at_or_under(&shelf.path, to));
+    let mut aside = Vec::new();
     let mut pending = Vec::new();
     let result = (|| {
+        for (dir, _) in orphans {
+            let waiting = dir.with_extension(Uuid::new_v4().simple().to_string());
+            std::fs::rename(&dir, &waiting)?;
+            aside.push((waiting, dir));
+        }
         for (dir, shelf) in shelves {
             let path = format!("{to}{}", &shelf.path[from.len()..]);
             let target = shelf_dir(keep, &path);
@@ -434,9 +442,15 @@ pub fn with_moved_history<T>(
                     );
                 }
             }
+            for (waiting, dir) in aside {
+                let _ = std::fs::rename(waiting, dir);
+            }
             return Err(error);
         }
     };
+    for (waiting, _) in aside {
+        let _ = std::fs::remove_dir_all(waiting);
+    }
     let mut registered = Ok(());
     for (_, target, mut shelf, path) in pending {
         shelf.path = path;
@@ -566,7 +580,7 @@ pub fn settle(
     write_json(&file, &all).map_err(|_| "没能存下评论")
 }
 
-fn forget(keep: &FsPath, key: &str) {
+pub fn forget(keep: &FsPath, key: &str) {
     if let Ok(shelves) = shelves(keep, |path| at_or_under(path, key)) {
         for (dir, _) in shelves {
             let _ = std::fs::remove_dir_all(dir);
@@ -716,7 +730,9 @@ pub fn trash(keep: &FsPath) -> Vec<(String, Discarded)> {
     all.retain(|(id, meta)| {
         let fresh = meta.deleted >= cutoff;
         if !fresh {
-            purge(keep, id);
+            if let Err(error) = purge(keep, id) {
+                eprintln!("Failed to remove an expired space trash entry: {error}");
+            }
         }
         fresh && payload(keep, id, meta).symlink_metadata().is_ok()
     });
@@ -758,24 +774,30 @@ pub fn take_back(
 
 fn retire_restored(shifted: Shifted, from: &FsPath, dir: &FsPath) -> io::Result<()> {
     // Across volumes, leave the complete trash item available until the live copy commits.
-    // Then retire its name first: recursive cleanup can fail on read-only descendants.
+    // Then retire its name first: recursive cleanup can still fail.
     if let Shifted::Copied = shifted {
         std::fs::rename(from, from.with_file_name(".restored"))
             .map_err(|_| io::Error::other("资料已放回，回收站仍保留副本"))?;
     }
-    if let Err(error) = std::fs::remove_dir_all(dir) {
+    if let Err(error) = crate::backup::remove_tree(dir) {
         eprintln!("Failed to clean up restored space trash entry: {error}");
     }
     Ok(())
 }
 
-/// Gone for good, with its versions.
-pub fn purge(keep: &FsPath, id: &str) {
+/// Gone for good, with its versions. `meta.json` and the versions go last, so what could not be
+/// removed stays listed and can be tried again.
+pub fn purge(keep: &FsPath, id: &str) -> io::Result<()> {
     if trash_meta(keep, id).is_none() {
-        return;
+        return Ok(());
     }
-    let _ = std::fs::remove_dir_all(trash_dir(keep).join(id));
+    let dir = trash_dir(keep).join(id);
+    match crate::backup::remove_tree(&dir.join("item")) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => std::fs::remove_dir_all(dir)?,
+    }
     forget(keep, &binned(id));
+    Ok(())
 }
 
 pub fn item(id: &str, meta: &Discarded, prefix: &str) -> Value {

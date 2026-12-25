@@ -207,7 +207,7 @@ pub(super) fn write_secrets(
     project: &FsPath,
     kept: &[&Secret],
 ) -> std::io::Result<()> {
-    replace_file(a, &project.join(SECRET_FILE), &serialize(kept), None)
+    replace_file(a, &project.join(SECRET_FILE), &serialize(kept))
 }
 /// Reads back what `serialize` wrote. A value can hold anything, `export ` and line breaks
 /// included, so it ends only at a quote that is not the `'\''` escape.
@@ -429,34 +429,28 @@ fn protect_from_git(
 
 /// The new file is private from creation and atomically replaces the destination. In a team the
 /// person's sandbox, which runs as their own user in the service's group, reads it too.
-fn replace_file(
-    a: &crate::App,
-    file: &FsPath,
-    text: &str,
-    mode: Option<fs::Permissions>,
-) -> io::Result<()> {
+fn replace_file(a: &crate::App, file: &FsPath, text: &str) -> io::Result<()> {
     let pinned = workspace_fs::PinnedPath::entry(file)?;
     let target = pinned.as_path();
     let dir = target.parent().unwrap();
     let mut builder = tempfile::Builder::new();
     builder.prefix(SECRET_TEMP_PREFIX);
     #[cfg(windows)]
-    let mut fresh = {
-        let _ = mode;
-        builder.make_in(dir, private::create)?
-    };
+    let mut fresh = builder.make_in(dir, private::create)?;
     #[cfg(not(windows))]
     let mut fresh = builder.tempfile_in(dir)?;
     protect_from_git(a, file, fresh.path(), true)?;
     fresh.write_all(text.as_bytes())?;
     #[cfg(unix)]
-    fresh.as_file().set_permissions(mode.unwrap_or_else(|| {
-        std::os::unix::fs::PermissionsExt::from_mode(if a.hooks.policy().in_team(a) {
-            0o640
-        } else {
-            0o600
-        })
-    }))?;
+    fresh
+        .as_file()
+        .set_permissions(std::os::unix::fs::PermissionsExt::from_mode(
+            if a.hooks.policy().in_team(a) {
+                0o640
+            } else {
+                0o600
+            },
+        ))?;
     fresh
         .into_temp_path()
         .persist(target)
@@ -645,7 +639,7 @@ pub fn keep_value(a: &crate::App, project: &str, name: &str, value: &str) -> io:
     });
     workspace_fs::create_dir_no_follow(dir)?;
     // A new file renamed into place replaces a link planted meanwhile instead of following it.
-    replace_file(a, &file, &serialize(&all.iter().collect::<Vec<_>>()), None)
+    replace_file(a, &file, &serialize(&all.iter().collect::<Vec<_>>()))
 }
 
 const SAVED_FILE: &str = "secrets.env";
@@ -718,54 +712,6 @@ pub fn workspace_values(project: &FsPath) -> io::Result<Vec<(String, String)>> {
 #[cfg(windows)]
 pub fn create_private_file(path: &FsPath) -> io::Result<File> {
     private::create(path)
-}
-
-pub fn has_matching_value(project: &str, name: &str, value: &str) -> io::Result<bool> {
-    let Some(dir) = old_secret_dir(project)? else {
-        return Ok(false);
-    };
-    let Some(text) = old_secret_text(&dir, SAVED_FILE)? else {
-        return Ok(false);
-    };
-    Ok(parse(&text)?.iter().any(|(n, v)| n == name && v == value))
-}
-
-/// The vault holds the backend's DB lock across this change. Other app-managed writes take
-/// that same lock. Stay in the directory used for comparison and refuse a changed snapshot.
-pub fn remove_matching_value(
-    a: &crate::App,
-    project: &str,
-    name: &str,
-    value: &str,
-) -> io::Result<()> {
-    let Some(dir) = old_secret_dir(project)? else {
-        return Ok(());
-    };
-    let Some(before) = old_secret_text(&dir, SAVED_FILE)? else {
-        return Ok(());
-    };
-    let mut saved = parse(&before)?;
-    let count = saved.len();
-    saved.retain(|(kept_name, kept_value)| kept_name != name || kept_value != value);
-    if saved.len() == count {
-        return Ok(());
-    }
-    let kept = saved
-        .into_iter()
-        .map(|(name, value)| Secret {
-            id: String::new(),
-            name,
-            value,
-        })
-        .collect::<Vec<_>>();
-    replace_workspace_secret(
-        a,
-        project,
-        &dir,
-        Some(&before),
-        &serialize(&kept.iter().collect::<Vec<_>>()),
-        false,
-    )
 }
 
 fn verify_secret_directory(project: &str, dir: &File) -> io::Result<()> {
@@ -896,7 +842,7 @@ pub fn sync_workspace_values(
             "Invalid secrets file format",
         ));
     }
-    // The vault holds the same lock while removing a legacy workspace copy.
+    // Every app-managed write to this file takes the same lock.
     let _db = a.db();
     let dir = match old_secret_dir(project)? {
         Some(dir) => dir,
@@ -942,26 +888,6 @@ pub fn sync_workspace_values(
 #[cfg(test)]
 mod cleanup_tests {
     use super::*;
-
-    #[test]
-    fn legacy_cleanup_preserves_other_keys_and_newer_values() {
-        let a = crate::solo_app();
-        let project = tempfile::tempdir().unwrap();
-        let project = project.path().canonicalize().unwrap();
-        let path = project.to_str().unwrap();
-        keep_value(&a, path, "MATCH", "fixture-old\r\n").unwrap();
-        keep_value(&a, path, "OTHER", "fixture-other").unwrap();
-        assert!(has_matching_value(path, "MATCH", "fixture-old\r\n").unwrap());
-        assert!(!has_matching_value(path, "MATCH", "fixture-old").unwrap());
-        keep_value(&a, path, "MATCH", "fixture-new").unwrap();
-        remove_matching_value(&a, path, "MATCH", "fixture-old\r\n").unwrap();
-        assert!(has_matching_value(path, "MATCH", "fixture-new").unwrap());
-        remove_matching_value(&a, path, "MATCH", "fixture-new").unwrap();
-        assert_eq!(
-            kept_entries(&project),
-            [("OTHER".to_owned(), "fixture-other".to_owned())]
-        );
-    }
 
     #[test]
     fn workspace_mirror_preserves_bytes_and_clears_an_empty_refresh() {
