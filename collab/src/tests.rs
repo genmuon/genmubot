@@ -679,6 +679,17 @@ fn a_table_goes_out_and_comes_back_as_csv() {
         serde_json::to_value(&t.rows[1]).unwrap(),
         json!({"id":"r2","f1":"香蕉"})
     );
+    // A column with a code in it stays text, and no digit is lost.
+    let t = table::from_csv(
+        "phone,zip,mark,id,sum\r\n09012345678,0100001,+81,1234567890123456,0\r\n\
+         13800000000,100-0001,7,1,-0.5\r\n1,2,3,4,\"1,200\"\r\n5,6,7,8,0.30000000000000004\r\n",
+    )
+    .unwrap();
+    let kinds: Vec<&str> = t.fields.iter().map(|f| f.kind.as_str()).collect();
+    assert_eq!(kinds, ["text", "text", "text", "text", "number"]);
+    assert_eq!(t.rows[0].cells["f1"], json!("09012345678"));
+    assert_eq!(t.rows[0].cells["f4"], json!("1234567890123456"));
+    assert_eq!(t.rows[1].cells["f5"], json!(-0.5));
     // Ragged lines, blank lines and a missing name.
     let t = table::from_csv("a,\r\n1,2,3\r\n\r\n").unwrap();
     let names: Vec<&str> = t.fields.iter().map(|f| f.name.as_str()).collect();

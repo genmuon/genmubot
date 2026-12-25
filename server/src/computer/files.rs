@@ -5,17 +5,15 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ACTIVE_UPLOADS: usize = 8;
 const MAX_TOTAL_STAGED_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_UPLOAD_CHUNK_BYTES: usize = 1024 * 1024;
-const MAX_DOWNLOAD_CHUNK_BYTES: usize = 256 * 1024;
-const MAX_LIST_ENTRIES: usize = 200;
 const STALE_UPLOAD_TTL: Duration = Duration::from_secs(10 * 60);
 const STAGING_PREFIX: &str = ".genmubot-part-";
 
@@ -40,17 +38,6 @@ pub enum FileRequest {
         #[serde(default, alias = "final")]
         done: bool,
     },
-    List {
-        target: TargetDir,
-    },
-    DownloadChunk {
-        target: TargetDir,
-        name: String,
-        #[serde(default)]
-        offset: u64,
-        #[serde(default)]
-        limit: Option<usize>,
-    },
 }
 
 struct ActiveUpload {
@@ -67,8 +54,8 @@ fn uploads() -> &'static Mutex<HashMap<String, ActiveUpload>> {
     UPLOADS.get_or_init(Default::default)
 }
 
-pub(super) async fn handle(arguments: Value) -> Result<Value, String> {
-    file_request(arguments, |data| {
+pub(super) async fn handle(a: &crate::App, arguments: Value) -> Result<Value, String> {
+    file_request(a, arguments, |data| {
         let mut reply = json!({"isError": false, "content": [{"type":"text"}]});
         reply["content"][0]["text"] = Value::String(data.to_string());
         reply
@@ -76,16 +63,21 @@ pub(super) async fn handle(arguments: Value) -> Result<Value, String> {
     .await
 }
 
-pub(super) async fn handle_json(arguments: Value) -> Result<Value, String> {
-    file_request(arguments, std::convert::identity).await
+pub(super) async fn handle_json(a: &crate::App, arguments: Value) -> Result<Value, String> {
+    file_request(a, arguments, std::convert::identity).await
 }
 
 // Keep both file I/O and encoding large tool replies off the async worker.
-async fn file_request(arguments: Value, reply: fn(Value) -> Value) -> Result<Value, String> {
+async fn file_request(
+    a: &crate::App,
+    arguments: Value,
+    reply: fn(Value) -> Value,
+) -> Result<Value, String> {
+    let roots = roots_of(&a.profile);
     tokio::task::spawn_blocking(move || {
         let req: FileRequest =
             serde_json::from_value(arguments).map_err(|_| "输入无效".to_owned())?;
-        handle_sync(req, &default_roots()?).map(reply)
+        handle_sync(req, &roots).map(reply)
     })
     .await
     .map_err(|_| "电脑操作失败了。".to_owned())?
@@ -105,16 +97,59 @@ impl Roots {
     }
 }
 
-fn default_roots() -> Result<Roots, String> {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| "路径无效".to_owned())?;
-    Ok(Roots {
-        desktop: home.join("Desktop"),
-        downloads: home.join("Downloads"),
+fn roots_of(profile: &crate::service::Profile) -> Roots {
+    Roots {
+        desktop: account_dir(profile, TargetDir::Desktop),
+        downloads: account_dir(profile, TargetDir::Downloads),
+    }
+}
+
+/// The account's own Desktop or Downloads: a desktop backend's HOME is the app's isolated profile.
+pub(crate) fn account_dir(profile: &crate::service::Profile, target: TargetDir) -> PathBuf {
+    let home = profile.cli_home();
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::{
+            FOLDERID_Desktop, FOLDERID_Downloads, FOLDERID_Profile,
+        };
+        // A trial with a home of its own stays in it.
+        if known_folder(&FOLDERID_Profile).as_deref() == Some(home) {
+            let moved = known_folder(match target {
+                TargetDir::Desktop => &FOLDERID_Desktop,
+                TargetDir::Downloads => &FOLDERID_Downloads,
+            });
+            if let Some(dir) = moved {
+                // Stored as `%USERPROFILE%\…`, which this process has set to the app's profile.
+                return match dir.strip_prefix(&profile.home) {
+                    Ok(rest) => home.join(rest),
+                    Err(_) => dir,
+                };
+            }
+        }
+    }
+    home.join(match target {
+        TargetDir::Desktop => "Desktop",
+        TargetDir::Downloads => "Downloads",
     })
+}
+
+/// A folder of the Windows account, which OneDrive or its owner may have moved.
+#[cfg(windows)]
+fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::{System::Com::CoTaskMemFree, UI::Shell::SHGetKnownFolderPath};
+    let mut path = std::ptr::null_mut();
+    // SAFETY: a valid folder id and out pointer; the shell allocates a NUL-terminated string,
+    // read up to its NUL and then freed with CoTaskMemFree as the API requires.
+    unsafe {
+        let ok = SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut path) >= 0;
+        let folder = ok.then(|| {
+            let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+            std::ffi::OsString::from_wide(std::slice::from_raw_parts(path, len)).into()
+        });
+        CoTaskMemFree(path.cast());
+        folder
+    }
 }
 
 fn valid_transfer_id(id: &str) -> bool {
@@ -171,17 +206,6 @@ fn resolve_target_dir(dir: &Path) -> Result<PathBuf, String> {
         return Err("路径无效".to_owned());
     }
     fs::canonicalize(dir).map_err(|_| "路径无效".to_owned())
-}
-
-fn open_nofollow_read(path: &Path) -> std::io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    opts.open(path)
 }
 
 fn open_nofollow_write(path: &Path, create_new: bool) -> std::io::Result<File> {
@@ -281,8 +305,8 @@ fn finalize_unique(staging: &Path, dir: &Path, name: &str) -> Result<PathBuf, St
                 return Ok(canonical);
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
-                // Fallback for filesystems without hard links (e.g. FAT32/exFAT).
+            Err(_) => {
+                // No hard links here (FAT32, exFAT, a synced folder), by whatever error.
                 if fs::symlink_metadata(&candidate).is_ok() {
                     continue;
                 }
@@ -295,7 +319,6 @@ fn finalize_unique(staging: &Path, dir: &Path, name: &str) -> Result<PathBuf, St
                 }
                 return Ok(canonical);
             }
-            Err(_) => return Err("写入文件失败".to_owned()),
         }
     }
     Err("写入文件失败".to_owned())
@@ -437,99 +460,6 @@ fn handle_sync_with_limits(
                 }
             }
         }
-        FileRequest::List { target } => {
-            let dir = resolve_target_dir(roots.get(target))?;
-            let entries = fs::read_dir(&dir).map_err(|_| "路径无效".to_owned())?;
-            let mut items = Vec::new();
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') {
-                    continue;
-                }
-                let Ok(meta) = fs::symlink_metadata(entry.path()) else {
-                    continue;
-                };
-                if meta.file_type().is_symlink() {
-                    continue;
-                }
-                let modified = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                items.push(json!({
-                    "name": name,
-                    "size": if meta.is_dir() { 0 } else { meta.len() },
-                    "is_dir": meta.is_dir(),
-                    "modified": modified,
-                }));
-                if items.len() >= MAX_LIST_ENTRIES {
-                    break;
-                }
-            }
-            items.sort_by(|a, b| {
-                let dir_a = a["is_dir"].as_bool().unwrap_or(false);
-                let dir_b = b["is_dir"].as_bool().unwrap_or(false);
-                dir_b.cmp(&dir_a).then_with(|| {
-                    a["name"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_ascii_lowercase()
-                        .cmp(&b["name"].as_str().unwrap_or("").to_ascii_lowercase())
-                })
-            });
-            Ok(json!({ "files": items }))
-        }
-        FileRequest::DownloadChunk {
-            target,
-            name,
-            offset,
-            limit,
-        } => {
-            if !valid_filename(&name) {
-                return Err("路径无效".to_owned());
-            }
-            let dir = resolve_target_dir(roots.get(target))?;
-            let path = dir.join(&name);
-            let meta =
-                fs::symlink_metadata(&path).map_err(|_| format!("这台电脑上没有文件 {name}"))?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err("路径无效".to_owned());
-            }
-            let canonical = fs::canonicalize(&path).map_err(|_| "路径无效".to_owned())?;
-            if canonical.parent() != Some(dir.as_path()) {
-                return Err("路径无效".to_owned());
-            }
-            let mut file = open_nofollow_read(&canonical).map_err(|_| "路径无效".to_owned())?;
-            let file_meta = file.metadata().map_err(|_| "路径无效".to_owned())?;
-            if !file_meta.is_file() {
-                return Err("路径无效".to_owned());
-            }
-            let total = file_meta.len();
-            if offset > total {
-                return Err("请求无效".to_owned());
-            }
-            let max_read = limit
-                .unwrap_or(MAX_DOWNLOAD_CHUNK_BYTES)
-                .clamp(1, MAX_DOWNLOAD_CHUNK_BYTES);
-            file.seek(SeekFrom::Start(offset))
-                .map_err(|_| "电脑操作失败了。".to_owned())?;
-            let mut buf = vec![0u8; max_read];
-            let mut filled = 0usize;
-            while filled < max_read {
-                match file.read(&mut buf[filled..]) {
-                    Ok(0) => break,
-                    Ok(n) => filled += n,
-                    Err(_) => return Err("电脑操作失败了。".to_owned()),
-                }
-            }
-            buf.truncate(filled);
-            let eof = offset.saturating_add(filled as u64) >= total;
-            let mut chunk = json!({"offset":offset, "total":total, "eof":eof});
-            chunk["data"] = Value::String(base64::engine::general_purpose::STANDARD.encode(&buf));
-            Ok(chunk)
-        }
     }
 }
 
@@ -544,6 +474,27 @@ mod tests {
         fs::create_dir_all(&desktop).unwrap();
         fs::create_dir_all(&downloads).unwrap();
         (dir, Roots { desktop, downloads })
+    }
+
+    #[tokio::test]
+    async fn files_go_to_the_accounts_own_desktop_not_the_app_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, account) = (dir.path().join("profile"), dir.path().join("account"));
+        fs::create_dir_all(home.join("Desktop")).unwrap();
+        fs::create_dir_all(account.join("Desktop")).unwrap();
+        let (mut a, _folder) = crate::tests::with_bot();
+        let mut profile = (*a.profile).clone();
+        (profile.home, profile.history) = (home, Some(account.clone()));
+        a.profile = std::sync::Arc::new(profile);
+        let sent = json!({
+            "action":"upload_chunk", "transfer_id":uuid::Uuid::new_v4().to_string(),
+            "name":"notes.txt", "target":"desktop", "offset":0, "data":b64(b"hello"), "final":true,
+        });
+        handle_json(&a, sent).await.unwrap();
+        assert_eq!(
+            fs::read(account.join("Desktop/notes.txt")).unwrap(),
+            b"hello"
+        );
     }
 
     fn b64(data: &[u8]) -> String {
@@ -656,7 +607,7 @@ mod tests {
     }
 
     #[test]
-    fn path_traversal_symlinks_and_oversized_uploads_are_rejected() {
+    fn path_traversal_and_oversized_uploads_are_rejected() {
         let (_dir, roots) = test_roots();
         for bad_name in [
             "",
@@ -699,80 +650,6 @@ mod tests {
             &roots,
         );
         assert!(oversize.is_err());
-
-        // Symlink download is rejected on Unix.
-        #[cfg(unix)]
-        {
-            let secret = _dir.path().join("secret.txt");
-            fs::write(&secret, b"top-secret").unwrap();
-            std::os::unix::fs::symlink(&secret, roots.downloads.join("link.txt")).unwrap();
-            let dl = handle_sync(
-                FileRequest::DownloadChunk {
-                    target: TargetDir::Downloads,
-                    name: "link.txt".into(),
-                    offset: 0,
-                    limit: Some(1024),
-                },
-                &roots,
-            );
-            assert!(dl.is_err());
-        }
-    }
-
-    #[test]
-    fn list_skips_hidden_and_symlinks_and_download_chunks_reconstruct_file() {
-        let (_dir, roots) = test_roots();
-        fs::write(roots.downloads.join(".hidden"), b"secret").unwrap();
-        fs::write(roots.downloads.join("notes.txt"), b"0123456789abcdef").unwrap();
-        fs::create_dir(roots.downloads.join("folder")).unwrap();
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(
-                roots.downloads.join("notes.txt"),
-                roots.downloads.join("sym.txt"),
-            )
-            .unwrap();
-        }
-
-        let listed = handle_sync(
-            FileRequest::List {
-                target: TargetDir::Downloads,
-            },
-            &roots,
-        )
-        .unwrap();
-        let files = listed["files"].as_array().unwrap();
-        let names: Vec<&str> = files.iter().map(|f| f["name"].as_str().unwrap()).collect();
-        assert_eq!(names, vec!["folder", "notes.txt"]);
-        assert_eq!(files[0]["is_dir"], true);
-        assert_eq!(files[1]["size"], 16);
-
-        // Chunked download with small limit.
-        let mut out = Vec::new();
-        let mut offset = 0u64;
-        loop {
-            let chunk = handle_sync(
-                FileRequest::DownloadChunk {
-                    target: TargetDir::Downloads,
-                    name: "notes.txt".into(),
-                    offset,
-                    limit: Some(5),
-                },
-                &roots,
-            )
-            .unwrap();
-            assert_eq!(chunk["total"], 16);
-            assert_eq!(chunk["offset"], offset);
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(chunk["data"].as_str().unwrap())
-                .unwrap();
-            offset += bytes.len() as u64;
-            out.extend_from_slice(&bytes);
-            if chunk["eof"] == true {
-                break;
-            }
-        }
-        assert_eq!(out, b"0123456789abcdef");
     }
 
     #[test]

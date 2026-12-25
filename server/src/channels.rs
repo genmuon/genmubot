@@ -1226,7 +1226,12 @@ fn retry_delay(wait: Duration, retry_after: Option<Duration>) -> Duration {
     retry_after.map_or(wait, |after| after.min(RETRY_MAX).max(wait))
 }
 
-/// One part of a long reply. A part the chat is too busy to take goes again by itself: failing
+/// Busy, broken down or out of reach: the same request may well go through later.
+fn passing(status: u16) -> bool {
+    matches!(status, 0 | 429 | 500..)
+}
+
+/// One part of a long reply. A part the chat cannot take just now goes again by itself: failing
 /// would send the whole reply over, the parts already there included.
 pub async fn insist<T, F>(send: impl Fn() -> F) -> Result<T, u16>
 where
@@ -1237,7 +1242,7 @@ where
     loop {
         match send().await {
             Ok(sent) => return Ok(sent),
-            Err(err) if err.status == 429 && retries < 4 => {
+            Err(err) if passing(err.status) && retries < 4 => {
                 let delay = retry_delay(wait, err.retry_after);
                 #[cfg(test)]
                 let delay = delay.min(RETRY_TEST_CAP);
@@ -1249,6 +1254,93 @@ where
         }
     }
 }
+/// The target of a Markdown link right after its label's `]`, and the bytes it takes. A bare
+/// target holds blanks only where `blanks` says so.
+fn link_target(after_bracket: &str, blanks: bool) -> Option<(&str, usize)> {
+    let inner = after_bracket.strip_prefix('(')?;
+    let trimmed = inner.trim_start_matches([' ', '\t']);
+    let lead_ws = inner.len() - trimmed.len();
+    if let Some(after_lt) = trimmed.strip_prefix('<') {
+        let gt = after_lt.find('>')?;
+        if after_lt[..gt].contains(['\r', '\n']) {
+            return None;
+        }
+        let target = &after_lt[..gt];
+        let rest = after_lt[gt + 1..].trim_start_matches([' ', '\t']);
+        if !rest.starts_with(')') {
+            return None;
+        }
+        let mid_ws = after_lt[gt + 1..].len() - rest.len();
+        return Some((target, 1 + lead_ws + 1 + gt + 1 + mid_ws + 1));
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'\r' | b'\n' => return None,
+            b' ' | b'\t' if !blanks => return None,
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((
+                        trimmed[..i].trim_end_matches([' ', '\t']),
+                        1 + lead_ws + i + 1,
+                    ));
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+/// Where a link's label that begins at `from` closes, on the same line.
+fn label_end(text: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut j = from;
+    let mut bracket_depth = 1usize;
+    while j < bytes.len() {
+        match bytes[j] {
+            b'\r' | b'\n' => return None,
+            b'\\' => j += 2,
+            b'`' => {
+                let ticks = bytes[j..].iter().take_while(|b| **b == b'`').count();
+                j += ticks;
+                while j < bytes.len() {
+                    if matches!(bytes[j], b'\r' | b'\n') {
+                        return None;
+                    }
+                    let run = bytes[j..].iter().take_while(|b| **b == b'`').count();
+                    if run == ticks {
+                        j += ticks;
+                        break;
+                    }
+                    j += run.max(1);
+                }
+            }
+            b'[' => {
+                bracket_depth += 1;
+                j += 1;
+            }
+            b']' => {
+                bracket_depth -= 1;
+                if bracket_depth == 0 {
+                    return Some(j);
+                }
+                j += 1;
+            }
+            _ => j += 1,
+        }
+    }
+    None
+}
+
 /// Parts of at most `limit` UTF-16 units, the way the chats count.
 pub fn split(text: &str, limit: usize) -> Vec<String> {
     let mut parts = Vec::new();
@@ -1344,6 +1436,11 @@ pub struct Me {
     pub name: String,
     /// Where the owner finds it to send the code.
     pub open: Option<String>,
+}
+/// The client's own limit would cut off a large file on a slow uplink at every try. This one
+/// leaves room for 32 KiB a second.
+fn upload(request: reqwest::RequestBuilder, size: usize) -> reqwest::RequestBuilder {
+    request.timeout(Duration::from_secs(120 + size as u64 / (32 * 1024)))
 }
 async fn send_checked(request: reqwest::RequestBuilder) -> Result<Vec<u8>, RetryErr> {
     let response = request.send().await.map_err(|_| RetryErr::status(0))?;
@@ -2114,6 +2211,16 @@ enum Delivery {
     Retry,
     Broken,
 }
+/// What the sender of one link remembers between looks.
+#[derive(Default)]
+struct Speaker {
+    typed: Option<Instant>,
+    /// The event everything waits behind, and since when.
+    stuck: Option<(i64, Instant)>,
+}
+/// How long one event may hold up the rest of a chat that takes other messages. Each look in
+/// that time sends the parts before a failing one again, so it is a few looks and no more.
+const GIVE_UP: Duration = Duration::from_secs(60);
 /// A chat refusal is final, or one blocked chat would stall the queue; 401 breaks the link.
 async fn deliver(a: &App, client: &Client, chat: &str, item: Out) -> Delivery {
     let sent = match item {
@@ -2126,30 +2233,31 @@ async fn deliver(a: &App, client: &Client, chat: &str, item: Out) -> Delivery {
                 crate::settings::language(&a.db.lock().unwrap()).map_or("zh", |(code, _)| code);
             client.approval(chat, &text, &action_id, lang).await
         }
-        Out::File { bot, id, name } => match attachments::bytes(a, &bot, &id).await {
-            Ok(bytes) => client.file(chat, &name, bytes).await,
-            Err(_) => {
-                let lang =
-                    crate::settings::language(&a.db.lock().unwrap()).map_or("zh", |(code, _)| code);
-                client
-                    .text(chat, channel_text(lang, ChannelPhrase::FileUnavailable))
-                    .await
+        Out::File { bot, id, name } => {
+            let sent = match attachments::bytes(a, &bot, &id).await {
+                Ok(bytes) => client.file(chat, &name, bytes).await,
+                Err(_) => Err(404),
+            };
+            match sent {
+                // Too large for this chat, say: the owner hears that a file is missing.
+                Err(status) if status != 401 && !passing(status) => {
+                    let lang = crate::settings::language(&a.db.lock().unwrap())
+                        .map_or("zh", |(code, _)| code);
+                    client
+                        .text(chat, channel_text(lang, ChannelPhrase::FileUnavailable))
+                        .await
+                }
+                sent => sent,
             }
-        },
+        }
     };
     match sent {
         Err(401) => Delivery::Broken,
-        Err(0 | 429 | 500..) => Delivery::Retry,
+        Err(status) if passing(status) => Delivery::Retry,
         Ok(()) | Err(_) => Delivery::Done,
     }
 }
-async fn speak_once(
-    a: &App,
-    bot: &str,
-    id: &str,
-    client: &Client,
-    typed: &mut Option<Instant>,
-) -> bool {
+async fn speak_once(a: &App, bot: &str, id: &str, client: &Client, speaker: &mut Speaker) -> bool {
     let kind = client_kind(client);
     let work = {
         let c = a.db.lock().unwrap();
@@ -2176,8 +2284,8 @@ async fn speak_once(
     let Some(chat) = current.chat else {
         return true;
     };
-    if typing && typed.is_none_or(|at| at.elapsed() >= TYPING_LASTS) {
-        *typed = Some(Instant::now());
+    if typing && speaker.typed.is_none_or(|at| at.elapsed() >= TYPING_LASTS) {
+        speaker.typed = Some(Instant::now());
         client.typing(&chat).await;
     }
     let mut reached = top;
@@ -2187,7 +2295,30 @@ async fn speak_once(
             reached = event - 1;
             break;
         }
-        match deliver(a, client, &chat, item).await {
+        let instead = match &item {
+            Out::File { .. } => ("", ChannelPhrase::FileUnavailable),
+            Out::Approval { .. } => ("", ChannelPhrase::Waiting),
+            Out::Text(_) => ("⚠️ ", ChannelPhrase::Failed),
+        };
+        let since = match speaker.stuck {
+            Some((stuck, since)) if stuck == event => Some(since),
+            _ => None,
+        };
+        // Asked before the event is tried: an outage that ends just after it, while the few
+        // words below go out, is not the event's fault.
+        let blamed =
+            since.is_some_and(|since| since.elapsed() >= GIVE_UP) && client.me().await.is_ok();
+        let mut sent = deliver(a, client, &chat, item).await;
+        if sent == Delivery::Retry {
+            speaker.stuck = Some((event, since.unwrap_or_else(Instant::now)));
+            if blamed {
+                let lang =
+                    crate::settings::language(&a.db.lock().unwrap()).map_or("zh", |(code, _)| code);
+                let words = format!("{}{}", instead.0, channel_text(lang, instead.1));
+                sent = deliver(a, client, &chat, Out::Text(words)).await;
+            }
+        }
+        match sent {
             Delivery::Done => delivered = Some(event),
             Delivery::Retry => {
                 reached = event - 1;
@@ -2212,13 +2343,13 @@ async fn speak_once(
     true
 }
 async fn speak(a: App, bot: String, id: String, client: Client) {
-    let mut typed: Option<Instant> = None;
+    let mut speaker = Speaker::default();
     while !a.shutting_down.load(Ordering::SeqCst) {
         tokio::time::sleep(SPEAK_EVERY).await;
         if !a.hooks.policy().ready(&a) {
             continue;
         }
-        if !speak_once(&a, &bot, &id, &client, &mut typed).await {
+        if !speak_once(&a, &bot, &id, &client, &mut speaker).await {
             return;
         }
     }

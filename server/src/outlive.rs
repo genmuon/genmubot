@@ -76,7 +76,7 @@ async fn finish(a: &App, app: &str, port: u16, quiet: Duration) -> Duration {
         if !note.exists() {
             return STOP;
         }
-        if !a.stops.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        if !a.stops.lock().unwrap_or_else(|e| e.into_inner()).is_empty() || a.cli.replacing() {
             worked = Instant::now();
         }
         if worked.elapsed() >= quiet || retired(a) {
@@ -197,6 +197,21 @@ mod tests {
         let (a, _folder, note) = at_work("queued");
         assert_eq!(finish(&a, "1.0", 4438, Duration::ZERO).await, STOP);
         assert!(!note.exists());
+    }
+
+    #[tokio::test]
+    async fn an_install_keeps_the_backend_and_a_sign_in_does_not() {
+        let (a, _folder, note) = at_work("completed");
+        a.cli.begin("codex", "installing").unwrap();
+        let mut left = left(&a, TICK);
+        until(|| note.exists()).await;
+        assert!(tokio::time::timeout(TICK * 4, &mut left).await.is_err());
+        let _ = crate::cli_setup::cancel_now(&a, "codex").unwrap();
+        assert_eq!(left.await.unwrap(), STOP);
+
+        let (a, _folder, _note) = at_work("completed");
+        a.cli.begin("codex", "signing_in").unwrap();
+        assert_eq!(finish(&a, "1.0", 4438, Duration::ZERO).await, STOP);
     }
 
     #[tokio::test]

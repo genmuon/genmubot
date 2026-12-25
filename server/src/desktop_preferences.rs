@@ -291,14 +291,8 @@ pub async fn patch(State(a): State<App>, Json(changes): Json<Value>) -> ApiResul
     let transaction = db.transaction()?;
     let mut preferences = stored(&transaction)?;
     let prev_developer = preferences.get("developerMode").cloned();
-    let prev_reply_cards = preferences["replyCards"].as_array().map_or(0, Vec::len);
-    let prev_desktop_widgets = preferences["desktopWidgets"]
-        .as_object()
-        .map_or(0, |m| m.len());
     let mut changes = changes.as_object().unwrap().clone();
     let touched_dev = changes.contains_key("developerMode");
-    let touched_cards = changes.contains_key("replyCards");
-    let touched_desktop = changes.contains_key("desktopWidgets");
     if let Some(language) = changes.remove("language") {
         settings::set_language(&transaction, language.as_str().unwrap())?;
     }
@@ -310,42 +304,15 @@ pub async fn patch(State(a): State<App>, Json(changes): Json<Value>) -> ApiResul
     }
     let reply = snapshot(&transaction)?;
     transaction.commit()?;
-    if a.hooks.telemetry().enabled(&a) {
-        if touched_dev && preferences.get("developerMode") != prev_developer.as_ref() {
-            a.hooks.telemetry().update_user(
-                &a,
-                "user_set",
-                json!({"developer_mode": preferences["developerMode"] == "on"}),
-            );
-        }
-        let next_reply_cards = preferences["replyCards"].as_array().map_or(0, Vec::len);
-        let next_desktop_widgets = preferences["desktopWidgets"]
-            .as_object()
-            .map_or(0, |m| m.len());
-        if touched_cards && next_reply_cards > prev_reply_cards {
-            a.hooks.telemetry().track(
-                &a,
-                "widget.activated",
-                json!({"widget_kind": "reply_card", "surface": "sidebar"}),
-            );
-        }
-        if touched_desktop && next_desktop_widgets > prev_desktop_widgets {
-            a.hooks.telemetry().track(
-                &a,
-                "widget.activated",
-                json!({"widget_kind": "custom_bot", "surface": "desktop"}),
-            );
-        }
-        if (touched_cards && next_reply_cards != prev_reply_cards)
-            || (touched_desktop && next_desktop_widgets != prev_desktop_widgets)
-        {
-            let count = crate::hooks::count_saved_widgets(&db);
-            a.hooks.telemetry().update_user(
-                &a,
-                "user_set",
-                json!({"desktop_widgets_count": count}),
-            );
-        }
+    if a.hooks.telemetry().enabled(&a)
+        && touched_dev
+        && preferences.get("developerMode") != prev_developer.as_ref()
+    {
+        a.hooks.telemetry().update_user(
+            &a,
+            "user_set",
+            json!({"developer_mode": preferences["developerMode"] == "on"}),
+        );
     }
     drop(db);
     a.sync.bump_prefs();

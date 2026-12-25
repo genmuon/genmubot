@@ -255,9 +255,11 @@ fn fire_with_request_id(
         "UPDATE routine_watch SET pending=NULL WHERE routine_id=?1",
         [id],
     )?;
+    // This run was told what changed, so a watcher waits for the next change, whoever started it.
     c.execute(
-        "UPDATE routines SET last_run_at=?2,enabled=CASE WHEN schedule=?3 THEN 0 ELSE enabled END WHERE id=?1",
-        params![id, at, ONCE],
+        "UPDATE routines SET last_run_at=?2,enabled=CASE WHEN schedule=?3 THEN 0 ELSE enabled END,
+                next_run_at=CASE WHEN ?4 THEN ?5 ELSE next_run_at END WHERE id=?1",
+        params![id, at, ONCE, routine["watch"].is_string(), IDLE],
     )?;
     Ok(())
 }
@@ -303,8 +305,10 @@ fn watched(name: &str, path: &str, prompt: &str, changes: Option<Changes>) -> St
     out
 }
 
-/// A check, or a group member, with nothing to say leaves the chat as it was. Its run stays in the history.
-pub fn settle(c: &Connection, task: &str, provider: &str) -> bool {
+/// A check, or a group member, with nothing to say leaves the chat as it was. Its run stays in the
+/// history. Runs in the transaction that ends the turn, so nobody sees the empty check. A reply
+/// that cannot be read counts as one that says something.
+pub fn settle(c: &Connection, task: &str, provider: &str) -> rusqlite::Result<bool> {
     let origin: Option<String> = c
         .query_row(
             "SELECT m.origin FROM bot_messages m JOIN tasks t ON t.id=m.task_id WHERE m.task_id=?1 AND m.origin IN ('quiet','room') AND t.status='completed'",
@@ -315,23 +319,23 @@ pub fn settle(c: &Connection, task: &str, provider: &str) -> bool {
         .ok()
         .flatten();
     let Some(origin) = origin else {
-        return false;
+        return Ok(false);
     };
     let silent = bot_workbench::last_reply(c, task, provider)
         .ok()
         .flatten()
         .is_some_and(|reply| reply.trim() == SILENT);
     if silent {
-        let _ = crate::search::delete_task(c, task);
-        let _ = c.execute("DELETE FROM bot_chat_entries WHERE task_id=?1", [task]);
+        crate::search::delete_task(c, task)?;
+        c.execute("DELETE FROM bot_chat_entries WHERE task_id=?1", [task])?;
         if origin == "quiet" {
-            let _ = c.execute(
+            c.execute(
                 "INSERT OR IGNORE INTO forgotten_turns(task_id,bot_id) SELECT id,bot_id FROM tasks WHERE id=?1",
                 [task],
-            );
+            )?;
         }
     }
-    silent
+    Ok(silent)
 }
 
 /// Missed slots fire once, not once per slot, and a routine never stacks behind itself.

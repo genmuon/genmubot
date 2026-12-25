@@ -167,39 +167,44 @@ pub(super) struct ClaudeHead {
     ai: Option<String>,
     last: Option<String>,
 }
+/// What a list shows of a transcript.
+#[derive(Clone)]
+pub(super) struct Listed {
+    title: String,
+    cwd: Option<String>,
+    sdk: bool,
+}
+pub(super) type Stamp = Option<(u64, Option<std::time::SystemTime>)>;
 /// A list needs every transcript's head, and most haven't changed since the last list.
-fn known_head(path: &FsPath) -> ClaudeHead {
-    const MAX_HEADS: usize = 256;
-    type Stamp = Option<(u64, Option<std::time::SystemTime>)>;
-    type HeadEntry = (Stamp, ClaudeHead, std::time::Instant);
-    static HEADS: std::sync::LazyLock<Mutex<HashMap<PathBuf, HeadEntry>>> =
-        std::sync::LazyLock::new(Default::default);
+pub(super) static HEADS: std::sync::LazyLock<Mutex<HashMap<PathBuf, (Stamp, Listed)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn listed(path: &FsPath) -> Listed {
     let stamp = fs::metadata(path)
         .ok()
         .map(|file| (file.len(), file.modified().ok()));
+    if let Some((_, known)) = HEADS
+        .lock()
+        .unwrap()
+        .get(path)
+        .filter(|(at, _)| *at == stamp)
     {
-        let mut heads = HEADS.lock().unwrap();
-        if let Some(entry) = heads.get_mut(path).filter(|h| h.0 == stamp) {
-            entry.2 = std::time::Instant::now();
-            return entry.1.clone();
-        }
+        return known.clone();
     }
-    let head = claude_head(path);
-    let mut heads = HEADS.lock().unwrap();
-    if heads.len() >= MAX_HEADS && !heads.contains_key(path) {
-        if let Some(oldest) = heads
-            .iter()
-            .min_by_key(|(_, (_, _, at))| *at)
-            .map(|(k, _)| k.clone())
-        {
-            heads.remove(&oldest);
-        }
-    }
-    heads.insert(
-        path.to_owned(),
-        (stamp, head.clone(), std::time::Instant::now()),
-    );
-    head
+    let info = claude_head(path);
+    let fresh = Listed {
+        title: claude_title(&info),
+        sdk: info
+            .entrypoint
+            .as_deref()
+            .is_some_and(|e| e.starts_with("sdk")),
+        cwd: info.cwd,
+    };
+    HEADS
+        .lock()
+        .unwrap()
+        .insert(path.to_owned(), (stamp, fresh.clone()));
+    fresh
 }
 const HEAD_SCAN_LINES: usize = 10;
 const HEAD_SCAN_BYTES: u64 = 2 * 1024 * 1024;
@@ -273,6 +278,7 @@ pub(super) fn claude_title(info: &ClaudeHead) -> String {
         .unwrap_or_default()
 }
 pub(super) fn list_claude(root: &FsPath, own: &FsPath) -> Vec<Chat> {
+    HEADS.lock().unwrap().retain(|path, _| path.exists());
     claude_files(root)
         .into_iter()
         .filter_map(|path| {
@@ -280,16 +286,12 @@ pub(super) fn list_claude(root: &FsPath, own: &FsPath) -> Vec<Chat> {
             if !runner::valid_session_id(&id) {
                 return None;
             }
-            let info = known_head(&path);
+            let info = listed(&path);
             Some(Chat {
                 provider: "claude",
-                title: claude_title(&info),
+                title: info.title,
                 updated_at: modified(&path),
-                automated: info
-                    .entrypoint
-                    .as_deref()
-                    .is_some_and(|e| e.starts_with("sdk"))
-                    || under(own, info.cwd.as_deref()),
+                automated: info.sdk || under(own, info.cwd.as_deref()),
                 cwd: info.cwd,
                 id,
             })
