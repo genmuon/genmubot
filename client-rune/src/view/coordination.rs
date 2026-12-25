@@ -150,7 +150,7 @@ fn tool_button(
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
     let button = Button::new(label)
-        .variant(ButtonVariant::Neutral)
+        .variant(ButtonVariant::Ghost)
         .on_press(on_press)
         .build_wrapped(k)
         .key(key.into());
@@ -679,12 +679,14 @@ fn header(s: &State, k: &Kit, p: &Value, width: f32, count: &str, ratio: f32) ->
                     matches!(t["status"].as_str(), Some("failed" | "cancelled")).then_some(i)
                 })
                 .collect();
-            let index = selected(s, p)
-                .filter(|i| failed_indices.contains(i))
-                .or_else(|| (failed_indices.len() == 1).then(|| failed_indices[0]));
-            tools
-                .child(adjust(k, false))
-                .child(control(s, k, p, "retry", index))
+            let detail_has_retry = selected(s, p).is_some_and(|i| failed_indices.contains(&i));
+            let index = (failed_indices.len() == 1).then(|| failed_indices[0]);
+            let tools = tools.child(adjust(k, false));
+            if detail_has_retry {
+                tools
+            } else {
+                tools.child(control(s, k, p, "retry", index))
+            }
         }
         _ => tools,
     };

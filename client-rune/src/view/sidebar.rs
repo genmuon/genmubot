@@ -1571,6 +1571,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
                         row()
                             .w_full()
                             .gap(6.0)
+                            .flex_wrap()
                             .justify_end()
                             .child(super::panels::beside_chat(
                                 s,
@@ -1636,6 +1637,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
                 .px(10.0)
                 .py(8.0)
                 .gap(6.0)
+                .flex_wrap()
                 .justify_end()
                 .child(super::panels::beside_chat(
                     s,
@@ -2740,9 +2742,23 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
                 s.motion.record_anchor("settings-entry", rect);
                 tx.live_only();
             })
+            .help(me.clone())
             .label(me)
             .on_press(island_dock::once(open_owner_menu)),
     ];
+    let has_upgrade = panels::providers::cli_upgrade(s).is_some();
+    let shown = ENTRIES.iter().filter(|entry| on_bar(s, entry.0));
+    let fixed = usize::from(s.hooks.policy().shows_company_stage && s.team().is_some());
+    // Only the horizontal row needs to shrink when it has more than six keys.
+    let size = if rail {
+        32.
+    } else {
+        match shown.clone().count() + fixed + usize::from(has_upgrade) {
+            ..=6 => 32.0,
+            7 => 28.0,
+            _ => 24.0,
+        }
+    };
     let upgrade = if rail {
         panels::providers::cli_upgrade(s).map(|(title, ready)| {
             let width = rune::text::measure(&title, &[], font(k, 12., 500.), None).0;
@@ -2766,19 +2782,7 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
                 .on_press(island_dock::once(panels::providers::start_cli_upgrade))
         })
     } else {
-        panels::cli_upgrade_button(s, k)
-    };
-    let shown = ENTRIES.iter().filter(|entry| on_bar(s, entry.0));
-    let fixed = usize::from(s.hooks.policy().shows_company_stage && s.team().is_some());
-    // Only the horizontal row needs to shrink when it has more than six keys.
-    let size = if rail {
-        32.
-    } else {
-        match shown.clone().count() + fixed + usize::from(upgrade.is_some()) {
-            ..=6 => 32.0,
-            7 => 28.0,
-            _ => 24.0,
-        }
+        panels::cli_upgrade_button(s, k, size)
     };
     keys.extend(team_key(s, k, size));
     if !rail {

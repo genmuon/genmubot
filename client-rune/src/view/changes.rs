@@ -393,6 +393,19 @@ pub(super) fn diff_interactive(
                             .gap(6.0)
                             .center_y()
                             .flex_wrap()
+                            .justify_end()
+                            .child(
+                                ghost(
+                                    format!("{note_key}-cancel"),
+                                    tr("取消"),
+                                    k,
+                                    move |s: &mut State| {
+                                        s.edits.remove(&cancel_key);
+                                    },
+                                )
+                                .min_w(0.0)
+                                .shrink(),
+                            )
                             .child(
                                 button_off(
                                     format!("{note_key}-send"),
@@ -401,18 +414,6 @@ pub(super) fn diff_interactive(
                                     !can_send,
                                     move |s: &mut State| {
                                         submit_diff_note(s, &send_key, &send_loc, &excerpt);
-                                    },
-                                )
-                                .min_w(0.0)
-                                .shrink(),
-                            )
-                            .child(
-                                ghost(
-                                    format!("{note_key}-cancel"),
-                                    tr("取消"),
-                                    k,
-                                    move |s: &mut State| {
-                                        s.edits.remove(&cancel_key);
                                     },
                                 )
                                 .min_w(0.0)
@@ -1313,95 +1314,99 @@ fn list_with(
             .flex_wrap()
             .center_y();
         let mut has_actions = false;
-        if !revertable_paths.is_empty() {
-            has_actions = true;
-            if asking {
-                let ask = toggle(confirm.clone());
-                let go_task = task.clone();
-                let go_files = selected_paths.clone();
-                let go_confirm = confirm.clone();
-                let go = move |s: &mut State| {
-                    s.edits.remove(&go_confirm);
-                    if go_files.is_empty() {
-                        s.queue_revert_turn(&go_task);
-                    } else {
-                        let _ = s.queue_revert_turn_with(&go_task, go_files.clone(), false, false);
-                    }
-                };
-                let confirm_label = if selected_paths.is_empty() {
-                    tr("确认撤回")
-                } else {
-                    genmubot_client_core::i18n::t(
-                        "确认撤回 {0} 个文件",
-                        &[&selected_paths.len().to_string()],
-                    )
-                };
-                actions = actions
-                    // Not under a double click on the key these replace.
-                    .child(action_btn(
-                        format!("{key}-revert-go"),
-                        confirm_label,
-                        Box::new(go),
-                    ))
-                    .child(cancel_btn(format!("{key}-revert-cancel"), Box::new(ask)));
-            } else {
-                let ask = toggle(confirm.clone());
-                let label = if !selected_paths.is_empty() {
-                    genmubot_client_core::i18n::t(
-                        "撤回选中 ({0})",
-                        &[&selected_paths.len().to_string()],
-                    )
-                } else {
-                    tr("撤回这些改动")
-                };
-                actions = actions.child(action_btn(format!("{key}-revert"), label, Box::new(ask)));
-            }
-        }
-        if !revertable_paths.is_empty() && has_later_changes(s, &task) && active_preview.is_none() {
-            has_actions = true;
-            let preflight_task = task.clone();
-            let preflight_key = skey.clone();
-            actions = actions.child(action_btn(
-                format!("{key}-rollback-here"),
-                tr("撤回到此处"),
-                Box::new(move |s: &mut State| {
-                    if s.queue_revert_turn_with(&preflight_task, Vec::new(), true, true) {
-                        if !preflight_task.is_empty() {
-                            s.edits
-                                .entry(format!(
-                                    "chat-side-changes-head-{preflight_task}-false-folded"
-                                ))
-                                .or_default();
+        if active_preview.is_none() {
+            if !revertable_paths.is_empty() {
+                has_actions = true;
+                if asking {
+                    let ask = toggle(confirm.clone());
+                    let go_task = task.clone();
+                    let go_files = selected_paths.clone();
+                    let go_confirm = confirm.clone();
+                    let go = move |s: &mut State| {
+                        s.edits.remove(&go_confirm);
+                        if go_files.is_empty() {
+                            s.queue_revert_turn(&go_task);
+                        } else {
+                            let _ =
+                                s.queue_revert_turn_with(&go_task, go_files.clone(), false, false);
                         }
-                        s.changes.preview = Some(RollbackPreview {
-                            key: preflight_key.clone(),
-                            loading: true,
-                            result: None,
-                        });
-                    }
-                }),
-            ));
-        }
-        if any_reverted {
-            has_actions = true;
-            let reapply_task = task.clone();
-            let reapply_confirm = confirm.clone();
-            let reapply_skey = skey.clone();
-            actions = actions.child(action_btn(
-                format!("{key}-reapply"),
-                tr("重新应用"),
-                Box::new(move |s: &mut State| {
-                    s.edits.remove(&reapply_confirm);
-                    if s.changes
-                        .preview
-                        .as_ref()
-                        .is_some_and(|p| p.key == reapply_skey)
-                    {
-                        s.changes.preview = None;
-                    }
-                    s.queue_reapply_turn(&reapply_task, Vec::new());
-                }),
-            ));
+                    };
+                    let confirm_label = if selected_paths.is_empty() {
+                        tr("确认撤回")
+                    } else {
+                        genmubot_client_core::i18n::t(
+                            "确认撤回 {0} 个文件",
+                            &[&selected_paths.len().to_string()],
+                        )
+                    };
+                    actions = actions
+                        // Not under a double click on the key these replace.
+                        .child(action_btn(
+                            format!("{key}-revert-go"),
+                            confirm_label,
+                            Box::new(go),
+                        ))
+                        .child(cancel_btn(format!("{key}-revert-cancel"), Box::new(ask)));
+                } else {
+                    let ask = toggle(confirm.clone());
+                    let label = if !selected_paths.is_empty() {
+                        genmubot_client_core::i18n::t(
+                            "撤回选中 ({0})",
+                            &[&selected_paths.len().to_string()],
+                        )
+                    } else {
+                        tr("撤回这些改动")
+                    };
+                    actions =
+                        actions.child(action_btn(format!("{key}-revert"), label, Box::new(ask)));
+                }
+            }
+            if !asking && !revertable_paths.is_empty() && has_later_changes(s, &task) {
+                has_actions = true;
+                let preflight_task = task.clone();
+                let preflight_key = skey.clone();
+                actions = actions.child(action_btn(
+                    format!("{key}-rollback-here"),
+                    tr("撤回到此处"),
+                    Box::new(move |s: &mut State| {
+                        if s.queue_revert_turn_with(&preflight_task, Vec::new(), true, true) {
+                            if !preflight_task.is_empty() {
+                                s.edits
+                                    .entry(format!(
+                                        "chat-side-changes-head-{preflight_task}-false-folded"
+                                    ))
+                                    .or_default();
+                            }
+                            s.changes.preview = Some(RollbackPreview {
+                                key: preflight_key.clone(),
+                                loading: true,
+                                result: None,
+                            });
+                        }
+                    }),
+                ));
+            }
+            if !asking && any_reverted {
+                has_actions = true;
+                let reapply_task = task.clone();
+                let reapply_confirm = confirm.clone();
+                let reapply_skey = skey.clone();
+                actions = actions.child(action_btn(
+                    format!("{key}-reapply"),
+                    tr("重新应用"),
+                    Box::new(move |s: &mut State| {
+                        s.edits.remove(&reapply_confirm);
+                        if s.changes
+                            .preview
+                            .as_ref()
+                            .is_some_and(|p| p.key == reapply_skey)
+                        {
+                            s.changes.preview = None;
+                        }
+                        s.queue_reapply_turn(&reapply_task, Vec::new());
+                    }),
+                ));
+            }
         }
         if has_actions {
             keys = Some(actions);
@@ -1607,7 +1612,7 @@ fn inline_pulls(s: &State, k: &Kit, key: &str, task: &str, m: &Value) -> Vec<El>
                 .label(tr("查看 PR"))
                 .focusable(true)
                 .h(24.0)
-                .px(8.0)
+                .px(10.0)
                 .gap(4.0)
                 .center_y()
                 .radius(crate::theme::radius::PILL)
@@ -1652,7 +1657,7 @@ fn inline_pulls(s: &State, k: &Kit, key: &str, task: &str, m: &Value) -> Vec<El>
                         .focusable(s.ready)
                         .disabled(!s.ready)
                         .h(24.0)
-                        .px(8.0)
+                        .px(10.0)
                         .gap(4.0)
                         .center_y()
                         .radius(crate::theme::radius::PILL)
@@ -1729,7 +1734,7 @@ pub(super) fn bubble_strip(s: &State, m: &Value, k: &Kit) -> Option<El> {
         .label(summary_label.clone())
         .focusable(true)
         .h(24.0)
-        .px(8.0)
+        .px(10.0)
         .gap(5.0)
         .center_y()
         .radius(crate::theme::radius::PILL)
@@ -1764,7 +1769,7 @@ pub(super) fn bubble_strip(s: &State, m: &Value, k: &Kit) -> Option<El> {
                 .label(failed.clone())
                 .focusable(true)
                 .h(24.0)
-                .px(8.0)
+                .px(10.0)
                 .gap(4.0)
                 .center_y()
                 .radius(crate::theme::radius::PILL)

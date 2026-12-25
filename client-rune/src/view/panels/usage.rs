@@ -7,6 +7,7 @@ use crate::model::{
 };
 use crate::theme::FocusHalo as _;
 use crate::theme::{font, parse, tnum};
+use crate::view::icon_key;
 use genmubot_client_core::i18n::t;
 use rune::{Align, Color, El, Side, TextEdit, col, el, row, text};
 use rune_kit::{ButtonVariant, ControlSize, Kit, TextInput};
@@ -266,7 +267,7 @@ pub(crate) fn ranges<H: Host>(h: &H, k: &Kit, width: f32) -> Option<El> {
             (tokens, cost, UsageUnit::Cost)
         };
         let measure = |name| {
-            rune::text::measure(name, &[], font(k, 12.0, 600.0), None)
+            rune::text::measure(name, &[], font(k, 12.0, 500.0), None)
                 .0
                 .ceil()
         };
@@ -277,7 +278,7 @@ pub(crate) fn ranges<H: Host>(h: &H, k: &Kit, width: f32) -> Option<El> {
         let name = format!("{}, {}", tr("计量单位"), label);
         crate::theme::Button::new(label.clone())
             .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
+            .compact()
             .label_with(move |style, ink| {
                 row()
                     .center_y()
@@ -290,7 +291,6 @@ pub(crate) fn ranges<H: Host>(h: &H, k: &Kit, width: f32) -> Option<El> {
             .label(name)
             .help(target)
             .px(8.0)
-            .min_h(28.0)
             .size(key_width, 28.0)
             .on_press(move |h: &mut H| h.on_main(move |s| s.usage.unit = next))
     });
@@ -333,11 +333,11 @@ pub(crate) fn ranges<H: Host>(h: &H, k: &Kit, width: f32) -> Option<El> {
                     }
                 }),
         );
-    let export_label = tr(if s.usage.export_busy {
-        "导出中…"
+    let export_label = if s.usage.export_busy {
+        t("正在下载 {0}…", &["CSV"])
     } else {
-        "导出 CSV"
-    });
+        tr("下载为 CSV")
+    };
     let export = icon_key::icon_key_in(
         "usage-export-csv",
         export_label.clone(),
@@ -938,11 +938,6 @@ fn budget_card<H: Host>(h: &H, k: &Kit) -> El {
     let editing = s.usage.budget_editing && h.is_main();
 
     let action = (h.is_main() && !editing).then(|| {
-        let label = if has_budget {
-            tr("编辑")
-        } else {
-            tr("设置预算")
-        };
         let init_daily = format_budget_input(
             daily_limit.map(|v| currency.usd_to_local(v)),
             currency.code(),
@@ -952,28 +947,50 @@ fn budget_card<H: Host>(h: &H, k: &Kit) -> El {
             currency.code(),
         );
         let init_warn = warn_percent.to_string();
-        crate::theme::Button::new(label)
-            .variant(ButtonVariant::Neutral)
-            .control_size(ControlSize::Mini)
-            .disabled(!s.ready || s.usage.budget_busy)
-            .build_beside_chat(s, k)
-            .key("usage-budget-edit")
-            .on_press(move |h: &mut H| {
-                let d = init_daily.clone();
-                let m = init_monthly.clone();
-                let w = init_warn.clone();
-                h.on_main(move |s| {
-                    if !s.ready || s.usage.budget_busy {
-                        return;
-                    }
-                    s.edits.insert(BUDGET_DAILY_KEY.into(), TextEdit::new(&d));
-                    s.edits.insert(BUDGET_MONTHLY_KEY.into(), TextEdit::new(&m));
-                    s.edits.insert(BUDGET_WARN_KEY.into(), TextEdit::new(&w));
-                    s.usage.budget_error = None;
-                    s.usage.budget_editing = true;
-                })
+        let disabled = !s.ready || s.usage.budget_busy;
+        let open_editor = move |h: &mut H| {
+            let d = init_daily.clone();
+            let m = init_monthly.clone();
+            let w = init_warn.clone();
+            h.on_main(move |s| {
+                if !s.ready || s.usage.budget_busy {
+                    return;
+                }
+                s.edits.insert(BUDGET_DAILY_KEY.into(), TextEdit::new(&d));
+                s.edits.insert(BUDGET_MONTHLY_KEY.into(), TextEdit::new(&m));
+                s.edits.insert(BUDGET_WARN_KEY.into(), TextEdit::new(&w));
+                s.usage.budget_error = None;
+                s.usage.budget_editing = true;
             })
-            .press_scale(0.96)
+        };
+        if has_budget {
+            let edit_label = tr("编辑");
+            icon_key::icon_key_in(
+                "usage-budget-edit",
+                edit_label.clone(),
+                &super::icons::PENCIL,
+                super::HEADING_KEY,
+                k,
+                icon_key::Look::default().disabled(disabled),
+                open_editor,
+                |base| {
+                    icon_key::say_name(
+                        crate::view::conversation::goes_on_typing(s, base),
+                        edit_label.clone(),
+                    )
+                    .help(edit_label)
+                },
+            )
+        } else {
+            crate::theme::Button::new(tr("设置预算"))
+                .variant(ButtonVariant::Neutral)
+                .compact()
+                .disabled(disabled)
+                .build_beside_chat(s, k)
+                .key("usage-budget-edit")
+                .on_press(open_editor)
+                .press_scale(0.96)
+        }
     });
 
     let mut rows = vec![

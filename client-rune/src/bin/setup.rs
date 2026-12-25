@@ -720,6 +720,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .label(close_label.clone())
         .help(close_label)
         .focusable(true)
+        .focus_ring(1.5, 1.0, p.accent)
         .size(32.0, 32.0)
         .radius(radius::MD)
         .center()

@@ -478,6 +478,14 @@ pub(in crate::view) fn thread_menu(s: &State, k: &Kit, narrow: bool) -> Option<m
                 .pr(2.0)
                 .center_y()
                 .child(field)
+                .child(icon_button(
+                    "thread-rename-cancel",
+                    tr("取消"),
+                    &icons::X,
+                    key_size,
+                    k,
+                    |s| s.thread_tools = None,
+                ))
                 .child(icon_button_off(
                     "thread-rename-save",
                     tr("保存"),
@@ -486,14 +494,6 @@ pub(in crate::view) fn thread_menu(s: &State, k: &Kit, narrow: bool) -> Option<m
                     k,
                     disabled,
                     move |s| save_thread_rename(s, &bot_save, &tid_save),
-                ))
-                .child(icon_button(
-                    "thread-rename-cancel",
-                    tr("取消"),
-                    &icons::X,
-                    key_size,
-                    k,
-                    |s| s.thread_tools = None,
                 ));
             list = list.raw(entry, 320.0, row_height.max(32.0));
             continue;

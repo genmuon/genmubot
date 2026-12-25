@@ -673,7 +673,10 @@ fn a_server_of_the_owners_own_is_added_by_name_and_https_address() {
     rt.frame(0.0);
     assert!(rt.find("connection-add-form").is_none());
     assert!(rt.find("connection-primary").is_none());
+    assert!(rt.find("connection-more-trigger").is_some());
+    tap(&mut rt, "connection-more-trigger");
     assert!(rt.find("connection-disconnect").is_some());
+    tap(&mut rt, "connection-more-trigger");
     assert!(rt.find("connection-advanced").is_none());
     assert!(!rt.elements().iter().any(|element| {
         element
@@ -727,6 +730,7 @@ fn an_added_server_is_removed_even_if_it_never_connected() {
             .as_deref()
             .is_some_and(|text| text == "mcp.example.test")
     }));
+    tap(&mut rt, "connection-more-trigger");
     tap(&mut rt, "connection-disconnect");
     assert!(rt.state.actions.is_empty(), "removal waits for a yes");
     let title = t("移除 {0}？", &["My server"]);
@@ -923,8 +927,10 @@ fn a_connected_app_keeps_its_keys_out_of_sight_and_disconnect_in_its_card() {
         assert!(rt.find(gone).is_none(), "{gone}");
     }
     let card = rt.presented("connection-card").unwrap().0;
-    let (x, y) = rt.find("connection-disconnect").unwrap();
+    let (x, y) = rt.find("connection-more-trigger").unwrap();
     assert!(x >= card[0] && x <= card[0] + card[2] && y >= card[1] && y <= card[1] + card[3]);
+    tap(&mut rt, "connection-more-trigger");
+    assert!(rt.find("connection-disconnect").is_some());
 }
 
 #[test]
@@ -1489,6 +1495,8 @@ fn local_stdio_mcp_submits_wire_payload_redacts_env_secrets_and_renders_detail()
     assert!(rt.find("connection-primary").is_none());
     assert!(rt.find("connection-steps").is_none());
     assert!(rt.find("connection-advanced").is_none());
+    assert!(rt.find("connection-more-trigger").is_some());
+    tap(&mut rt, "connection-more-trigger");
     assert!(rt.find("connection-disconnect").is_some());
     assert!(
         rt.elements()

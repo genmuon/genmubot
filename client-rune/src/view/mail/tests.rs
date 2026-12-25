@@ -365,27 +365,34 @@ fn fixture_with_archive_and_junk() -> State {
 #[test]
 fn the_letters_key_under_the_pointer_says_what_it_does() {
     let mut rt = runtime(fixture_with_archive_and_junk());
+    let help = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.help)
+    };
     let tools = [
         ("mail-archive", "归档"),
-        ("mail-junk", "垃圾邮件"),
+        ("mail-junk", "标为垃圾邮件"),
         ("mail-delete", "删除"),
-        ("mail-to-chat", "带到聊天"),
+        ("mail-to-chat", "带到当前聊天"),
     ];
     assert_eq!(words(&rt, "mail-letter-reply"), ["回复"]);
-    for (key, word) in tools {
+    let reply_before = rt.presented("mail-letter-reply").unwrap().0;
+    for (key, tip) in tools {
         assert!(words(&rt, key).is_empty(), "{key}");
+        assert_eq!(help(&rt, key).as_deref(), Some(tip), "{key}");
         point(&mut rt, key);
-        assert_eq!(words(&rt, key), [word], "{key}");
-        assert!(words(&rt, "mail-letter-reply").is_empty(), "{key}");
+        assert_eq!(words(&rt, "mail-letter-reply"), ["回复"], "{key}");
+        assert_eq!(rt.presented("mail-letter-reply").unwrap().0, reply_before);
     }
-    // Opened out, it is still the same key.
     point(&mut rt, "mail-delete");
     click(&mut rt, "mail-delete");
     assert!(matches!(
         rt.state.mail.actions.front(),
         Some(MailAction::Delete(_))
     ));
-    // In the junk folder the way out is named for where the letter goes.
+    // In the junk folder the top-bar icon key restores the letter to the inbox.
     let mut s = fixture();
     let b = s.mail.mailbox_mut().unwrap();
     b.folders.push(Folder {
@@ -394,9 +401,8 @@ fn the_letters_key_under_the_pointer_says_what_it_does() {
         role: Some("junk".into()),
     });
     b.folder = "Junk".into();
-    let mut rt = runtime(s);
-    point(&mut rt, "mail-not-junk");
-    assert_eq!(words(&rt, "mail-not-junk"), ["收件箱"]);
+    let rt = runtime(s);
+    assert_eq!(help(&rt, "mail-not-junk").as_deref(), Some("不是垃圾邮件"));
     assert!(rt.find("mail-junk").is_none());
 }
 #[test]
@@ -409,15 +415,26 @@ fn all_mail_actions_fit_when_the_window_is_narrow_and_zoomed() {
         .cc
         .push("other@example.invalid".into());
     let mut rt = card_runtime(s, (320.0 / 1.3, 420.0));
+    let [head_left, _, head_width, _] = rt.presented("mail-widget-header").unwrap().0;
+    for key in [
+        "mail-archive",
+        "mail-junk",
+        "mail-delete",
+        "mail-to-chat",
+        "mail-card-close",
+    ] {
+        point(&mut rt, key);
+        let [x, _, w, _] = rt.presented(key).unwrap().0;
+        assert!(
+            x >= head_left - 0.01 && w >= 24.0 && x + w <= head_left + head_width + 0.01,
+            "{key}"
+        );
+    }
     let [left, _, width, _] = rt.presented("mail-letter-footer").unwrap().0;
     for key in [
         "mail-letter-reply",
         "mail-letter-reply-all",
         "mail-letter-forward",
-        "mail-archive",
-        "mail-junk",
-        "mail-delete",
-        "mail-to-chat",
     ] {
         point(&mut rt, key);
         let [x, _, w, _] = rt.presented(key).unwrap().0;
@@ -1571,13 +1588,15 @@ fn row_context_menu_and_multiselect_actions() {
     assert!(reply.text.contains("Invoice #42"));
     assert!(reply.text.contains("Alice"));
 
-    // Multi-select toolbar exposes read/unread, star, archive, delete, and quote to chat.
+    // Multi-select header exposes cancel, select-all, read/unread, star, archive, delete, and quote to chat.
     let b = s.mail.mailbox_mut().unwrap();
     b.selecting = true;
     b.selected.insert("1".into());
     let mut rt = runtime(s);
     rt.frame(0.0);
     for key in [
+        "mail-select-cancel",
+        "mail-select-all",
         "mail-mark-true",
         "mail-mark-false",
         "mail-mark-star",

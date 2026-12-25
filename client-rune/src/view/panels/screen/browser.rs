@@ -171,7 +171,7 @@ fn nav_key(
     press: impl Fn(&mut State) + 'static,
 ) -> El {
     let look = icon_key::Look::default().disabled(disabled);
-    icon_key::icon_key(key, label.clone(), glyph, 28.0, k, look, press).help(label)
+    icon_key::icon_key(key, label.clone(), glyph, super::super::KEY, k, look, press).help(label)
 }
 
 fn chrome_bar(s: &State, k: &Kit, docked: bool) -> El {
@@ -209,13 +209,13 @@ fn chrome_bar(s: &State, k: &Kit, docked: bool) -> El {
         };
         row()
             .key("virtual-browser-url-readonly")
-            .h(28.0)
-            .px(8.0)
+            .h(super::super::KEY)
+            .px(10.0)
             .gap(6.0)
             .center_y()
             .grow(1.0)
             .min_w(120.0)
-            .radius(crate::theme::radius::SM)
+            .radius(crate::theme::radius::MD)
             .fill(crate::theme::tint(k))
             .border(1.0, crate::theme::separator(k))
             .child(icon(&icons::GLOBE, 14.0).color(k.c.icon_base).a11y_hidden())
@@ -316,27 +316,14 @@ fn chrome_bar(s: &State, k: &Kit, docked: bool) -> El {
         ));
     }
 
-    let close_session = if docked {
-        nav_key(
-            k,
-            "virtual-browser-close",
-            tr("关闭虚拟浏览器会话"),
-            &icons::SQUARE,
-            !s.ready || navigating,
-            |s| nav_action(s, "close"),
-        )
-    } else {
-        beside_chat(
-            s,
-            k,
-            rune_kit::ButtonVariant::Neutral,
-            "virtual-browser-close",
-            "结束会话",
-            !s.ready || navigating,
-            |s| nav_action(s, "close"),
-        )
-        .help(tr("关闭虚拟浏览器会话"))
-    };
+    let close_session = nav_key(
+        k,
+        "virtual-browser-close",
+        tr("关闭虚拟浏览器会话"),
+        &icons::SQUARE,
+        !s.ready || navigating,
+        |s| nav_action(s, "close"),
+    );
     bar.child(close_session)
 }
 

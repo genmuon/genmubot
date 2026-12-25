@@ -1667,18 +1667,19 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                     actions([
                         styled_button(
                             k,
+                            "onboarding-cancel-browser",
+                            &tr("取消"),
+                            busy,
+                            ButtonVariant::Ghost,
+                            move |s| s.onboarding.call(Call::BrowserCancel(id.clone())),
+                        ),
+                        styled_button(
+                            k,
                             "onboarding-reopen-browser",
                             &tr("重新打开"),
                             false,
                             ButtonVariant::Neutral,
                             move |s| s.onboarding.browser_open = Some(url.clone()),
-                        ),
-                        button(
-                            k,
-                            "onboarding-cancel-browser",
-                            &tr("取消"),
-                            busy,
-                            move |s| s.onboarding.call(Call::BrowserCancel(id.clone())),
                         ),
                     ])
                     .pt(8.0),

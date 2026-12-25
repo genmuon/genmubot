@@ -2059,6 +2059,54 @@ fn save_csv(data: Rc<Rows>) -> impl Fn(&mut State, &mut Tx) + 'static {
     }
 }
 
+pub(super) fn csv_button(s: &State, k: &Kit, path: &str, size: f32) -> Option<El> {
+    let link = super::document(s, path)?;
+    let (table, built_lines, writable) = {
+        let shared = link.shared.lock().unwrap();
+        if shared.gone {
+            return None;
+        }
+        let replica = shared.replica.as_ref()?;
+        let (table, built_lines) = read_replica(replica);
+        (table, built_lines, replica.writable)
+    };
+    let linked = table
+        .fields
+        .iter()
+        .filter_map(|f| {
+            let at = target(path, f)?;
+            let linked = if at == path {
+                Rc::clone(&table)
+            } else {
+                read(s, &at)?.0
+            };
+            Some((f.id.clone(), linked))
+        })
+        .collect();
+    let data = Rc::new(Rows {
+        path: path.to_owned(),
+        lines: built_lines,
+        table,
+        writable,
+        peers: HashMap::new(),
+        people: Vec::new(),
+        linked,
+        kit: k.clone(),
+    });
+    Some(
+        icon_button(
+            "grid-csv",
+            tr("下载为 CSV"),
+            &icons::DOWNLOAD,
+            size,
+            k,
+            |_| {},
+        )
+        .on_press(save_csv(data))
+        .help(tr("下载为 CSV")),
+    )
+}
+
 fn toolbar(_s: &State, k: &Kit, data: &Rc<Rows>) -> El {
     let table = &data.table;
     let view = &table.view;
@@ -2151,20 +2199,7 @@ fn toolbar(_s: &State, k: &Kit, data: &Rc<Rows>) -> El {
             view.group.is_some(),
             off,
             Open::Group,
-        ))
-        .child(el().grow(1.0).min_w(0.0))
-        // One thing to do with the table as a whole, so a button, not a menu of one.
-        .child(
-            icon_button(
-                "grid-csv",
-                tr("下载为 CSV"),
-                &icons::DOWNLOAD,
-                super::panels::KEY,
-                k,
-                |_| {},
-            )
-            .on_press(save_csv(data.clone())),
-        );
+        ));
     row()
         .key("grid-tools")
         .w_full()

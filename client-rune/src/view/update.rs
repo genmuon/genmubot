@@ -390,10 +390,9 @@ pub(super) fn content(s: &State, k: &Kit, width: f32) -> Option<El> {
     .min_h(52.0)
     .padding(12.0)
     .gap(12.0);
+    let startup = s.startup_update;
     let action_btn = action.map(|(label, command)| {
-        crate::theme::Button::new(label)
-            .variant(ButtonVariant::Submit)
-            .control_size(ControlSize::Regular)
+        let btn = crate::theme::Button::new(label)
             .disabled(s.update_command.is_some())
             .on_press(move |s: &mut State| {
                 let current = matches!(
@@ -407,11 +406,16 @@ pub(super) fn content(s: &State, k: &Kit, width: f32) -> Option<El> {
                 {
                     s.update_command = Some(command);
                 }
-            })
-            .build_beside_chat(s, k)
-            .key("desktop-update-action")
+            });
+        let btn = if startup {
+            btn.variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Regular)
+        } else {
+            btn.compact().variant(ButtonVariant::Neutral)
+        };
+        btn.build_beside_chat(s, k).key("desktop-update-action")
     });
-    let dismissible = !s.startup_update
+    let dismissible = !startup
         && matches!(
             status,
             UpdateNotice::Downloading(_) | UpdateNotice::Ready(_) | UpdateNotice::Failed(_)
@@ -421,7 +425,7 @@ pub(super) fn content(s: &State, k: &Kit, width: f32) -> Option<El> {
             "desktop-update-dismiss",
             tr("稍后"),
             &super::icons::X,
-            28.0,
+            24.0,
             k,
             s.update_command.is_some(),
             |s: &mut State| {
@@ -429,12 +433,13 @@ pub(super) fn content(s: &State, k: &Kit, width: f32) -> Option<El> {
             },
         )
     });
-    if s.startup_update {
+    if startup {
         content = content.children(action_btn);
     } else if action_btn.is_some() || dismiss_btn.is_some() {
         content = content.child(
             row()
                 .gap(8.0)
+                .flex_wrap()
                 .center_y()
                 .children(action_btn)
                 .children(dismiss_btn),

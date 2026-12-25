@@ -324,7 +324,7 @@ fn memory_page_shows_capacity_warning_compaction_and_inline_history_drawer() {
 
     let mut rt = Runtime::new(
         s,
-        |s, _| view(s, &crate::theme::kit(false), PATH),
+        |s, _| super::super::card(s, &crate::theme::kit(false)),
         (720.0, 640.0),
         Env::new(false, 1.0),
     );
@@ -535,7 +535,7 @@ fn compact_waits_for_the_saved_live_page_without_overwriting_a_new_edit() {
     s.space.live = Some(path.into());
     let mut rt = Runtime::new(
         s,
-        |s, _| view(s, &crate::theme::kit(false), "shared"),
+        |s, _| super::super::card(s, &crate::theme::kit(false)),
         (390.0, 500.0),
         Env::new(false, 1.0),
     );
@@ -800,7 +800,7 @@ fn read_only_memory_page_hides_restore_and_compaction_controls() {
 
     let mut rt = Runtime::new(
         s,
-        |s, _| view(s, &crate::theme::kit(false), PATH),
+        |s, _| super::super::card(s, &crate::theme::kit(false)),
         (720.0, 640.0),
         Env::new(false, 1.0),
     );
@@ -834,7 +834,7 @@ fn memory_page_shows_capacity_bar_copy_button_and_widescreen_toc() {
     // Narrow viewport (< 920pt): capacity bar & copy button present, TOC hidden.
     let mut narrow = Runtime::new(
         s,
-        |s, _| view(s, &crate::theme::kit(false), PATH),
+        |s, _| super::super::card(s, &crate::theme::kit(false)),
         (720.0, 640.0),
         Env::new(false, 1.0),
     );
@@ -856,7 +856,7 @@ fn memory_page_shows_capacity_bar_copy_button_and_widescreen_toc() {
     s2.space.live = Some(PATH.into());
     let mut wide = Runtime::new(
         s2,
-        |s, _| view(s, &crate::theme::kit(false), PATH),
+        |s, _| super::super::card(s, &crate::theme::kit(false)),
         (1080.0, 720.0),
         Env::new(false, 1.0),
     );
@@ -930,10 +930,9 @@ fn memory_page_groups_h2_sections_into_editable_cards_while_regular_docs_stay_pa
     assert!(rt.find("page-block-2").is_some());
     assert!(rt.find("page-toc").is_some());
 
-    // Section card Edit button enters inline editing on that section's first body block.
-    let (ex, ey) = rt
-        .find("memory-section-edit-0")
-        .expect("section edit button");
+    // Clicking a section body block enters inline editing directly without a hover edit button.
+    assert!(rt.find("memory-section-edit-0").is_none());
+    let (ex, ey) = rt.find("page-block-2").expect("section first body block");
     rt.pointer_down(ex, ey);
     rt.pointer_up(ex, ey);
     rt.frame(0.0);

@@ -1590,7 +1590,8 @@ fn text_buttons_hug_their_caption_on_every_page() {
         for e in rt.elements() {
             let key = e.key.unwrap_or_default();
             // A row that opens is pressed anywhere along it.
-            let row = key.starts_with("bot-note-") && key.ends_with("-open");
+            let row = (key.starts_with("bot-note-") && key.ends_with("-open"))
+                || key == "bot-github-repos";
             if e.role == "button" && !row {
                 assert!(e.rect[2] < 200.0, "{tab:?}: {key} is {} wide", e.rect[2]);
             }

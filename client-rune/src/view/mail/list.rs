@@ -416,207 +416,63 @@ pub(super) fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
         }
     });
     if !b.pop() {
-        let tools = if b.selecting {
-            let none = blocked || b.selected.is_empty();
-            let all_starred = !b.selected.is_empty()
-                && b.selected
-                    .iter()
-                    .all(|selected_id| b.is_flagged(selected_id));
-            let archive_folder = b
-                .named("archive")
-                .filter(|_| b.role() != Some("archive"))
-                .map(str::to_owned);
-            let mut actions = row()
-                .gap(2.0)
-                .center_y()
-                .child(tool_corner(
-                    s,
-                    "mail-mark-true",
-                    "标为已读",
-                    &crate::view::icons::CHECK,
-                    crate::theme::radius::XS,
-                    none,
-                    k,
-                    |s| {
-                        let ids = ids(s);
-                        invoke(s, |scope| MailAction::Mark {
-                            scope,
-                            ids,
-                            seen: Some(true),
-                            flagged: None,
-                        });
-                    },
-                ))
-                .child(tool_corner(
-                    s,
-                    "mail-mark-false",
-                    "标为未读",
-                    &crate::view::panels::icons::MAIL,
-                    crate::theme::radius::XS,
-                    none,
-                    k,
-                    |s| {
-                        let ids = ids(s);
-                        invoke(s, |scope| MailAction::Mark {
-                            scope,
-                            ids,
-                            seen: Some(false),
-                            flagged: None,
-                        });
-                    },
-                ))
-                .child(tool_corner(
-                    s,
-                    "mail-mark-star",
-                    if all_starred {
-                        "取消标星"
-                    } else {
-                        "标星"
-                    },
-                    &crate::view::icons::STAR,
-                    crate::theme::radius::XS,
-                    none,
-                    k,
-                    move |s| {
-                        let ids = ids(s);
-                        invoke(s, |scope| MailAction::Mark {
-                            scope,
-                            ids,
-                            seen: None,
-                            flagged: Some(!all_starred),
-                        });
-                    },
-                ));
-            if let Some(archive) = archive_folder {
-                actions = actions.child(tool_corner(
-                    s,
-                    "mail-select-archive",
-                    "归档",
-                    &crate::view::icons::ARCHIVE,
-                    crate::theme::radius::XS,
-                    none,
-                    k,
-                    move |s| {
-                        let ids = ids(s);
-                        let to = archive.clone();
-                        invoke(s, |scope| MailAction::Move { scope, ids, to });
-                    },
-                ));
-            }
-            actions = actions
-                .child(tool_corner(
-                    s,
-                    "mail-delete",
-                    if b.permanent_delete() {
-                        "彻底删除"
-                    } else {
-                        "删除"
-                    },
-                    &crate::view::icons::TRASH_2,
-                    crate::theme::radius::XS,
-                    none,
-                    k,
-                    |s| {
-                        let result = s.mail.request_delete(ids(s));
-                        action_result(s, result);
-                    },
-                ))
-                .child(tool_corner(
-                    s,
-                    "mail-select-to-chat",
-                    "引用摘要到聊天",
-                    &crate::view::icons::QUOTE_TEXT,
-                    crate::theme::radius::XS,
-                    none,
-                    k,
-                    |s| {
-                        let selected_ids = ids(s);
-                        if let Some(island) = s.mail.current.clone() {
-                            quote_mails_to_chat(s, &island, &selected_ids);
-                        }
-                        if let Some(b) = s.mail.mailbox_mut() {
-                            b.selecting = false;
-                            b.selected.clear();
-                        }
-                    },
-                ));
-            let cancel = tool_corner(
+        const STRIP: &str = "mail-filters";
+        let iconic = pane_w < 270.0 + (s.font_size - 14.0).max(0.0) * 10.0;
+        let mut filters = crate::view::tabs::choices(k, STRIP, "筛选");
+        for (filter, label, glyph) in [
+            (Filter::All, "全部", &crate::view::icons::GRID2_X2),
+            (Filter::Unread, "未读", &crate::view::panels::icons::MAIL),
+            (Filter::Read, "已读", &crate::view::icons::CHECK),
+            (Filter::Starred, "星标", &crate::view::icons::STAR),
+        ] {
+            let pick = std::rc::Rc::new(s.action(move |s: &mut State| s.mail.filter(filter)));
+            filters = filters.child(crate::view::tabs::named(
                 s,
-                "mail-select-cancel",
-                "取消",
-                &crate::view::icons::X,
-                crate::theme::radius::XS,
-                false,
                 k,
-                |s| {
-                    if let Some(b) = s.mail.mailbox_mut() {
-                        b.selecting = false;
-                        b.selected.clear();
-                    }
-                },
-            );
-            crate::theme::card(k)
-                .px(6.0)
-                .py(4.0)
-                .gap(2.0)
-                .child(
-                    row()
-                        .w_full()
-                        .pl(4.0)
-                        .center_y()
-                        .child(
-                            small(t("已选 {0} 封", &[&b.selected.len().to_string()]), k)
-                                .grow(1.0)
-                                .min_w(0.0),
-                        )
-                        .child(cancel),
-                )
-                .child(actions)
+                STRIP,
+                &format!("mail-filter-{filter:?}"),
+                &tr(label),
+                glyph,
+                iconic,
+                b.filter == filter,
+                blocked,
+                move |s: &mut State| pick(s),
+            ));
+        }
+        let select_words = tr("多选");
+        let select_look = if b.selecting {
+            crate::view::icon_key::Look::secondary()
         } else {
-            const STRIP: &str = "mail-filters";
-            let iconic = pane_w < 270.0 + (s.font_size - 14.0).max(0.0) * 10.0;
-            let mut filters = crate::view::tabs::choices(k, STRIP, "筛选");
-            for (filter, label, glyph) in [
-                (Filter::All, "全部", &crate::view::icons::GRID2_X2),
-                (Filter::Unread, "未读", &crate::view::panels::icons::MAIL),
-                (Filter::Read, "已读", &crate::view::icons::CHECK),
-                (Filter::Starred, "星标", &crate::view::icons::STAR),
-            ] {
-                let pick = std::rc::Rc::new(s.action(move |s: &mut State| s.mail.filter(filter)));
-                filters = filters.child(crate::view::tabs::named(
-                    s,
-                    k,
-                    STRIP,
-                    &format!("mail-filter-{filter:?}"),
-                    &tr(label),
-                    glyph,
-                    iconic,
-                    b.filter == filter,
-                    blocked,
-                    move |s: &mut State| pick(s),
-                ));
-            }
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(filters)
-                .child(el().grow(1.0))
-                .child(tool(
-                    s,
-                    "mail-select",
-                    "多选",
-                    &crate::view::icons::LIST_CHECKS,
-                    blocked || empty,
-                    k,
-                    |s| {
-                        if let Some(b) = s.mail.mailbox_mut() {
-                            b.selecting = true;
-                            b.selected.clear();
-                        }
-                    },
-                ))
-        };
+            crate::view::icon_key::Look::default()
+        }
+        .disabled(blocked || (empty && !b.selecting));
+        let select_btn = crate::view::icon_key::icon_key_corner(
+            "mail-select",
+            select_words.clone(),
+            &crate::view::icons::LIST_CHECKS,
+            if s.docked {
+                crate::view::island_dock::key_size(s, s.mail.current.as_deref().unwrap_or_default())
+            } else {
+                28.0
+            },
+            crate::theme::radius::MD,
+            k,
+            select_look,
+            s.action(|s| {
+                if let Some(b) = s.mail.mailbox_mut() {
+                    b.selecting = !b.selecting;
+                    b.selected.clear();
+                }
+            }),
+        )
+        .help(select_words);
+        let tools = row()
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(filters)
+            .child(el().grow(1.0))
+            .child(select_btn);
         body = body.child(tools.key("mail-toolbar-row"));
     }
     body

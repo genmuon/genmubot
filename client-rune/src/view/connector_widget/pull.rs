@@ -847,6 +847,38 @@ fn build_pr_summary(pull: &Pull, pull_data: &Value, private: bool, failed: &[Str
     lines.join("\n")
 }
 
+fn header_handoff(s: &State, k: &Kit, pull: &Pull) -> Option<El> {
+    if handoff_bots(s, pull).is_empty() {
+        return None;
+    }
+    const KEY: &str = "pull-handoff-bot";
+    let open =
+        s.panel.as_deref() == Some(BOT_MENU) && pull.handing.is_some_and(|(at, _)| at == KEY);
+    s.motion.mark_mounted_anchor(KEY);
+    let look = if open {
+        crate::view::icon_key::Look::secondary()
+    } else {
+        crate::view::icon_key::Look::default()
+    }
+    .disabled(!s.ready);
+    Some(
+        crate::view::icon_key::icon_key(
+            KEY,
+            tr("交给 Bot 处理"),
+            &picons::BOT,
+            28.0,
+            k,
+            look,
+            |s| open_bot_menu(s, KEY, false),
+        )
+        .expanded(open)
+        .on_drawn_layout_tx(|s: &mut State, rect, tx| {
+            s.motion.record_anchor(KEY, rect);
+            tx.live_only();
+        }),
+    )
+}
+
 fn handoff_button(
     s: &State,
     k: &Kit,
@@ -1002,7 +1034,7 @@ fn tracking_bar(k: &Kit, pull_data: &Value) -> Option<El> {
     Some(card::sheet(k).child(bar))
 }
 
-fn tabs_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
+fn tabs_bar(s: &State, k: &Kit, pull: &Pull, _pull_data: &Value) -> El {
     const STRIP: &str = "pull-card-tabs";
     let win_w = crate::view::island_dock::window_width(s);
     let pane_w = s.popouts.width.get().unwrap_or_else(|| {
@@ -1054,7 +1086,6 @@ fn tabs_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
             },
         ));
     }
-    let fix_checks = pull.tab == PullTab::Checks && !failed_check_names(pull_data).is_empty();
     let (pl, pr) = if pane_w > 0.0 && pane_w < 480.0 {
         (12.0, 12.0)
     } else {
@@ -1065,12 +1096,10 @@ fn tabs_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
         .gaps(6.0, 8.0)
         .flex_wrap()
         .center_y()
-        .justify_between()
         .pl(pl)
         .pr(pr)
         .py(6.0)
         .child(strip.shrink())
-        .children(handoff_button(s, k, pull, ("pull-handoff-bot", fix_checks)))
 }
 
 fn review_state_mark(k: &Kit, state: &str) -> Option<El> {
@@ -1174,10 +1203,12 @@ fn thread_body(
         .children(status_badge)
         .children(writable_root.as_ref().map(|(tid, rid)| {
             let (tid_toggle, rid_val) = (tid.clone(), *rid);
-            panels::line_action(
+            icon_button_off(
+                format!("pull-thread-reply-toggle-{rid_val}"),
+                tr("回复"),
+                &icons::REPLY,
+                24.0,
                 k,
-                &format!("pull-thread-reply-toggle-{rid_val}"),
-                "回复",
                 !s.ready || writing(s),
                 move |s| {
                     with_pull(s, |c| {
@@ -1218,6 +1249,10 @@ fn thread_body(
             4,
             writing(s),
             [
+                quiet_action(k, "pull-thread-reply-cancel", "取消", false, |s| {
+                    s.edits.remove(THREAD_REPLY_KEY);
+                    with_pull(s, |c| c.replying_thread = None);
+                }),
                 small_primary(
                     k,
                     "pull-thread-reply-send",
@@ -1234,10 +1269,6 @@ fn thread_body(
                         );
                     },
                 ),
-                quiet_action(k, "pull-thread-reply-cancel", "取消", false, |s| {
-                    s.edits.remove(THREAD_REPLY_KEY);
-                    with_pull(s, |c| c.replying_thread = None);
-                }),
             ],
         );
         c = c.child(
@@ -1293,7 +1324,10 @@ fn actions_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
                 json!({}),
             );
         }),
-        if can_merge && pull.confirm_merge {
+        if (can_merge && pull.confirm_merge)
+            || pull.replying_thread.is_some()
+            || pull.inline_target.is_some()
+        {
             small_action(k, "pull-action-approve", "批准", blocked, move |s| {
                 send_review(s, "APPROVE", false, s1.as_deref())
             })
@@ -1362,7 +1396,7 @@ fn actions_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
                         .child(methods),
                 )
                 .child(
-                    card::h(8.0)
+                    card::wrap_row(8.0)
                         .child(quiet_action(
                             k,
                             "pull-action-merge-cancel",
@@ -1583,7 +1617,35 @@ fn inline_editor(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, target: &In
     } else {
         "写下想让 Bot 处理的说明（可选）…"
     };
-    let mut action_els = Vec::new();
+    let mut action_els = vec![quiet_action(
+        k,
+        "pull-inline-cancel",
+        "取消",
+        false,
+        |s| {
+            s.edits.remove(INLINE_BODY_KEY);
+            with_pull(s, |c| c.inline_target = None);
+        },
+    )];
+    let has_bot_handoff = target_handoff_bot(s, pull, pull_data).is_some();
+    if writable && let Some(sha) = head_sha {
+        let (path, line, side) = (target.path.clone(), target.line, target.side);
+        let on_submit = move |s: &mut State| {
+            submit_edit(
+                s,
+                INLINE_BODY_KEY,
+                WriteKind::InlineComment,
+                "comment",
+                true,
+                json!({"commit_id": sha, "path": path, "line": line, "side": side}),
+            );
+        };
+        action_els.push(if has_bot_handoff {
+            small_action(k, "pull-inline-submit", "提交行内评论", blocked, on_submit)
+        } else {
+            small_primary(k, "pull-inline-submit", "提交行内评论", blocked, on_submit)
+        });
+    }
     if let Some((bot_id, thread_id)) = target_handoff_bot(s, pull, pull_data) {
         let quote_name = format!("{} #{}", pull.repo, pull.number);
         let quote_text = format!(
@@ -1615,35 +1677,6 @@ fn inline_editor(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, target: &In
             },
         ));
     }
-    if writable && let Some(sha) = head_sha {
-        let (path, line, side) = (target.path.clone(), target.line, target.side);
-        action_els.push(small_action(
-            k,
-            "pull-inline-submit",
-            "提交行内评论",
-            blocked,
-            move |s| {
-                submit_edit(
-                    s,
-                    INLINE_BODY_KEY,
-                    WriteKind::InlineComment,
-                    "comment",
-                    true,
-                    json!({"commit_id": sha, "path": path, "line": line, "side": side}),
-                );
-            },
-        ));
-    }
-    action_els.push(quiet_action(
-        k,
-        "pull-inline-cancel",
-        "取消",
-        false,
-        |s| {
-            s.edits.remove(INLINE_BODY_KEY);
-            with_pull(s, |c| c.inline_target = None);
-        },
-    ));
     let (editor, actions) = composer(
         s,
         k,
@@ -2006,7 +2039,7 @@ fn files_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, private: bool) 
     body
 }
 
-fn checks_tab(_s: &State, k: &Kit, _pull: &Pull, pull_data: &Value) -> El {
+fn checks_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
     let checks = pull_data.list("checks");
     let failed = failed_check_names(pull_data);
     let mut body = card::v(10.0).key("pull-checks-body");
@@ -2014,12 +2047,21 @@ fn checks_tab(_s: &State, k: &Kit, _pull: &Pull, pull_data: &Value) -> El {
         body = body.child(
             card::sheet(k).child(
                 card::wrap_row(8.0)
-                    .child(rune::icon(&icons::CIRCLE_ALERT, 15.0).color(k.c.danger.fg))
-                    .child(card::wrap_text(
-                        t("{0} 项检查未通过", &[&failed.len().to_string()]),
-                        font(k, 13.0, 500.0),
-                        k.c.danger.fg,
-                    )),
+                    .justify_between()
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(rune::icon(&icons::CIRCLE_ALERT, 15.0).color(k.c.danger.fg))
+                            .child(card::wrap_text(
+                                t("{0} 项检查未通过", &[&failed.len().to_string()]),
+                                font(k, 13.0, 500.0),
+                                k.c.danger.fg,
+                            )),
+                    )
+                    .children(handoff_button(s, k, pull, ("pull-handoff-checks", true))),
             ),
         );
     }
@@ -2075,15 +2117,15 @@ fn header_preview(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> Option<
         "ready" => {
             let head_sha = data.str_nonempty("head_sha")?.to_owned();
             changes::preview_url(&data["preview"])?;
-            Some(
-                theme::Button::new(tr("打开预览"))
-                    .compact()
-                    .variant(rune_kit::ButtonVariant::Neutral)
-                    .disabled(!s.ready || pull.pending_preview_open.is_some())
-                    .on_press(move |s| request_preview_open(s, head_sha.clone()))
-                    .build_beside_chat(s, k)
-                    .key("pull-card-preview-open"),
-            )
+            Some(icon_button_off(
+                "pull-card-preview-open",
+                tr("打开预览"),
+                &picons::EYE,
+                28.0,
+                k,
+                !s.ready || pull.pending_preview_open.is_some(),
+                move |s| request_preview_open(s, head_sha.clone()),
+            ))
         }
         "pending" => {
             Some(badge(tr("预览构建中"), Tone::Warning, k).key("pull-card-preview-status"))
@@ -2123,6 +2165,7 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
         .ok()
         .and_then(|v| header_preview(s, k, pull, v))
         .into_iter()
+        .chain(read.as_ref().ok().and_then(|_| header_handoff(s, k, pull)))
         .chain(std::iter::once(card::open_url_btn(
             k,
             "pull-card-github",
