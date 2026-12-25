@@ -157,11 +157,19 @@ on hardware. Pictures and tests have no desktop and draw these surfaces as befor
 Primary keys use `theme::primary_fill`, a step deeper than the accent in light and lighter in
 dark.
 
-The one key component has two sizes. The standard key (32, or 40) stands in panels, forms and
-dialogs. The compact key (`Button::compact`, `view::compact_off`: 24 high, 10 of padding,
-12/500, a 13 icon) shares a line with words or capsules: the keys inside a reply bubble
-(Continue, Retry, Ask the cat, the run's steps) and the recovery key of a banner or a toast. It
-is as tall as a reply's capsules, and it is never the solid primary.
+The one key component has two sizes. The standard key (32, or 40) is for a row of decisions (an
+approval card's Reject, Edit, Approve; a form's or a dialog's Cancel and Save), a key beside a
+field, and a list row's Install. The compact key (`Button::compact`, which is
+`ControlSize::Mini`; `view::compact_off`, `panels::line_action`) shares a line with words or
+capsules: the keys inside a reply bubble, the key on a strip that says what went wrong, the key at
+the end of a settings row that changes one value, the key on a section heading. It is TextLink's
+capsule (24 high, 10 of padding, 12/500, the ink over a 7% wash of it) with the ghost, danger,
+disabled and loading states, and it is never the solid primary.
+
+New, Copy, History, Restore, Refresh, Close and Download are icon keys wherever they stand in a
+toolbar, a card's title or the end of a list row; their names go to the hover hint and to
+readers. A key keeps its words when the action needs them, when it carries a count, or when it
+decides something.
 
 Small words (muted, secondary, warning, danger) read at 4.5:1 on every surface, in a well, on a
 hovered row and on their own wash. `theme::legible_on_washes` moves them there for each look, so

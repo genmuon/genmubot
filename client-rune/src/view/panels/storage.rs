@@ -167,7 +167,7 @@ pub(super) fn page(s: &State, k: &Kit) -> El {
         downloads.child(
             crate::theme::Button::new(crate::theme::tr("更改"))
                 .variant(rune_kit::ButtonVariant::Neutral)
-                .control_size(rune_kit::ControlSize::Small)
+                .compact()
                 .on_press_tx(|s: &mut State, tx: &mut rune::Tx| {
                     super::pick_folder(s, tx, "选择文件夹", |s, folder| {
                         s.download_folder = folder.to_string_lossy().into_owned();

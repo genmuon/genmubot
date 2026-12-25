@@ -413,22 +413,21 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                             &bot_id,
                             routine,
                         ))
-                        .child(super::super::panels::beside_chat(
-                            s,
-                            k,
-                            rune_kit::ButtonVariant::Neutral,
-                            &format!("{prefix}-retry-{rid}"),
-                            retry_label,
-                            disabled,
-                            move |s| {
-                                dispatch_routine(
-                                    s,
-                                    mode,
-                                    &retry_bot,
-                                    RoutineChange::Retry(retry_rid.clone()),
-                                );
-                            },
-                        )),
+                        .child(
+                            crate::theme::Button::new(tr(retry_label))
+                                .compact()
+                                .disabled(disabled)
+                                .on_press(move |s: &mut State| {
+                                    dispatch_routine(
+                                        s,
+                                        mode,
+                                        &retry_bot,
+                                        RoutineChange::Retry(retry_rid.clone()),
+                                    );
+                                })
+                                .build_beside_chat(s, k)
+                                .key(format!("{prefix}-retry-{rid}")),
+                        ),
                 ),
         );
     }
@@ -728,10 +727,11 @@ pub(super) fn tools(s: &State, k: &Kit, bot: &Value) -> El {
             !s.ready,
             super::super::panels::routines::open,
         ))
-        .child(super::super::panels::small_primary(
+        .child(super::super::panels::primary_key(
             k,
             "bot-routines-new",
             "新建",
+            &super::super::icons::PLUS,
             locked(s),
             move |s| super::super::panels::routines::open_create(s, Some(&create_target)),
         ))

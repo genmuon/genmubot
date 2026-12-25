@@ -240,7 +240,7 @@ pub(super) fn toggle(k: &Kit, path: &str, ed: &Editor, writable: bool) -> Option
     let path = path.to_owned();
     Some(
         crate::theme::Button::new(label)
-            .control_size(rune_kit::ControlSize::Small)
+            .compact()
             .variant(rune_kit::ButtonVariant::Ghost)
             .on_press(move |s: &mut State| match s.pages.get_mut(&path) {
                 Some(ed) if ed.notes.open => ed.notes.open = false,

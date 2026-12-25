@@ -785,7 +785,7 @@ fn shared_skills_section(s: &State, k: &Kit, found: &[&Value]) -> El {
             k,
             "共享技能",
             Some(
-                super::super::panels::small_action(
+                super::super::panels::line_action(
                     k,
                     "shared-skill-new",
                     if creating { "取消" } else { "新建" },

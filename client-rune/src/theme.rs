@@ -1117,7 +1117,6 @@ pub struct Button {
     disabled: bool,
     loading: bool,
     danger_ink: bool,
-    compact: bool,
     look: Option<Box<dyn FnOnce(TextStyle, Color) -> El>>,
     press: Option<Press>,
 }
@@ -1131,7 +1130,6 @@ impl Button {
             disabled: false,
             loading: false,
             danger_ink: false,
-            compact: false,
             look: None,
             press: None,
         }
@@ -1153,11 +1151,10 @@ impl Button {
         self.variant = v;
         self
     }
-    /// The second size: 24 high, 12/500, for a key that shares a line with words or capsules
-    /// inside a bubble, a banner or a toast. It is never the solid primary.
-    pub fn compact(mut self) -> Self {
-        self.compact = true;
-        self
+    /// The second size, `ControlSize::Mini`: TextLink's capsule (24 high, 12/500) for a key that
+    /// shares a line with words or capsules: in a bubble, a banner, a settings row, a heading.
+    pub fn compact(self) -> Self {
+        self.control_size(rune_kit::ControlSize::Mini)
     }
     pub fn control_size(mut self, size: rune_kit::ControlSize) -> Self {
         self.size = size;
@@ -1185,7 +1182,11 @@ impl Button {
     /// wrap inside the key only after the row has moved it onto a line of its own.
     pub fn build_wrapped(self, k: &Kit) -> El {
         let label = self.label.clone();
-        let py = if self.compact { 2.0 } else { 4.0 };
+        let py = if self.size == rune_kit::ControlSize::Mini {
+            2.0
+        } else {
+            4.0
+        };
         self.label_with(move |style, color| {
             rune::text(label)
                 .font(style)
@@ -1219,6 +1220,7 @@ impl Button {
         // flow.css: the last step that cannot be undone is one solid red in every theme.
         let danger = c(CRIMSON_600);
         let clay = is_clay(k);
+        let compact = self.size == Z::Mini;
         let primary = primary_fill(k);
         let (fill, hover, color) = match self.variant {
             // A pale accent at 45% reads like the Neutral key beside it, so a primary that cannot
@@ -1243,6 +1245,12 @@ impl Button {
             V::Ghost | V::GhostMuted | V::GhostFaint | V::Outline => {
                 (ink.alpha(0.07), ghost_hover(k), k.c.text_weak)
             }
+            // TextLink's wash, so the two capsules are one.
+            _ if compact => (
+                k.c.text_accent.alpha(0.07),
+                k.c.text_accent.alpha(0.12),
+                k.c.text_accent,
+            ),
             _ => (
                 k.c.bg_accent.alpha(0.14),
                 k.c.bg_accent.alpha(0.24),
@@ -1251,14 +1259,14 @@ impl Button {
         };
         let (h, px, size) = match self.size {
             // A capsule's height, so the key and the capsules beside it read as one line.
-            _ if self.compact => (24.0, 10.0, 12.0),
+            Z::Mini => (24.0, 10.0, 12.0),
             // Liquid Glass UI's rows: 32 compact, 40 standard; nothing in between.
-            Z::Mini | Z::Small => (32.0, 12.0, 12.0),
+            Z::Small => (32.0, 12.0, 12.0),
             Z::Regular => (32.0, 12.0, 13.0),
             Z::Large | Z::ExtraLarge => (40.0, 14.0, 13.0),
             _ => (32.0, 12.0, 13.0),
         };
-        let style = font(k, size, if self.compact { 500.0 } else { 600.0 });
+        let style = font(k, size, if compact { 500.0 } else { 600.0 });
         let highlight = match self.variant {
             V::Submit | V::Contrast => Some(action_highlight(k)),
             V::Danger | V::Warning => Some(Color::WHITE.alpha(0.1)),
@@ -1278,7 +1286,7 @@ impl Button {
             .disabled(self.disabled || self.loading)
             .min_h(h)
             .px(px)
-            .gap(if self.compact { 4.0 } else { 6.0 })
+            .gap(if compact { 4.0 } else { 6.0 })
             .center()
             .fill(fill)
             .focus_halo(k, corner);

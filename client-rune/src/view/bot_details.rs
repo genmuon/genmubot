@@ -1137,10 +1137,10 @@ fn profile(s: &State, k: &Kit, bot: &Value) -> El {
                     .color(k.c.text_base)
                     .grow(1.0),
             )
-            .child(button(
-                k,
+            .child(super::compact_off(
                 "bot-avatar-edit",
                 tr("更改"),
+                k,
                 disabled || !bot["special"].is_null(),
                 move |s| edit_avatar(s, &avatar),
             )),
@@ -1153,15 +1153,17 @@ fn profile(s: &State, k: &Kit, bot: &Value) -> El {
         name = name.child(input.grow(2.0)).child(save).child(cancel);
     } else {
         let current_name = bot["name"].as_str().unwrap_or("Bot").to_owned();
-        name = name.child(muted(current_name.clone(), k)).child(button(
-            k,
-            "bot-name-edit",
-            tr("重命名"),
-            disabled,
-            move |s| {
-                start_rename(s, &current_name);
-            },
-        ));
+        name = name
+            .child(muted(current_name.clone(), k))
+            .child(super::compact_off(
+                "bot-name-edit",
+                tr("重命名"),
+                k,
+                disabled,
+                move |s| {
+                    start_rename(s, &current_name);
+                },
+            ));
     }
     if let Some(err) = name_validation_error {
         items.push(

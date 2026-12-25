@@ -273,6 +273,8 @@ panel_buttons! {
     ghost_action(Ghost, Regular, false);
     /// A row's own button: Button size="sm".
     small_action(Neutral, Small, false);
+    /// A key on a line of words (a heading, a strip that says what is wrong): the compact key.
+    line_action(Neutral, Mini, false);
     small_primary(Submit, Small, false);
     /// A toolbar key beside the page's coloured one: its words, no colour of its own.
     quiet_action(Ghost, Small, false);
