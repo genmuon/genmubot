@@ -292,8 +292,10 @@ impl<S: 'static> Menu<S> {
                     ..
                 } => {
                     let (w, _) = rune::text::measure(caption, &[], label, None);
+                    // titled_with reserves a whole point for any fractional
+                    // shortcut width. Leave the caption its full measured width.
                     let w = detail.as_deref().map_or(w, |detail| {
-                        w + 8.0 + rune::text::measure(detail, &[], small, None).0
+                        w + 8.0 + rune::text::measure(detail, &[], small, None).0.ceil()
                     });
                     // A mark of the row's own is up to 22 wide, a glyph 16.
                     let w = if lead.is_some() { w + 6.0 } else { w };
@@ -449,7 +451,7 @@ fn stacks(k: &Kit, cap: f32, label: &str, detail: &Option<String>) -> bool {
         let wide = |words: &str, font| rune::text::measure(words, &[], font, None).0;
         // The row's own padding, a leading glyph and the tick of the chosen one.
         let room = cap.max(MIN_WIDTH) - 2.0 * PAD - 16.0 - 48.0;
-        wide(label, font(k, 13.0, 500.0)) + 8.0 + wide(detail, font(k, 12.0, 400.0)) > room
+        wide(label, font(k, 13.0, 500.0)) + 8.0 + wide(detail, font(k, 12.0, 400.0)).ceil() > room
     })
 }
 
@@ -598,6 +600,38 @@ mod tests {
             pointer_frame([170., 120.], [320., 300.], [180., 200.]),
             [8., 8., 164., 112.]
         );
+    }
+
+    #[test]
+    fn a_shortcut_does_not_take_space_from_the_command() {
+        let mut rt = rune::Runtime::new(
+            (),
+            |_, _| {
+                let k = crate::theme::kit(false);
+                let menu = Menu::<()>::for_state(292.)
+                    .item("queue", "排队发送", |_| {})
+                    .icon(&super::super::icons::CHECK)
+                    .detail("Alt+Enter");
+                let [w, h] = menu.size(&k);
+                col().child(col().size(w, h).child(menu.build(&k)))
+            },
+            (320.0, 120.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.);
+        let item = rt
+            .elements()
+            .into_iter()
+            .find(|el| el.text.as_deref() == Some("排队发送"))
+            .unwrap();
+        let need = rune::text::measure(
+            "排队发送",
+            &[],
+            font(&crate::theme::kit(false), 13., 500.),
+            None,
+        )
+        .0;
+        assert!(item.rect[2] + 0.01 >= need, "{:?} needs {need}", item.rect);
     }
 
     #[test]

@@ -137,6 +137,38 @@ fn a_held_message_can_resume_with_attachments_without_sending_the_draft() {
 }
 
 #[test]
+fn send_options_cannot_send_while_the_draft_controls_appear() {
+    for size in [(1180.0, 800.0), (480.0, 800.0)] {
+        let mut rt = open_rt(size, |s| {
+            s.running = true;
+            s.supplement_task = Some("running".into());
+            s.follow_up = Some(true);
+            s.thinking = vec![("running".into(), "b".into(), String::new())];
+            s.queued_messages = Some(vec![]);
+        });
+        rt.tap_key(MESSAGE_BOX);
+        settle_rt(&mut rt);
+        rt.paste("补充");
+        rt.frame(0.0);
+        rt.frame(0.016);
+        let [x, y, w, h] = rect(&rt, "composer-queue-send");
+        let send = rect(&rt, "send");
+        assert!(x + w <= send[0], "{size:?} options {x}+{w} vs {send:?}");
+        rt.pointer_down(x + w / 2., y + h / 2.);
+        rt.pointer_up(x + w / 2., y + h / 2.);
+        rt.frame(0.0);
+        assert_eq!(rt.panel(), Some("composer-send-options"));
+        assert_eq!(rt.state.composer.text, "补充");
+        assert!(
+            !rt.state
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::Send { .. }))
+        );
+    }
+}
+
+#[test]
 fn composer_send_options_preserve_the_draft_and_allow_pending_message_changes() {
     let mut s = state();
     s.running = true;

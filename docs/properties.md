@@ -11,6 +11,7 @@ Run Rust tests by name with `cargo test --manifest-path <crate>/Cargo.toml <name
 
 | Source | Invariant | How it holds | Test |
 |---|---|---|---|
+| Composer | Opening send options on the first frame keeps the draft intact. A shortcut leaves its label enough space. | Counterexample | `send_options_cannot_send_while_the_draft_controls_appear`, `a_shortcut_does_not_take_space_from_the_command` |
 | Workbench | Three updates sent mid-turn survive lost responses, replay and restart once each, in order, under simultaneous Bot traffic. | Counterexample | `scripts/test-workbench-load.py` |
 | Bot packages | Copy only portable definitions. Reports, one-offs, watches, private memory and grants stay local. A failed install must leave neither a Bot nor a workspace. | Counterexample | `portable_copy_excludes_private_recipes_and_commits_as_one_bot` |
 | Window state | Every reader's inline sheet and native window use the same menu and sizing rules. An attachment preview cannot resize the remote screen. | Counterexample | `resizing_a_preview_never_repositions_the_remote_screen`, `all_readers_share_window_and_menu_rules_at_every_size`, `new_bot_sheets_keep_the_dialog_title_in_a_native_window` |
