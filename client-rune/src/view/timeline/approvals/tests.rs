@@ -1380,6 +1380,40 @@ fn mail_move_without_an_alternate_folder_does_not_offer_an_empty_editor() {
 }
 
 #[test]
+fn a_waiting_card_can_choose_a_block_type_without_opening_the_chat() {
+    let action = json!({"id":"n","connector":"notion","status":"pending","payload_hash":"h",
+    "request":{"method":"TOOL","path":"/create_page","body":{"children":[
+        {"type":"paragraph","text":"Agenda"}
+    ]}}});
+    let state = State {
+        ready: true,
+        fixture: true,
+        waiting: vec![action.clone()],
+        ..Default::default()
+    };
+    let mut rt = Runtime::new(
+        state,
+        |s, _| {
+            let k = crate::theme::kit(false);
+            super::super::waiting_card(s, &s.waiting[0], None, &k)
+                .children(editor_menu(s, &k).into_iter().flatten())
+        },
+        (390., 844.),
+        Env::new(false, 1.),
+    );
+    rt.frame(0.);
+    rt.settle_all();
+    rt.frame(0.);
+    edit(&mut rt, "n");
+    tap(&mut rt, "approval-edit-n/body/children/0/type-trigger");
+    tap(&mut rt, "option1");
+    assert_eq!(
+        changes(&rt.state, &action, "n").unwrap(),
+        [json!({"at":"/body/children/0/type", "value":"heading_1"})]
+    );
+}
+
+#[test]
 fn notion_text_blocks_choose_a_localized_type_and_structured_blocks_keep_their_payload() {
     let action = json!({"id":"n","connector":"notion","status":"pending","payload_hash":"h",
     "request":{"method":"TOOL","path":"/create_page","body":{"children":[

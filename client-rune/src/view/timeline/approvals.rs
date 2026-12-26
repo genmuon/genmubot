@@ -896,6 +896,7 @@ pub(in crate::view) fn editor_menu(s: &State, k: &Kit) -> Option<[El; 2]> {
         .iter()
         .rev()
         .map(|m| &m["action"])
+        .chain(&s.waiting)
         .find(|a| a["id"] == id && a["status"] == "pending")?;
     if !editing(s, id) || s.busy || !s.ready || !can_edit(s, action) {
         return None;
