@@ -36,23 +36,13 @@ impl Default for DiffCache {
     }
 }
 
-fn cache_prefix(patch: &str) -> &str {
-    let mut newlines = 0usize;
-    let mut end = patch.len();
-    for (idx, byte) in patch.bytes().enumerate() {
-        if byte == b'\n' {
-            newlines += 1;
-            if newlines > MAX_LINES {
-                end = idx + 1;
-                break;
-            }
-        }
-        if idx >= DIFF_KEY_PREFIX_MAX_BYTES {
-            end = DIFF_KEY_PREFIX_MAX_BYTES;
-            break;
-        }
-    }
-    clip_utf8(patch, end.min(DIFF_KEY_PREFIX_MAX_BYTES))
+// Parsing stops after the first line past the display limit. A change
+// below it cannot affect the rendered rows, line numbers or clipping banner.
+fn preview_window(patch: &str) -> &str {
+    patch
+        .match_indices('\n')
+        .nth(MAX_LINES)
+        .map_or(patch, |(end, _)| &patch[..=end])
 }
 
 fn entry_bytes(prefix: &str, parsed: &ParsedDiff) -> usize {
@@ -67,8 +57,9 @@ fn entry_bytes(prefix: &str, parsed: &ParsedDiff) -> usize {
 
 impl DiffCache {
     fn get_or_parse(&mut self, patch: &str) -> Arc<ParsedDiff> {
+        let patch = preview_window(patch);
         let key = str_cache_key(patch);
-        let prefix = cache_prefix(patch);
+        let prefix = clip_utf8(patch, DIFF_KEY_PREFIX_MAX_BYTES);
         if let Some((cached_prefix, parsed)) = self.0.get(&key)
             && cached_prefix.as_ref() == prefix
         {
@@ -218,17 +209,16 @@ pub(super) fn fits(patch: &str) -> bool {
         && patch.lines().take(MAX_LINES + 1).count() <= MAX_LINES
 }
 
-pub(super) fn render_body(
-    k: &Kit,
-    patch: &str,
+fn diff_rows<'a>(
+    k: &'a Kit,
+    parsed: &'a Arc<ParsedDiff>,
     wrap: bool,
-    mut decorate: impl FnMut(&Arc<ParsedDiff>, usize, &OwnedDiffLine, El) -> (El, Vec<El>),
-) -> El {
+    mut decorate: impl FnMut(&Arc<ParsedDiff>, usize, &OwnedDiffLine, El) -> (El, Vec<El>) + 'a,
+) -> impl Iterator<Item = (El, Vec<El>)> + 'a {
     let mono = super::code_block::mono(k);
-    let parsed = parse_cached(patch);
     let digits = (parsed.max_num.ilog10() + 1) as f32;
     let gutter_w = digits * 7.5 + 12.0;
-    let gutter = |n: Option<u32>| {
+    let gutter = move |n: Option<u32>| {
         row()
             .w(gutter_w)
             .pr(6.0)
@@ -240,47 +230,59 @@ pub(super) fn render_body(
                     .color(k.c.text_muted),
             )
     };
+    parsed
+        .lines
+        .iter()
+        .enumerate()
+        .map(move |(idx, line)| {
+            let (fill, ink) = match line.raw.as_bytes().first() {
+                Some(b'@') => (Some(k.c.text_base.alpha(0.04)), k.c.text_muted),
+                _ if line.old_num.is_none() && line.new_num.is_none() => (None, k.c.text_muted),
+                Some(b'+') => (Some(k.c.success.fg.alpha(0.12)), k.c.text_base),
+                Some(b'-') => (Some(k.c.danger.fg.alpha(0.12)), k.c.text_base),
+                _ => (None, k.c.text_base),
+            };
+            let mut code = text(line.raw.as_str())
+                .font(mono)
+                .color(ink)
+                .selectable(true);
+            code = if wrap {
+                code.wrap_anywhere().grow(1.0).min_w(0.0).pr(10.0)
+            } else {
+                code.pr(12.0)
+            };
+            let mut shown = row()
+                .child(gutter(line.old_num))
+                .child(gutter(line.new_num))
+                .child(code);
+            if wrap {
+                shown = shown.w_full().min_w(0.0);
+            }
+            if let Some(fill) = fill {
+                shown = shown.fill(fill);
+            }
+            decorate(parsed, idx, line, shown)
+        })
+        .chain(parsed.clipped.then(|| {
+            let banner = text(tr("只显示前 400 行"))
+                .font(font(k, 12.0, 400.0))
+                .color(k.c.text_muted)
+                .px(8.0);
+            (if wrap { banner.py(4.0) } else { banner }, Vec::new())
+        }))
+}
+
+pub(super) fn render_body(
+    k: &Kit,
+    patch: &str,
+    wrap: bool,
+    decorate: impl FnMut(&Arc<ParsedDiff>, usize, &OwnedDiffLine, El) -> (El, Vec<El>),
+) -> El {
+    let parsed = parse_cached(patch);
     let mut rows = col().py(4.0);
     rows = if wrap { rows.w_full() } else { rows.grow(1.0) };
-    for (idx, line) in parsed.lines.iter().enumerate() {
-        let (fill, ink) = match line.raw.as_bytes().first() {
-            Some(b'@') => (Some(k.c.text_base.alpha(0.04)), k.c.text_muted),
-            _ if line.old_num.is_none() && line.new_num.is_none() => (None, k.c.text_muted),
-            Some(b'+') => (Some(k.c.success.fg.alpha(0.12)), k.c.text_base),
-            Some(b'-') => (Some(k.c.danger.fg.alpha(0.12)), k.c.text_base),
-            _ => (None, k.c.text_base),
-        };
-        let mut code = text(line.raw.as_str())
-            .font(mono)
-            .color(ink)
-            .selectable(true);
-        code = if wrap {
-            code.wrap_anywhere().grow(1.0).min_w(0.0).pr(10.0)
-        } else {
-            code.pr(12.0)
-        };
-        let mut shown = row()
-            .child(gutter(line.old_num))
-            .child(gutter(line.new_num))
-            .child(code);
-        if wrap {
-            shown = shown.w_full().min_w(0.0);
-        }
-        if let Some(fill) = fill {
-            shown = shown.fill(fill);
-        }
-        let (shown, after) = decorate(&parsed, idx, line, shown);
-        rows = rows.child(shown);
-        for extra in after {
-            rows = rows.child(extra);
-        }
-    }
-    if parsed.clipped {
-        let banner = text(tr("只显示前 400 行"))
-            .font(font(k, 12.0, 400.0))
-            .color(k.c.text_muted)
-            .px(8.0);
-        rows = rows.child(if wrap { banner.py(4.0) } else { banner });
+    for (shown, after) in diff_rows(k, &parsed, wrap, decorate) {
+        rows = rows.child(shown).children(after);
     }
     rows
 }
@@ -310,24 +312,9 @@ pub(super) fn wrap_card(k: &Kit, rows: El, wrap: bool) -> El {
 pub(super) fn render_card(
     k: &Kit,
     patch: &str,
-    mut decorate: impl FnMut(&Arc<ParsedDiff>, usize, &OwnedDiffLine, El) -> (El, Vec<El>),
+    decorate: impl FnMut(&Arc<ParsedDiff>, usize, &OwnedDiffLine, El) -> (El, Vec<El>),
 ) -> El {
-    let mono = super::code_block::mono(k);
     let parsed = parse_cached(patch);
-    let digits = (parsed.max_num.ilog10() + 1) as f32;
-    let gutter_w = digits * 7.5 + 12.0;
-    let gutter = |n: Option<u32>| {
-        row()
-            .w(gutter_w)
-            .pr(6.0)
-            .justify_end()
-            .unselectable()
-            .child(
-                text(n.map(|n| n.to_string()).unwrap_or_default())
-                    .font(mono)
-                    .color(k.c.text_muted),
-            )
-    };
     let mut card = col()
         .w_full()
         .min_w(0.0)
@@ -351,41 +338,12 @@ pub(super) fn render_card(
         rows = rows.children(std::mem::take(chunk));
         card.child(row().w_full().min_w(0.0).scroll_x().child(rows))
     };
-    for (idx, line) in parsed.lines.iter().enumerate() {
-        let (fill, ink) = match line.raw.as_bytes().first() {
-            Some(b'@') => (Some(k.c.text_base.alpha(0.04)), k.c.text_muted),
-            _ if line.old_num.is_none() && line.new_num.is_none() => (None, k.c.text_muted),
-            Some(b'+') => (Some(k.c.success.fg.alpha(0.12)), k.c.text_base),
-            Some(b'-') => (Some(k.c.danger.fg.alpha(0.12)), k.c.text_base),
-            _ => (None, k.c.text_base),
-        };
-        let code = text(line.raw.as_str())
-            .font(mono)
-            .color(ink)
-            .selectable(true)
-            .pr(12.0);
-        let mut shown = row()
-            .child(gutter(line.old_num))
-            .child(gutter(line.new_num))
-            .child(code);
-        if let Some(fill) = fill {
-            shown = shown.fill(fill);
-        }
-        let (shown, after) = decorate(&parsed, idx, line, shown);
+    for (shown, after) in diff_rows(k, &parsed, false, decorate) {
         chunk.push(shown);
         if !after.is_empty() {
             card = flush_chunk(card, &mut chunk, &mut first_chunk, false);
-            for extra in after {
-                card = card.child(extra);
-            }
+            card = card.children(after);
         }
-    }
-    if parsed.clipped {
-        let banner = text(tr("只显示前 400 行"))
-            .font(font(k, 12.0, 400.0))
-            .color(k.c.text_muted)
-            .px(8.0);
-        chunk.push(banner);
     }
     flush_chunk(card, &mut chunk, &mut first_chunk, true)
 }
@@ -448,6 +406,25 @@ mod tests {
     }
 
     #[test]
+    fn only_visible_diff_content_and_clipping_affect_the_preview() {
+        let mut cache = DiffCache::default();
+        let body = "+一行\n".repeat(MAX_LINES);
+        assert!(!cache.get_or_parse(&body).clipped);
+        let first = cache.get_or_parse(&format!("{body}+more\n+a"));
+        assert!(first.clipped);
+        let changed_tail = cache.get_or_parse(&format!("{body}+more\n+b"));
+        assert!(Arc::ptr_eq(&first, &changed_tail));
+        let changed_row = cache.get_or_parse(&format!("+new\n{body}+more\n+b"));
+        assert_eq!(changed_row.lines[0].raw, "+new");
+
+        // Displayed lines can extend past the stored prefix used for collision checks.
+        let long = "字".repeat(DIFF_KEY_PREFIX_MAX_BYTES / 3 + 1);
+        let a = cache.get_or_parse(&format!("+{long}a"));
+        let b = cache.get_or_parse(&format!("+{long}b"));
+        assert_ne!(a.lines[0].raw, b.lines[0].raw);
+    }
+
+    #[test]
     fn diff_cache_stores_clipped_prefix_and_enforces_byte_budget() {
         let mut cache = DiffCache::default();
         // A 1200-line patch (~600 KiB) should only store a bounded prefix while parsing identically.
@@ -490,7 +467,7 @@ mod tests {
         assert!(patch.len() > DIFF_KEY_PREFIX_MAX_BYTES);
         assert!(!patch.is_char_boundary(DIFF_KEY_PREFIX_MAX_BYTES));
 
-        let prefix = cache_prefix(&patch);
+        let prefix = clip_utf8(preview_window(&patch), DIFF_KEY_PREFIX_MAX_BYTES);
         assert!(prefix.len() <= DIFF_KEY_PREFIX_MAX_BYTES);
         assert!(patch.starts_with(prefix));
 

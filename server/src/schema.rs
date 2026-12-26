@@ -8,6 +8,20 @@ type Step = fn(&Connection) -> rusqlite::Result<()>;
 
 pub const RETAIN_SENT_ATTACHMENT_TRIGGER: &str = "CREATE TRIGGER IF NOT EXISTS retain_sent_attachment BEFORE DELETE ON attachments WHEN OLD.status='sent' BEGIN SELECT RAISE(ABORT,'Sent attachment cannot be deleted'); END";
 
+// Only cross-task readers need a time index. Per-task readers use events_task_cursor.
+// Match the report and card predicates below to their queries. SQLite can reuse the
+// parsed JSON for these checks. Never scan a streaming chunk for a finished card.
+pub(super) const EVENT_INDEXES: &str = r"
+CREATE INDEX IF NOT EXISTS events_kind_created ON events(kind,created_at)
+ WHERE kind='failed' OR kind='file_changes' OR kind='delegation_held'
+    OR kind IN ('connector_action_started','connector_action_finished')
+    OR CASE WHEN kind='output' AND json_valid(data,2) THEN json_type(data,'$.usage') END='object';
+CREATE INDEX IF NOT EXISTS events_reply_cards ON events(id) WHERE kind='output'
+    AND CASE WHEN json_valid(data,2) THEN json_extract(data,'$.type') END IS NOT 'stream_event'
+    AND instr(data,'genmubot-card')>0;
+CREATE INDEX IF NOT EXISTS events_run_start ON events(task_id,id)
+ WHERE kind='running' OR kind='fallback';";
+
 pub fn table_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
@@ -90,6 +104,25 @@ const STEPS: &[Step] = &[
                  AND bot_id IN (SELECT bot_id FROM market_bots WHERE paused=1)",
                 [],
             )?;
+        }
+        Ok(())
+    },
+    // 18: keep deltas out of the reporting index. Rebuild only the derived
+    // FTS table for the new tokenizer and tail marker, in the usual batches.
+    |c| {
+        if column_exists(c, "events", "created_at")? {
+            c.execute_batch(
+                "DROP INDEX IF EXISTS events_kind_created;
+                 DROP INDEX IF EXISTS events_reply_cards;",
+            )?;
+            c.execute_batch(EVENT_INDEXES)?;
+        }
+        if table_exists(c, "chat_search_fts")? {
+            c.execute_batch("DROP TABLE chat_search_fts;")?;
+            crate::search::init(c)?;
+        }
+        if column_exists(c, "chat_search_state", "last_entry_id")? {
+            c.execute("UPDATE chat_search_state SET last_entry_id=0", [])?;
         }
         Ok(())
     },
@@ -310,6 +343,84 @@ mod tests {
             }
             upgrade(&c, |_| panic!("already upgraded")).unwrap();
         }
+    }
+
+    #[test]
+    fn usage_looks_up_results_and_starts_without_indexing_each_delta() {
+        let c = Connection::open_in_memory().unwrap();
+        crate::init_db(&c).unwrap();
+        c.execute_batch(
+            r#"INSERT INTO bots(id,name,provider,project) VALUES('b','Bot','codex','.');
+               INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','p','completed','t');
+               INSERT INTO events(task_id,kind,data) VALUES
+                ('t','running','{}'),('t','output','{"type":"stream_event"}'),
+                ('t','fallback','{}'),('t','output','{"usage":{}}'),
+                ('t','output','{"\u0075sage":{}}'),('t','failed','{}'),
+                ('t','output','{"type":"stream_event","text":"usage genmubot-card"}'),
+                ('t','output','{"type":"assistant","text":"genmubot-card"}'),
+                ('t','output','{"usage":');"#,
+        ).unwrap();
+        let check = || {
+            let ids = |index, filter| {
+                let query =
+                    format!("SELECT id FROM events INDEXED BY {index} WHERE {filter} ORDER BY id");
+                c.prepare(&query)
+                    .unwrap()
+                    .query_map([], |row| row.get::<_, i64>(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap()
+            };
+            assert_eq!(
+                ids(
+                    "events_run_start",
+                    "task_id='t' AND (kind='running' OR kind='fallback')"
+                ),
+                [1, 3]
+            );
+            assert_eq!(
+                ids(
+                    "events_kind_created",
+                    "kind='output' AND CASE WHEN kind='output' AND json_valid(data,2)
+                        THEN json_type(data,'$.usage') END='object'"
+                ),
+                [4, 5]
+            );
+            assert_eq!(ids("events_kind_created", "kind='failed'"), [6]);
+            assert_eq!(
+                ids(
+                    "events_reply_cards",
+                    "kind='output' AND CASE WHEN json_valid(data,2) THEN
+                        json_extract(data,'$.type') END IS NOT 'stream_event'
+                        AND instr(data,'genmubot-card')>0",
+                ),
+                [8]
+            );
+            assert!(c
+                .prepare(
+                    "SELECT id FROM events INDEXED BY events_reply_cards
+                          WHERE kind='output' AND instr(data,'genmubot-card')>0"
+                )
+                .is_err());
+            assert!(ids(
+                "events_kind_created",
+                "kind IN ('connector_action_started','connector_action_finished')"
+            )
+            .is_empty());
+            assert!(c
+                .prepare("SELECT id FROM events INDEXED BY events_kind_created WHERE kind='output'")
+                .is_err());
+        };
+        check();
+        c.execute_batch(
+            "DROP INDEX events_run_start; DROP INDEX events_kind_created; DROP INDEX events_reply_cards;
+                CREATE INDEX events_reply_cards ON events(id) WHERE kind='output' AND instr(data,'genmubot-card')>0;
+                CREATE INDEX events_kind_created ON events(kind,created_at);
+                PRAGMA user_version=17;",
+        )
+        .unwrap();
+        upgrade(&c, |_| Ok(())).unwrap();
+        check();
     }
 
     #[test]

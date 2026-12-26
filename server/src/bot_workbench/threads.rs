@@ -510,7 +510,7 @@ fn fill_auto_titles(
            AND (bm.task_id IS NULL OR (bm.origin NOT IN ('notice', 'compact') AND json_extract(bm.payload, '$.hidden') IS NULL))
            AND NOT (t.status = 'queued' AND COALESCE(json_extract(bm.payload, '$.queue'), 0) = 1)
            AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)",
-        execution::display_prompt_sql("t", "bm")
+        execution::DISPLAY_PROMPT
     ))?;
     let mut title = |id: &str| -> rusqlite::Result<Option<String>> {
         Ok(message
@@ -1069,7 +1069,7 @@ fn load_summary_turns(
     scope: &SummaryScope<'_>,
 ) -> rusqlite::Result<Vec<SummaryTurn>> {
     let thread_sql = of("t.id");
-    let display_sql = execution::display_prompt_sql("t", "bm");
+    let display_sql = execution::DISPLAY_PROMPT;
     let follow_up_sql = execution::active_follow_up_sql("bm");
     let settled_sql = execution::settled_empty_sql("t", "bm");
     let (provider_col, joins, scope_where) = match scope {
@@ -1800,7 +1800,7 @@ fn visible_first_prompt(
                AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)
              ORDER BY t.created_at, t.rowid
              LIMIT 1",
-            execution::display_prompt_sql("t", "bm")
+            execution::DISPLAY_PROMPT
         ),
         params![thread, bot, anchor_created_at, anchor_rowid],
         |r| r.get(0),
@@ -1853,7 +1853,7 @@ pub async fn fork_thread(
                        AND json_extract(bm.payload, '$.hidden') IS NULL
                        AND NOT (t.status = 'queued' AND COALESCE(json_extract(bm.payload, '$.queue'), 0) = 1)
                        AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)",
-                    execution::display_prompt_sql("t", "bm")
+                    execution::DISPLAY_PROMPT
                 ),
                 params![up_to_task_id, bot, ctx.source],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),

@@ -153,6 +153,63 @@ async fn the_bot_list_updates_its_preview_while_the_output_writer_is_open() {
 }
 
 #[tokio::test]
+async fn bot_status_preview_uses_the_visible_prompt_in_the_list_and_detail() {
+    let (a, _d) = fixture();
+    let check = || async {
+        let Json(list) = list(State(a.clone())).await.unwrap();
+        let entry = &list["bots"][0];
+        assert_eq!(entry["last_message_preview"], "Visible title");
+        assert_eq!(entry["last_preview"], "Visible title");
+        assert_eq!(
+            bot(&a, &a.db(), "b").unwrap()["last_preview"],
+            "Visible title"
+        );
+    };
+    let add = |key, prompt, payload| {
+        insert_from(&a, &a.db(), "b", key, prompt, "", payload, "user").unwrap()
+    };
+    let main = add(
+        "visible",
+        "internal template",
+        r#"{"display_content":"Visible title"}"#,
+    );
+    check().await;
+    add("blank", "private template", r#"{"display_content":" "}"#);
+    check().await;
+    add("hidden", "invisible prompt", r#"{"hidden":true}"#);
+    check().await;
+    let job = add("job", "background job", "{}");
+    a.db()
+        .execute("INSERT INTO thread_tasks VALUES(?1,'bg:job')", [&job])
+        .unwrap();
+    check().await;
+    let old = add("old", "old tab", "{}");
+    threads::place(&a.db(), "b", "old-tab", &old).unwrap();
+    a.db()
+        .execute("INSERT INTO closed_bot_threads VALUES('old-tab')", [])
+        .unwrap();
+    check().await;
+    event(
+        &a.db(),
+        &main,
+        "output",
+        json!({"type":"item.completed",
+        "item":{"type":"reasoning","text":"private notes"}}),
+    )
+    .unwrap();
+    check().await;
+    event(
+        &a.db(),
+        &main,
+        "output",
+        json!({"type":"result",
+        "is_error":true,"result":"internal error"}),
+    )
+    .unwrap();
+    check().await;
+}
+
+#[tokio::test]
 async fn the_list_uses_visible_chat_messages_across_open_tabs() {
     let (a, _d) = fixture();
     let task = {
@@ -2445,19 +2502,73 @@ fn a_completed_run_keeps_its_reply_and_drops_its_deltas() {
     assert_eq!((events("other"), events("old")), (0, 1));
     // It costs by last week's runs, not by everything ever saved.
     let plan = c
-        .prepare(&format!("EXPLAIN QUERY PLAN {}", super::deltas(false)))
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", super::DELTAS))
         .unwrap()
-        .query_map([], |r| r.get::<_, String>(3))
+        .query_map([r#"["now"]"#], |r| r.get::<_, String>(3))
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap()
         .join("\n");
     assert!(
-        plan.contains("SEARCH e USING INDEX events_task_cursor (task_id=?)")
+        plan.contains("SEARCH e USING INDEX events_task_cursor (task_id=? AND id>?)")
+            && plan.contains("events_run_start")
             && !plan.contains("events_kind_created"),
         "{plan}"
     );
 }
+#[test]
+fn a_startup_sweep_can_resume_after_a_later_batch_rolls_back() {
+    let (a, _dir) = fixture();
+    let c = a.db();
+    for i in 0..33 {
+        let id = format!("run-{i}");
+        c.execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key,updated_at)
+             VALUES(?1,'b','p','completed',?1,strftime('%Y-%m-%dT%H:%M:%fZ','now',?2))",
+            params![id, format!("-{} seconds", 100 - i)],
+        )
+        .unwrap();
+        event(&c, &id, "output", json!({"type":"stream_event"})).unwrap();
+    }
+    c.execute_batch(
+        "INSERT INTO events(task_id,kind,data) VALUES ('run-0','output','broken');
+         CREATE TRIGGER fail_late BEFORE DELETE ON events WHEN OLD.task_id='run-32'
+         BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+    )
+    .unwrap();
+    drop(c);
+    let pending = || {
+        a.db()
+            .query_row(
+                "SELECT count(*) FROM events e JOIN bot_chat_entries ce ON ce.event_id=e.id",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert!(sweep_deltas(&a).is_err());
+    let left = pending();
+    assert!((1..33).contains(&left));
+    a.db().execute_batch("DROP TRIGGER fail_late").unwrap();
+    a.shutting_down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    sweep_deltas(&a).unwrap();
+    assert_eq!(pending(), left);
+    a.shutting_down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    sweep_deltas(&a).unwrap();
+    assert_eq!(pending(), 0);
+    let broken: i64 = a
+        .db()
+        .query_row(
+            "SELECT count(*) FROM events WHERE data='broken'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(broken, 1);
+}
+
 #[test]
 fn a_completed_fallback_keeps_the_first_models_stream_in_history() {
     let (a, _d) = fixture();
@@ -10126,76 +10237,49 @@ async fn an_answer_set_aside_keeps_its_question_but_no_approval_card() {
     assert_eq!(undecided(&a), (vec![], vec![json!(question)]));
 }
 
-#[tokio::test]
-async fn persist_output_coalesces_consecutive_stream_deltas_and_preserves_boundaries() {
-    let (a, _dir) = fixture();
-    let task_id = "t-coalesce";
+#[test]
+fn persist_output_coalesces_consecutive_stream_deltas_and_preserves_boundaries() {
+    let delta = |index, field: &str, text: &str| {
+        json!({"type":"stream_event","event":{"type":"content_block_delta","index":index,
+            "delta":{"type":format!("{field}_delta"),(field):text}}})
+    };
+    let start =
+        json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"m-1"}}});
+    let mut batch = vec![("output".to_owned(), start.clone())];
+    let mut expected = batch.clone();
+    for (index, field, n) in [(0, "thinking", 20), (0, "text", 25), (1, "text", 3)] {
+        let mut joined = String::new();
+        for i in 0..n {
+            let part = format!("{i}語 ");
+            batch.push(("output".into(), delta(index, field, &part)));
+            joined.push_str(&part);
+        }
+        expected.push(("output".into(), delta(index, field, &joined)));
+    }
+    for (n, kind) in [crate::runner::LINES, crate::runner::REMOTE_BATCH]
+        .into_iter()
+        .enumerate()
     {
-        let c = a.db();
-        c.execute(
-            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
-             VALUES(?1,'b','stream test','running',?1)",
-            [task_id],
-        )
-        .unwrap();
-    }
-    let mut batch = vec![(
-        "output".to_owned(),
-        json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"m-1"}}}),
-    )];
-    for idx in 0..20 {
         batch.push((
-            "output".to_owned(),
-            json!({
-                "type": "stream_event",
-                "event": {
-                    "type": "content_block_delta",
-                    "index": 0,
-                    "delta": {"type": "thinking_delta", "thinking": format!("th{idx} ")}
-                }
-            }),
+            kind.into(),
+            json!({"n":n,"stream":"output","events":[
+            ["output",delta(2,"text","hel")], ["output",delta(2,"text","lo")],
+            ["stderr",delta(2,"text","!")], ["output",delta(2,"text","world")]]}),
+        ));
+        expected.push((
+            kind.into(),
+            json!({"n":n,"stream":"output","events":[
+            ["output",delta(2,"text","hello")], ["stderr",delta(2,"text","!")],
+            ["output",delta(2,"text","world")]]}),
         ));
     }
-    for idx in 0..25 {
-        batch.push((
-            "output".to_owned(),
-            json!({
-                "type": "stream_event",
-                "event": {
-                    "type": "content_block_delta",
-                    "index": 1,
-                    "delta": {"type": "text_delta", "text": format!("w{idx} ")}
-                }
-            }),
-        ));
+    for text in ["x".repeat(24 * 1024), "尾".to_string()] {
+        let frame = ("output".to_owned(), delta(0, "text", &text));
+        expected.push(frame.clone());
+        batch.push(frame);
     }
-    batch.push((
-        crate::runner::LINES.to_owned(),
-        json!({
-            "stream": "output",
-            "n": 1,
-            "events": [
-                ["output", {"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"hel"}}}],
-                ["output", {"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"lo"}}}]
-            ]
-        }),
-    ));
     crate::turn_engine::coalesce_stream_batch(&mut batch);
-    // 1 message_start + 1 coalesced thinking_delta (index 0) + 1 coalesced text_delta (index 1) + 1 LINES item (coalesced to 1 inner event).
-    assert_eq!(batch.len(), 4);
-    assert!(batch[1].1["event"]["delta"]["thinking"]
-        .as_str()
-        .unwrap()
-        .starts_with("th0 th1 "));
-    assert!(batch[2].1["event"]["delta"]["text"]
-        .as_str()
-        .unwrap()
-        .ends_with("w23 w24 "));
-    assert_eq!(
-        batch[3].1["events"][0][1]["event"]["delta"]["text"],
-        json!("hello")
-    );
-    assert_eq!(batch[3].1["events"].as_array().unwrap().len(), 1);
+    assert_eq!(batch, expected);
 }
 
 #[test]

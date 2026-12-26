@@ -376,31 +376,28 @@ fn read_replica(replica: &Replica) -> (Rc<Table>, Rc<Vec<Line>>) {
     let snapshot = replica.doc.transact().snapshot();
     GRID_CACHE.with(|cache| {
         let mut entries = cache.borrow_mut();
-        if let Some(pos) = entries.iter().position(|entry| entry.guid == guid) {
-            if entries[pos].snapshot == snapshot {
-                return (
-                    Rc::clone(&entries[pos].table),
-                    Rc::clone(&entries[pos].lines),
-                );
-            }
-            let table = Rc::new(table::read(&replica.doc));
-            let built = Rc::new(lines(&table));
-            entries[pos].snapshot = snapshot;
-            entries[pos].table = Rc::clone(&table);
-            entries[pos].lines = Rc::clone(&built);
-            return (table, built);
+        let previous = entries.iter_mut().find(|entry| entry.guid == guid);
+        if let Some(entry) = &previous
+            && entry.snapshot == snapshot
+        {
+            return (Rc::clone(&entry.table), Rc::clone(&entry.lines));
         }
         let table = Rc::new(table::read(&replica.doc));
         let built = Rc::new(lines(&table));
-        if entries.len() >= GRID_CACHE_CAP {
-            entries.remove(0);
-        }
-        entries.push(CachedGrid {
+        let updated = CachedGrid {
             guid,
             snapshot,
             table: Rc::clone(&table),
             lines: Rc::clone(&built),
-        });
+        };
+        if let Some(entry) = previous {
+            *entry = updated;
+        } else {
+            if entries.len() >= GRID_CACHE_CAP {
+                entries.remove(0);
+            }
+            entries.push(updated);
+        }
         (table, built)
     })
 }
@@ -792,17 +789,21 @@ fn set_view(s: &mut State, path: &str, f: impl FnOnce(&mut table::View, &Table))
     }
 }
 
-pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
+/// The export key uses the same snapshot and linked rows as the visible grid.
+pub(crate) fn view(s: &State, k: &Kit, path: &str, size: f32) -> (El, Option<El>) {
     let Some(link) = super::document(s, path) else {
-        return crate::view::loading(k);
+        return (crate::view::loading(k), None);
     };
     let (table, built_lines, writable, peers, people, gone, error) = {
         let shared = link.shared.lock().unwrap();
         let Some(replica) = shared.replica.as_ref() else {
-            return match shared.error.clone() {
-                Some(error) => col().w_full().child(notice::danger(k, error)),
-                None => crate::view::loading(k),
-            };
+            return (
+                match shared.error.clone() {
+                    Some(error) => col().w_full().child(notice::danger(k, error)),
+                    None => crate::view::loading(k),
+                },
+                None,
+            );
         };
         let mut peers: HashMap<(String, String), Vec<(String, Color)>> = HashMap::new();
         for (client, peer) in &replica.peers {
@@ -828,9 +829,12 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
         )
     };
     if gone {
-        return col()
-            .w_full()
-            .child(notice::danger(k, tr("这份资料已被删除")));
+        return (
+            col()
+                .w_full()
+                .child(notice::danger(k, tr("这份资料已被删除"))),
+            None,
+        );
     }
     let width = LEAD + (COL + 1.0) * table.fields.len() as f32 + if writable { 40.0 } else { 0.0 };
     let linked = table
@@ -968,7 +972,17 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
     if let Some(menu) = overlay(s, k, &data) {
         grid = grid.child(menu);
     }
-    grid
+    let download = icon_button(
+        "grid-csv",
+        tr("下载为 CSV"),
+        &icons::DOWNLOAD,
+        size,
+        k,
+        |_| {},
+    )
+    .on_press(save_csv(data))
+    .help(tr("下载为 CSV"));
+    (grid, Some(download))
 }
 
 fn divider(k: &Kit) -> El {
@@ -2060,54 +2074,6 @@ fn save_csv(data: Rc<Rows>) -> impl Fn(&mut State, &mut Tx) + 'static {
     }
 }
 
-pub(super) fn csv_button(s: &State, k: &Kit, path: &str, size: f32) -> Option<El> {
-    let link = super::document(s, path)?;
-    let (table, built_lines, writable) = {
-        let shared = link.shared.lock().unwrap();
-        if shared.gone {
-            return None;
-        }
-        let replica = shared.replica.as_ref()?;
-        let (table, built_lines) = read_replica(replica);
-        (table, built_lines, replica.writable)
-    };
-    let linked = table
-        .fields
-        .iter()
-        .filter_map(|f| {
-            let at = target(path, f)?;
-            let linked = if at == path {
-                Rc::clone(&table)
-            } else {
-                read(s, &at)?.0
-            };
-            Some((f.id.clone(), linked))
-        })
-        .collect();
-    let data = Rc::new(Rows {
-        path: path.to_owned(),
-        lines: built_lines,
-        table,
-        writable,
-        peers: HashMap::new(),
-        people: Vec::new(),
-        linked,
-        kit: k.clone(),
-    });
-    Some(
-        icon_button(
-            "grid-csv",
-            tr("下载为 CSV"),
-            &icons::DOWNLOAD,
-            size,
-            k,
-            |_| {},
-        )
-        .on_press(save_csv(data))
-        .help(tr("下载为 CSV")),
-    )
-}
-
 fn toolbar(_s: &State, k: &Kit, data: &Rc<Rows>) -> El {
     let table = &data.table;
     let view = &table.view;
@@ -3077,7 +3043,7 @@ mod tests {
         s.grid.at = Some(("r1".into(), "f1".into()));
         let mut rt = rune::Runtime::new(
             s,
-            |s, _| view(s, &crate::theme::kit(false), "mine/t.table"),
+            |s, _| view(s, &crate::theme::kit(false), "mine/t.table", 28.0).0,
             (720., 480.),
             rune::Env::new(false, 1.),
         );

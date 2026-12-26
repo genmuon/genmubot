@@ -44,7 +44,7 @@ fn prepare_title_input(
                      AND e.status<>'usage' AND em.origin NOT IN ('notice','compact')
                      AND json_extract(em.payload,'$.hidden') IS NULL
                      AND e.id NOT IN (SELECT task_id FROM forgotten_turns))",
-            execution::display_prompt_sql("t", "bm")
+            execution::DISPLAY_PROMPT
         ))?
         .query_row(params![task, bot, thread], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -172,6 +172,20 @@ mod tests {
         )
         .unwrap();
         crate::app(c)
+    }
+
+    #[test]
+    fn a_blank_label_never_supplies_an_internal_prompt_to_the_title() {
+        let a = fixture();
+        let task = turn(&a, "blank", LONG, "completed");
+        let c = a.db();
+        c.execute(
+            "UPDATE bot_messages SET payload='{\"display_content\":\" \"}' WHERE task_id=?1",
+            [&task],
+        )
+        .unwrap();
+        assert!(claim(&a, &c, "b", &task).unwrap().is_none());
+        assert_eq!(threads::effective_title(&c, "b", "blank").unwrap().0, "");
     }
 
     /// Only the answered message that opened a tab, was cut and has no typed title is titled, once.

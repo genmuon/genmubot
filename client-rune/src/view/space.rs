@@ -2267,6 +2267,22 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
     let kind = item["kind"].as_str().unwrap_or_default();
     let versions = kind == "history";
     let key_size = if super::quota::PHONE { 36.0 } else { 28.0 };
+    let mut csv = None;
+    let shown = match kind {
+        "page" | "text" => page::view(s, k, path),
+        "table" => {
+            let (body, key) = grid::view(s, k, path, key_size);
+            csv = key;
+            body
+        }
+        "image" => image(s, k, path),
+        "history" => history(s, k, path),
+        _ if sheet::is_sheet(item) => {
+            let writable = matches!(s.space.listings.get(parent(path)), Some(Ok((_, true))));
+            sheet::view(s, k, path, writable)
+        }
+        _ => file(k, item),
+    };
     let mut header = super::reader::bar("space-card-header");
     if versions {
         header = header.child(icon_button(
@@ -2327,11 +2343,7 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
                     })
                     .flatten(),
             )
-            .children(
-                (!versions && kind == "table")
-                    .then(|| grid::csv_button(s, k, path, key_size))
-                    .flatten(),
-            )
+            .children(csv)
             .children(if !versions && matches!(kind, "page" | "text") {
                 page::header_tools(s, k, path, key_size)
             } else {
@@ -2369,17 +2381,6 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
     {
         notes = notes.child(note);
     }
-    let shown = match kind {
-        "page" | "text" => page::view(s, k, path),
-        "table" => grid::view(s, k, path),
-        "image" => image(s, k, path),
-        "history" => history(s, k, path),
-        _ if sheet::is_sheet(item) => {
-            let writable = matches!(s.space.listings.get(parent(path)), Some(Ok((_, true))));
-            sheet::view(s, k, path, writable)
-        }
-        _ => file(k, item),
-    };
     // A page keeps its own column (page::view); a table, a sheet or a picture runs the card's
     // width; the rest read in the column.
     let shown = shown.grow(1.0).min_h(0.0);

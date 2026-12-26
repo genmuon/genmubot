@@ -29,6 +29,61 @@ fn chat_and_mail_dates_use_the_selected_month_name() {
 }
 
 #[test]
+fn decision_rows_recheck_access_and_expiry_when_the_timeline_is_reused() {
+    reset_timeline_index_cache_for_test();
+    let mut s = State {
+        messages: vec![
+            serde_json::json!({"role":"question","action":{"status":"pending"}}),
+            serde_json::json!({"role":"user","action":{"status":"pending"}}),
+            serde_json::json!({"role":"approval","action":{"status":"answered"}}),
+        ],
+        ..State::default()
+    };
+    let pending = |s: &State| {
+        TimelineIndex::decisions(s)
+            .rev()
+            .filter_map(|(i, a)| super::super::sidebar::needs_decision(a).then_some(i))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(pending(&s), [0]);
+    s.chat_ui_fingerprint = Some((1, 1));
+    assert_eq!(pending(&s), [0]);
+    s.messages[0]["action"]["can_decide"] = false.into();
+    s.messages[2]["action"]["status"] = "pending".into();
+    s.chat_ui_fingerprint = Some((2, 1));
+    assert_eq!(pending(&s), [2]);
+    s.messages[2]["action"]["expires_at"] = 1.into();
+    assert!(pending(&s).is_empty());
+    assert_eq!(timeline_index_build_count(), 1);
+    s.messages[1]["role"] = "approval".into();
+    s.chat_ui_fingerprint = Some((3, 1));
+    assert_eq!(pending(&s), [1]);
+}
+
+#[test]
+fn an_undated_row_does_not_walk_back_through_chat_history() {
+    let first = "2025-01-01T01:23:45Z";
+    let mut state = State {
+        selected: Some("alpha".into()),
+        messages: vec![serde_json::json!({"role":"user","created_at":first,"text":"start"})],
+        ..State::default()
+    };
+    state.messages.extend((1..500).map(|id| {
+        serde_json::json!({
+            "id": id, "task_id":id.to_string(), "role":"user", "text":"imported"
+        })
+    }));
+    TIMESTAMP_CACHE.with(|c| *c.borrow_mut() = TimestampCache::default());
+    let k = crate::theme::kit(false);
+    let end = state.messages.len() - 1;
+    let _ = message_row(&state, end, &k, 1200.0);
+    TIMESTAMP_CACHE.with(|c| assert!(c.borrow_mut().entries.get(first).is_none()));
+    state.messages[end]["created_at"] = "2025-01-02T02:00:00Z".into();
+    let _ = message_row(&state, end, &k, 1200.0);
+    TIMESTAMP_CACHE.with(|c| assert!(c.borrow_mut().entries.get(first).is_some()));
+}
+
+#[test]
 fn a_bots_first_reply_each_day_shows_the_date_and_time() {
     let at = |id: i64, role: &str, day: u32| serde_json::json!({"id":id,"role":role,"text":"hi","created_at":format!("2026-11-{day}T12:00:00Z")});
     let state = State {

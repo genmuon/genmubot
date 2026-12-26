@@ -1402,24 +1402,19 @@ fn windows_builds_ban_get_window_subclass_and_embed_common_controls_v6_manifest(
     assert!(scanned_desktop, "expected to scan desktop.rs");
     assert!(scanned_edge, "expected to scan desktop/edge.rs");
 
-    let build_rs =
-        std::fs::read_to_string(manifest_dir.join("build.rs")).expect("read client-rune/build.rs");
-    assert!(
-        build_rs.contains(r#"1 24 "genmubot.manifest""#),
-        "build.rs must embed RT_MANIFEST (1 24)"
-    );
-    assert!(
-        build_rs.contains("Microsoft.Windows.Common-Controls"),
-        "build.rs manifest must bind Microsoft.Windows.Common-Controls"
-    );
-    assert!(
-        build_rs.contains(r#"version="6.0.0.0""#),
-        "build.rs manifest must request Common Controls v6.0.0.0"
-    );
-    assert!(
-        build_rs.contains(r#"level="asInvoker""#),
-        "build.rs manifest must set requestedExecutionLevel asInvoker"
-    );
+    let build_rs = include_str!("../../../build.rs");
+    assert!(build_rs.contains("windows_resources::embed("));
+    assert!(build_rs.contains(r#"&["GenmubotRune", "GenmubotSetup"]"#));
+    let resources = include_str!("../../../../shared/windows_resources.rs");
+    for required in [
+        r#"1 24 "genmubot.manifest""#,
+        "Microsoft.Windows.Common-Controls",
+        r#"version="6.0.0.0""#,
+        r#"level="asInvoker""#,
+        "cargo:rustc-link-arg-bin={bin}=",
+    ] {
+        assert!(resources.contains(required), "missing {required}");
+    }
 }
 
 mod geometry_properties {

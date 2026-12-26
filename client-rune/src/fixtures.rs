@@ -4171,7 +4171,7 @@ pub fn window(s: &State, cx: &mut rune::Cx<State>) -> rune::El {
         .h_full()
         .fill(k.c.page)
         .padding(16.0)
-        .child(view::space::grid::view(s, &k, &path))
+        .child(view::space::grid::view(s, &k, &path, 28.0).0)
 }
 
 #[allow(clippy::type_complexity)] // a fixture's rows, written out once

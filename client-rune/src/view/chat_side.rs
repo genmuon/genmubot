@@ -588,13 +588,9 @@ pub(super) fn documents(s: &State) -> Vec<String> {
 /// What waits on the owner, newest first: the question the Bot asked, or what it asked to do.
 pub(super) fn waiting_entries(s: &State) -> Vec<(usize, String)> {
     let mut seen = HashSet::new();
-    s.messages
-        .iter()
-        .enumerate()
+    super::timeline::TimelineIndex::decisions(s)
         .rev()
-        .filter(|(_, m)| matches!(m["role"].as_str(), Some("approval" | "question")))
-        .filter_map(|(index, m)| {
-            let action = &m["action"];
+        .filter_map(|(index, action)| {
             if action.str_nonempty("id").is_some_and(|id| !seen.insert(id))
                 || action["status"] != "pending"
                 || !super::sidebar::needs_decision(action)

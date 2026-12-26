@@ -6286,6 +6286,77 @@ fn untouched_setup_rows_keep_the_workbench_appearance() {
 }
 
 #[test]
+fn opening_a_workbench_reads_the_selected_chat_even_when_setup_finishes_a_frame_later() {
+    for split in [false, true] {
+        let (mut state, commands, events) = connected();
+        state.onboarding = crate::onboarding::Onboarding::desktop();
+        state.selected = None;
+        send_reconnect(&events, 0, "owner", "home", json!({"selected":"alpha"}));
+        if split {
+            poll_once(&mut state);
+            assert!(state.onboarding.active());
+            assert!(state.chat_loading);
+            poll_once(&mut state);
+        }
+        events
+            .send(Event::Onboarding(crate::onboarding::Response::Finished(
+                Ok(()),
+            )))
+            .unwrap();
+        poll_once(&mut state);
+        assert!(!state.onboarding.active());
+        let views: Vec<_> = commands
+            .try_iter()
+            .filter_map(|cmd| {
+                if let Command::Action(Action::Scoped { session: 0, action }) = cmd
+                    && let Action::SelectBot(bot, None, view) = *action
+                    && bot == "alpha"
+                {
+                    return Some(view);
+                }
+                None
+            })
+            .collect();
+        assert_eq!(views, [state.chat_view], "split={split}");
+        events
+            .send(Event::ChatPrepared {
+                view: views[0],
+                bot: "alpha".into(),
+                thread: None,
+                prepared: prepared_fixture(json!({"entries":[]})),
+            })
+            .unwrap();
+        poll_once(&mut state);
+        assert!(!state.chat_loading);
+    }
+}
+
+#[test]
+fn switching_sessions_during_setup_never_replays_the_previous_chat() {
+    let (mut state, commands, events) = connected();
+    state.onboarding = crate::onboarding::Onboarding::desktop();
+    send_reconnect(&events, 0, "owner", "home", json!({"selected":"alpha"}));
+    poll_once(&mut state);
+    send_reconnect(
+        &events,
+        1,
+        "owner",
+        "home",
+        json!({"selectionCleared": true}),
+    );
+    events
+        .send(Event::Onboarding(crate::onboarding::Response::Finished(
+            Ok(()),
+        )))
+        .unwrap();
+    poll_once(&mut state);
+    assert!(state.selected.is_none());
+    assert!(!commands.try_iter().any(|cmd| matches!(cmd,
+        Command::Action(Action::Scoped { action, .. }) if matches!(*action, Action::SelectBot(..))
+    )));
+}
+
+#[test]
 fn onboarding_setup_preferences_survive_initial_empty_preferences_load() {
     let (mut state, commands, events) = connected();
     state.glass_mode = "flow".into();

@@ -669,30 +669,29 @@ fn is_coalescible_stream_delta((kind, data): &(String, Value)) -> bool {
 const MAX_COALESCED_DELTA_TEXT: usize = 24 * 1024;
 
 fn try_merge_stream_delta(prev: &mut Value, next: &Value) -> bool {
-    if prev["type"] != "stream_event"
-        || next["type"] != "stream_event"
-        || prev["event"]["type"] != "content_block_delta"
-        || next["event"]["type"] != "content_block_delta"
-        || prev["event"].get("index") != next["event"].get("index")
+    if prev["type"] != "stream_event" || next["type"] != "stream_event" {
+        return false;
+    }
+    let Some(prev) = prev.get_mut("event") else {
+        return false;
+    };
+    let next = &next["event"];
+    if prev["type"] != "content_block_delta"
+        || next["type"] != "content_block_delta"
+        || prev.get("index") != next.get("index")
     {
         return false;
     }
-    let delta_field = match (
-        prev["event"]["delta"]["type"].as_str(),
-        next["event"]["delta"]["type"].as_str(),
-    ) {
+    let Some(prev) = prev.get_mut("delta") else {
+        return false;
+    };
+    let next = &next["delta"];
+    let field = match (prev["type"].as_str(), next["type"].as_str()) {
         (Some("text_delta"), Some("text_delta")) => "text",
         (Some("thinking_delta"), Some("thinking_delta")) => "thinking",
         _ => return false,
     };
-    let Some(rhs) = next["event"]["delta"][delta_field].as_str() else {
-        return false;
-    };
-    let Some(Value::String(lhs)) = prev
-        .get_mut("event")
-        .and_then(|ev| ev.get_mut("delta"))
-        .and_then(|d| d.get_mut(delta_field))
-    else {
+    let (Some(Value::String(lhs)), Some(rhs)) = (prev.get_mut(field), next[field].as_str()) else {
         return false;
     };
     if lhs.len().saturating_add(rhs.len()) > MAX_COALESCED_DELTA_TEXT {
@@ -703,42 +702,26 @@ fn try_merge_stream_delta(prev: &mut Value, next: &Value) -> bool {
 }
 
 pub(crate) fn coalesce_stream_batch(batch: &mut Vec<(String, Value)>) {
-    if batch.is_empty() {
-        return;
-    }
-    let mut out: Vec<(String, Value)> = Vec::with_capacity(batch.len());
-    for (kind, mut data) in batch.drain(..) {
-        if (kind == runner::LINES || kind == runner::REMOTE_BATCH) && data["events"].is_array() {
+    // Preserve each envelope's sequence number, even when everything inside it merges.
+    for (kind, data) in batch.iter_mut() {
+        if matches!(kind.as_str(), runner::LINES | runner::REMOTE_BATCH) {
             if let Some(events) = data.get_mut("events").and_then(Value::as_array_mut) {
-                let mut merged: Vec<Value> = Vec::with_capacity(events.len());
-                for item in events.drain(..) {
-                    let can_merge = merged.last_mut().is_some_and(|prev| {
-                        prev.as_array()
-                            .is_some_and(|a| a.len() == 2 && a[0] == "output")
-                            && item
-                                .as_array()
-                                .is_some_and(|b| b.len() == 2 && b[0] == "output")
-                            && try_merge_stream_delta(&mut prev[1], &item[1])
-                    });
-                    if !can_merge {
-                        merged.push(item);
-                    }
-                }
-                *events = merged;
-            }
-            out.push((kind, data));
-            continue;
-        }
-        if kind == "output" {
-            if let Some((last_kind, last_data)) = out.last_mut() {
-                if last_kind == "output" && try_merge_stream_delta(last_data, &data) {
-                    continue;
-                }
+                events.dedup_by(|next, prev| {
+                    let (Some(prev), Some(next)) = (prev.as_array_mut(), next.as_array()) else {
+                        return false;
+                    };
+                    prev.len() == 2
+                        && next.len() == 2
+                        && prev[0] == "output"
+                        && next[0] == "output"
+                        && try_merge_stream_delta(&mut prev[1], &next[1])
+                });
             }
         }
-        out.push((kind, data));
     }
-    *batch = out;
+    batch.dedup_by(|(kind, next), (last_kind, prev)| {
+        kind == "output" && last_kind == "output" && try_merge_stream_delta(prev, next)
+    });
 }
 
 pub async fn persist_output(
@@ -786,7 +769,7 @@ pub async fn persist_output(
         }
         let batch_was_stream = batch.iter().any(is_coalescible_stream_delta);
         coalesce_stream_batch(&mut batch);
-        let (bot, room, thread, remote, preview_changed, preview_non_delta) = {
+        let ((bot, room, thread), remote, preview_changed, preview_non_delta) = {
             let c = a.db();
             let tx = c.unchecked_transaction()?;
             let mut preview_event = None;
@@ -870,7 +853,7 @@ pub async fn persist_output(
             if let Some(event) = preview_event {
                 a.live_previews.publish(id, event, preview.line());
             }
-            let (bot, room, thread) = task_targets.get_or_insert_with(|| {
+            let targets = task_targets.get_or_insert_with(|| {
                 let thread = crate::effective_task_thread(a, &c, id);
                 (
                     c.query_row("SELECT bot_id FROM tasks WHERE id=?1", [id], |r| r.get(0))
@@ -880,9 +863,7 @@ pub async fn persist_output(
                 )
             });
             (
-                bot.clone(),
-                room.clone(),
-                thread.clone(),
+                &*targets,
                 remote,
                 preview_event.is_some(),
                 preview_non_delta,
@@ -893,10 +874,10 @@ pub async fn persist_output(
         } else {
             None
         };
-        if let Some(bot_id) = &bot {
-            sync_hub::bump_thread(a, bot_id, &thread, true);
+        if let Some(bot_id) = bot {
+            sync_hub::bump_thread(a, bot_id, thread, true);
         }
-        if let Some(room_id) = &room {
+        if let Some(room_id) = room {
             a.sync.bump_shared(room_id, true);
         }
         if preview_changed {
@@ -918,14 +899,14 @@ pub async fn persist_output(
         }
         // Codex draws but never sends: what it drew goes in the chat as the bot's file.
         for path in pictures.drain(..) {
-            if let Some(bot) = &bot {
+            if let Some(bot) = bot {
                 if let Err(e) = attachments::share(a, bot, id, &path).await {
                     {
                         let c = a.db();
                         event(&c, id, "warning", json!({ "text": e }))?;
                     }
-                    sync_hub::bump_chat_for_thread(a, bot, &thread);
-                    if let Some(room_id) = &room {
+                    sync_hub::bump_chat_for_thread(a, bot, thread);
+                    if let Some(room_id) = room {
                         a.sync.bump_chat(room_id);
                     }
                 }

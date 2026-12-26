@@ -2,7 +2,7 @@
 //! and graceful server lifecycle.
 use crate::*;
 use axum::Router;
-use std::sync::{atomic::Ordering, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 /// Loopback only. Lets a test instance run beside the one in use.
@@ -536,17 +536,13 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
     }
     if business {
         let sweep_app = a.clone();
-        tokio::spawn(async move {
-            let _ = tokio::task::spawn_blocking(move || {
-                if sweep_app.shutting_down.load(Ordering::SeqCst) {
-                    return;
-                }
-                let c = sweep_app.db();
-                if let Err(e) = bot_workbench::drop_deltas(&c, None) {
-                    eprintln!("Could not sweep old stream deltas: {e}");
-                }
-            })
-            .await;
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = bot_workbench::sweep_deltas(&sweep_app) {
+                eprintln!("Could not sweep old stream deltas: {e}");
+            }
+            if let Err(e) = search::backfill(&sweep_app) {
+                eprintln!("Could not finish indexing chat history: {e}");
+            }
         });
     }
     let result = axum::serve(listener, http)

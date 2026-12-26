@@ -254,7 +254,9 @@ pub async fn recent_cards(
          CROSS JOIN bot_chat_entries ce ON ce.event_id=e.id
          JOIN bot_messages bm ON bm.task_id=ce.task_id
          LEFT JOIN thread_tasks tt ON tt.task_id=ce.task_id
-         WHERE e.kind='output' AND instr(e.data,'genmubot-card')>0 AND ce.bot_id=?1
+         WHERE e.kind='output'
+           AND CASE WHEN json_valid(e.data,2) THEN json_extract(e.data,'$.type') END IS NOT 'stream_event'
+           AND instr(e.data,'genmubot-card')>0 AND ce.bot_id=?1
            AND bm.origin NOT IN ('setup','compact','notice')
          ORDER BY e.id DESC",
         threads::entry_tab("tt.thread_id", "ce.bot_id")
@@ -330,7 +332,7 @@ pub async fn add(
         let c = a.db.lock().unwrap();
         let _ = super::bot(&a, &c, &bot)?;
         let entry_sql = format!(
-            "SELECT ce.kind, ce.content, bm.payload, e.kind, e.data, {}, e.id
+            "SELECT ce.kind, {}, e.kind, e.data, {}, e.id
              FROM bot_chat_entries ce
              LEFT JOIN bot_messages bm ON bm.task_id = ce.task_id
              LEFT JOIN events e ON e.id = ce.event_id
@@ -341,49 +343,28 @@ pub async fn add(
                          OR json_extract(e.data, '$.event.type') = 'message_start')
                         AND (json_extract(e.data, '$.type') IS NOT 'system'
                              OR json_extract(e.data, '$.subtype') IS NOT 'thinking_tokens')))",
+            execution::DISPLAY_ENTRY,
             threads::entry_shown("ce.task_id", "ce.bot_id"),
             execution::VISIBLE_USER_ENTRY_SQL
         );
-        struct EntryRow {
-            kind: String,
-            content: Option<String>,
-            payload: Option<String>,
-            event_kind: Option<String>,
-            event_data: Option<String>,
-            thread: String,
-            event: Option<i64>,
-        }
-        let found: Option<EntryRow> = c
+        let Some((kind, content, event_kind, event_data, thread, event)) = c
             .query_row(&entry_sql, params![body.entry_id, bot], |r| {
-                Ok(EntryRow {
-                    kind: r.get(0)?,
-                    content: r.get(1)?,
-                    payload: r.get(2)?,
-                    event_kind: r.get(3)?,
-                    event_data: r.get(4)?,
-                    thread: r.get(5)?,
-                    event: r.get(6)?,
-                })
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                ))
             })
-            .optional()?;
-        let Some(EntryRow {
-            kind,
-            content,
-            payload,
-            event_kind,
-            event_data,
-            thread,
-            event,
-        }) = found
+            .optional()?
         else {
             return Err(unknown("找不到这条消息"));
         };
         check_thread_write_access(&a, &headers, &bot, &main, author.as_deref(), admin, &thread)?;
         let (from, raw_text) = if kind == "user_message" {
-            (
-                "user",
-                execution::user_message_text(payload.as_deref(), content),
-            )
+            ("user", content.unwrap_or_default())
         } else if kind == "task_event" && event_kind.as_deref() == Some("output") {
             let spoken = match event_data
                 .as_deref()
