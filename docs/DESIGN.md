@@ -183,16 +183,8 @@ The glass opacity setting moves the frost with the milk (`liquid::opacity`): bel
 both thin, so what is behind comes into focus, and above it the milk closes over the lens until
 the sheet is all that shows. Changing the milk alone only made the glass lighter or darker. The
 dimming behind a dialog is fixed, and the appearance page does not blur what is behind it, so a
-change there is seen on the window itself.
-
-On macOS the Bot list, the owner bar and the composer are glass onto the desktop behind the
-window, not onto the page (`theme::desktop_glass`): the main window opens transparent, each of
-them cuts the page out from under itself and the system's material shows there, under the
-sheet's veil and edge. The system sets how much that material blurs, so the opacity setting
-moves only the veil here. Words that scroll under the composer stop at its edge. Everything
-else stays glass onto the page, and the reading area stays solid. Windows 11 has the same path
-through a whole-window backdrop, opt-in with `GENMUBOT_DESKTOP_GLASS=1` until it has been seen
-on hardware. Pictures and tests have no desktop and draw these surfaces as before.
+change there is seen on the window itself. Glass shows what is inside the window, never the
+desktop behind it: the window is opaque.
 
 Primary keys use `theme::primary_fill`, a step deeper than the accent in light and lighter in
 dark.

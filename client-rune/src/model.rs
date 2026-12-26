@@ -1321,9 +1321,6 @@ pub struct State {
     /// The system's Increase contrast and Reduce transparency (`theme::observe`).
     pub(crate) increased_contrast: Cell<bool>,
     pub(crate) reduced_transparency: Cell<bool>,
-    /// This window can show the desktop behind it (`theme::observe`). Never in a picture or a
-    /// test, which have no desktop.
-    pub(crate) desktop_glass: Cell<bool>,
     pub(crate) characters: crate::art::behavior::Characters,
     pub composition: crate::composition::DraftBook,
     pub mention_picker: crate::composition::Picker,
@@ -1719,7 +1716,6 @@ impl Default for State {
             motion: Default::default(),
             increased_contrast: Default::default(),
             reduced_transparency: Default::default(),
-            desktop_glass: Default::default(),
             characters: Default::default(),
             composition: Default::default(),
             mention_picker: Default::default(),
