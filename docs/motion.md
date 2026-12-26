@@ -2,7 +2,20 @@
 
 This page is also the full version of the "Motion" section in the app design system "Genmubot UI" (claude.ai/artifact/BNov6FtBnCHvfAUJbLyYjD) and in the website design system (claude.ai/artifact/Pxe1yYV8nP8FSCNikpLETL). Where the three disagree, this page wins.
 
-genmubot's motion follows [yui540/css-animations](https://github.com/yui540/css-animations): several keyframe stages played in a row, overshooting and settling, squash and stretch, wipes and flips, line drawing, particles and sparkles. Both the app and the website may use them. Review checks only the six baseline rules in section 3 of this page, and never sends a change back for being "too flashy", "too long" or "not restrained enough".
+Genmubot draws on [yui540/css-animations](https://github.com/yui540/css-animations). Use motion to
+show what changed and keep the next action easy to find. Reserve decorative loops for scenes.
+The CSS examples below apply to the website. The native client uses Rune.
+
+### Native controls and navigation
+
+- Use the existing curves in `client-rune/src/view/motion.rs` for press, hover and selection.
+  Animate the highlight inside a stable target. A held tab can lift without moving its neighbours.
+- Keep the page surface and title controls in place. Switch content without fading through a
+  blank frame. A short offset can show the direction of travel. Preserve the selection animation
+  inside a page. Apply instant changes only to the subtree that would show stale content.
+- Honour `s.motion.reduced_motion()` for custom transitions. Show the destination immediately
+  and keep the same actions and focus. Test entering, leaving and changing direction mid-flight,
+  including the first frame. Check for a clipped ring, stale overlay or doubled text.
 
 ## 1. Techniques you can use
 
@@ -36,7 +49,7 @@ His curves and durations can stay as they are; there is no need to force them on
 | `--ui-ease-pop` | `cubic-bezier(0.71, 0, 0.23, 0.99)` | Pop-ins, ripples, zooms |
 | `--gm-ease-ios-out`, `--gm-ease-ios-spring` | From Iris | Controls that follow the hand |
 
-## 3. Baseline rules (review checks only these six)
+## 3. Baseline rules
 
 1. **Reduced motion.** When the system has `prefers-reduced-motion: reduce` on, show the last frame directly: write `animation: none` in CSS (or restyle to the last frame), and ask `moves()` first in JS. Loops stop. Rapidly repeating flashes must meet [WCAG 2.2 2.3.1](https://www.w3.org/WAI/WCAG22/Understanding/three-flashes-or-below-threshold.html).
 2. **Never block the user.** While an animation plays, buttons still work and text can still be read. Decorative layers (particles, sparkles, ripples) get `pointer-events: none` and `aria-hidden`. Never delay a request, a page change or focus to wait for an animation to finish. A button people need to press must not itself move for more than 260ms, or neither users nor e2e tests can hit it.
@@ -49,6 +62,4 @@ His curves and durations can stay as they are; there is no need to force them on
 
 The glyph can travel from the retiring pane to its shelf slot for 340 ms. The keyed button stays at its actual destination and remains interactive. Match by workbench session and visible bookmark or stack, so scrolling and zoom use the measured destination. Skip the flight and preview entrance under reduced motion. A passing pointer only widens the name after the 135 ms dwell, or 300 ms while a hover preview or list is open. Resting for 735 ms opens the preview; the Bot list's bookmark only shows its name.
 
-## 4. Risk tier
-
-A PR that only adds or changes motion is **low** risk (styling) under the PR template's risk tiers: it merges automatically once the quick checks for the affected modules pass, with no manual code review and no full-repo test run per PR.
+Follow the [contribution guide](../CONTRIBUTING.md) for verification and review.
