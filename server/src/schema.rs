@@ -103,12 +103,16 @@ const STEPS: &[Step] = &[
         }
         Ok(())
     },
-    // 18: keep deltas out of the reporting index. Old search entries can have an
-    // unmarked, truncated tail. Let the bounded backfill refresh the search index.
+    // 18: keep deltas out of the reporting index. Rebuild only the derived
+    // FTS table for the new tokenizer and tail marker, in the usual batches.
     |c| {
         if column_exists(c, "events", "created_at")? {
             c.execute_batch("DROP INDEX IF EXISTS events_kind_created;")?;
             c.execute_batch(EVENT_INDEXES)?;
+        }
+        if table_exists(c, "chat_search_fts")? {
+            c.execute_batch("DROP TABLE chat_search_fts;")?;
+            crate::search::init(c)?;
         }
         if column_exists(c, "chat_search_state", "last_entry_id")? {
             c.execute("UPDATE chat_search_state SET last_entry_id=0", [])?;

@@ -74,8 +74,10 @@ pub struct InChat {
 }
 
 pub fn init(c: &Connection) -> rusqlite::Result<()> {
+    // We already split and lowercase words. Keep non-ASCII bytes intact so
+    // SQLite does not drop combining vowels from the bigrams.
     c.execute_batch(
-        "CREATE VIRTUAL TABLE IF NOT EXISTS chat_search_fts USING fts5(tokens, tokenize='unicode61 remove_diacritics 0');
+        "CREATE VIRTUAL TABLE IF NOT EXISTS chat_search_fts USING fts5(tokens, tokenize='ascii');
          CREATE TABLE IF NOT EXISTS chat_search_state(
              id INTEGER PRIMARY KEY CHECK(id=1),
              last_entry_id INTEGER NOT NULL DEFAULT 0,
@@ -1525,6 +1527,32 @@ mod tests {
         assert_eq!(expected.len(), LISTED.hits);
         assert_eq!(expected[0]["text"], "foobar 31");
         assert_eq!(find(&c, "bar").unwrap(), expected);
+    }
+
+    #[test]
+    fn vowel_signs_remain_searchable_when_the_index_catches_up() {
+        let c = fixture();
+        c.execute_batch(
+            "INSERT INTO bot_chat_entries(bot_id,task_id,source_key,kind,content,created_at)
+             VALUES('b','t','vowels','user_message','कान ગુજરાતી વિધાન','2026-01-01')",
+        )
+        .unwrap();
+        for upgrade in [false, true] {
+            if upgrade {
+                c.execute_batch(
+                    "PRAGMA user_version=17;
+                     DROP TABLE chat_search_fts;
+                     CREATE VIRTUAL TABLE chat_search_fts USING fts5(tokens, tokenize='unicode61 remove_diacritics 0');",
+                )
+                .unwrap();
+                crate::schema::upgrade(&c, |_| Ok(())).unwrap();
+            }
+            for q in ["ा", "િ", "कान", "ગુજરાતી"] {
+                let expected = scan_with_sync(&c, q, &Scope::default(), &LISTED, false).unwrap();
+                assert_eq!(expected.len(), 1, "{q}");
+                assert_eq!(find(&c, q).unwrap(), expected, "{q}, upgrade={upgrade}");
+            }
+        }
     }
 
     #[test]
