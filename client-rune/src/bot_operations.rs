@@ -155,22 +155,26 @@ pub fn valid_channel_tokens(channel: Channel, token: &str, app_token: &str) -> b
     }
 }
 
-/// The same ordered fields that Web uses to identify the name and avatar it synced.
+/// The name and avatar as the text stored with the link: a different one means that Telegram has
+/// an old picture. A meme is added only where there is one, so other Bots' stored text still holds.
 pub fn telegram_look(bot: &Value) -> String {
     let angle = bot["avatar_angle"]
         .as_f64()
         .filter(|angle| angle.is_finite() && angle.fract() == 0.0 && (-40.0..=40.0).contains(angle))
         .map(|angle| json!(angle as i64))
         .unwrap_or_else(|| bot["avatar_angle"].clone());
-    json!([
+    let mut look = json!([
         bot["name"],
         bot["avatar_emoji"],
         bot["avatar_shape"],
         angle,
         bot["avatar_body"],
         bot["avatar_face"]
-    ])
-    .to_string()
+    ]);
+    if let Some((meme, _)) = crate::art::meme_of(bot) {
+        look.as_array_mut().unwrap().push(json!(meme));
+    }
+    look.to_string()
 }
 
 /// Values are explicit choices, not toggles evaluated after an asynchronous selection change.
