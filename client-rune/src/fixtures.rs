@@ -4503,6 +4503,96 @@ mod localization_tests {
 
     #[test]
     #[ignore = "changes the process language; run localization_tests serially"]
+    fn narrow_labels_leave_room_for_the_value_and_keep_their_words() {
+        let _guard = LanguageGuard;
+        let providers = |s: &mut State| {
+            settings(s);
+            s.panel = Some("providers".into());
+            ed(s, "settings-mobile-reading", "on");
+        };
+        for (lang, root, setup) in [
+            ("de", "usage-storage-chats", usage_storage as fn(&mut State)),
+            ("fr", "approval-payload", bot_list),
+            ("fr", "onboarding-host-nas", setup_servers),
+            ("ru", "onboarding-host-home", setup_servers_offline),
+            ("it", "provider-toggle-claude", providers),
+            ("ru", "provider-toggle-opencode", providers),
+            ("ru", "main-bot-starter-", connect_service),
+        ] {
+            genmubot_client_core::i18n::set_language(lang);
+            let mut s = State {
+                language: lang.into(),
+                ..State::default()
+            };
+            setup(&mut s);
+            let mut rt = Runtime::new(s, window, (320.0, 800.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let mut labels = 0;
+            for el in rt.elements() {
+                if el.path.contains(root)
+                    && let Some([width, _]) = el.text_size
+                {
+                    assert!(
+                        !el.text_cut && (el.wrap || width <= el.rect[2] + 1.0),
+                        "{lang} {root} {:?}",
+                        el.text
+                    );
+                    labels += 1;
+                }
+            }
+            assert!(labels > 0, "{lang} {root}");
+        }
+    }
+
+    #[test]
+    #[ignore = "changes the process language; run localization_tests serially"]
+    fn desktop_navigation_fits_translated_labels() {
+        let _guard = LanguageGuard;
+        type Navigation = (&'static str, f32, fn(&mut State));
+        let cases: [Navigation; 4] = [
+            ("bot-details-nav", 196.0, |s| chat_side(s, Tab::Access)),
+            ("settings-navigation", 176.0, |s| {
+                settings(s);
+                s.panel = Some("settings".into());
+            }),
+            ("market-nav", 176.0, connections),
+            ("market-nav", 176.0, connections_team),
+        ];
+        for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
+            for (root, minimum, setup) in cases {
+                let mut state = State {
+                    language: lang.into(),
+                    ..State::default()
+                };
+                setup(&mut state);
+                state.language = lang.into();
+                genmubot_client_core::i18n::set_language(lang);
+                let mut rt = Runtime::new(state, window, (1180.0, 800.0), Env::new(false, 1.0));
+                rt.frame(0.0);
+                rt.settle_all();
+                rt.frame(0.0);
+                let [_, _, width, _] = rt.presented(root).expect(root).0;
+                assert!(width <= 220.0);
+                if lang == "zh" {
+                    assert_eq!(width, minimum);
+                }
+                let elements = rt.elements();
+                for el in elements.iter().filter(|e| e.text_cut) {
+                    let mut parents = std::iter::successors(el.parent, |&i| elements[i].parent);
+                    assert!(
+                        !parents.any(|i| elements[i].key.as_deref() == Some(root)),
+                        "{lang} {root} {:?}",
+                        el.text,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "changes the process language; run localization_tests serially"]
     fn mailbox_actions_fit_the_dialog_at_maximum_text_size() {
         use crate::mail_operations::Confirmation;
         let _guard = LanguageGuard;

@@ -128,15 +128,16 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
         ids(&data["write"])
     };
     let base = json!({"read": read, "write": write});
-    let mut page = col().w_full().gap(8.0);
+    let inset = |control| col().w_full().px(10.0).py(6.0).child(control);
+    let empty = || crate::view::muted(tr("还没有部门"), k).px(10.0).py(8.0);
+    let mut readers = Vec::new();
 
     let picking = read.is_none() && s.edits.contains_key(&picking_key(path));
     let some_selected = read.is_some() || picking;
-    page = page.child(crate::view::panels::heading_with(k, "谁能看", None));
     let (p, w, b) = (path.to_owned(), write.clone(), base.clone());
     let (p2, w2, b2) = (path.to_owned(), write.clone(), base.clone());
     let has_read_filter = read.is_some();
-    page = page.child(
+    readers.push(inset(
         ChoiceGroup::new("space-access-read", tr("谁能看"))
             .columns()
             .disabled(s.busy)
@@ -170,21 +171,21 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
                 },
             ))
             .build(k),
-    );
+    ));
     if some_selected {
         if all.is_empty() {
-            page = page.child(crate::view::empty_note(k, "还没有部门"));
+            readers.push(empty());
         } else {
             // Nothing is saved until a department is ticked: say the folder is still open to all.
             if picking {
-                page = page.child(crate::view::empty_note(
+                readers.push(inset(crate::view::muted(
+                    tr("勾选部门后生效，未勾选前仍保持全公司可见。"),
                     k,
-                    "勾选部门后生效，未勾选前仍保持全公司可见。",
-                ));
+                )));
             }
             let chosen = read.as_deref().unwrap_or(&[]);
             let (p, w, b) = (path.to_owned(), write.clone(), base.clone());
-            page = page.child(picker(
+            readers.push(inset(picker(
                 s,
                 k,
                 "space-access-readers",
@@ -195,27 +196,33 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
                     s.edits.remove(&picking_key(&p));
                     save(s, &p, &b, Some(next), w.clone());
                 },
-            ));
+            )));
         }
     }
+    let page =
+        col()
+            .w_full()
+            .gap(12.0)
+            .child(crate::view::panels::section(k, "谁能看", None, readers));
     if shared {
         return page;
     }
 
-    page = page.child(crate::view::panels::heading_with(k, "谁能改", None));
-    if all.is_empty() {
-        return page.child(crate::view::empty_note(k, "还没有部门"));
-    }
-    let p = path.to_owned();
-    page.child(picker(
-        s,
-        k,
-        "space-access-writers",
-        "谁能改",
-        &all,
-        &write,
-        move |s, next| save(s, &p, &base, read.clone(), next),
-    ))
+    let writers = if all.is_empty() {
+        empty()
+    } else {
+        let p = path.to_owned();
+        inset(picker(
+            s,
+            k,
+            "space-access-writers",
+            "谁能改",
+            &all,
+            &write,
+            move |s, next| save(s, &p, &base, read.clone(), next),
+        ))
+    };
+    page.child(crate::view::panels::section(k, "谁能改", None, [writers]))
 }
 
 #[cfg(test)]

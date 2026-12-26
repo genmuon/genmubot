@@ -1,6 +1,6 @@
 //! Space: the Bot's own folder there, then the files sent in the chat and the documents it
 //! cites; a Bot working in a folder of the owner's has that folder browsed instead. Metadata only.
-use super::{BotAction, Kit, Resource, State, Tab, col, error, heading, muted, request, row, tr};
+use super::{BotAction, Kit, Resource, State, Tab, col, error, muted, request, row, tr};
 use crate::theme::FocusHalo as _;
 use crate::{
     attachments::{attachment_kind, file_kind},
@@ -180,11 +180,6 @@ fn file_row(
 fn sent(s: &State, k: &Kit, bot: &str, listed: &[Value]) -> El {
     let resource = Resource::LibraryFiles(bot.into());
     let key = resource.path();
-    let section = col()
-        .key("bot-library-files")
-        .w_full()
-        .gap(5.0)
-        .child(heading("文件", k));
     let mut rows = Vec::new();
     for item in entries(s, &key, "attachments")
         .rev()
@@ -259,12 +254,14 @@ fn sent(s: &State, k: &Kit, bot: &str, listed: &[Value]) -> El {
         }
     }
     let has_entries = !rows.is_empty();
-    let section = if has_entries {
-        section.child(super::super::grouped(k, rows))
-    } else {
-        section
-    };
-    status(s, k, section, resource, has_entries, "没有文件")
+    rows.extend(status(s, k, resource, has_entries, "没有文件"));
+    crate::view::panels::section(
+        k,
+        "文件",
+        None,
+        rows.into_iter().map(|entry| entry.px(10.0)),
+    )
+    .key("bot-library-files")
 }
 
 fn folder(s: &State, k: &Kit, bot: &str) -> El {
@@ -396,10 +393,10 @@ fn folder(s: &State, k: &Kit, bot: &str) -> El {
         }
     }
     let has_entries = !rows.is_empty();
-    if has_entries {
+    rows.extend(status(s, k, resource, has_entries, "空目录"));
+    if !rows.is_empty() {
         inner = inner.child(super::super::grouped(k, rows));
     }
-    let inner = status(s, k, inner, resource, has_entries, "空目录");
     section.child(
         row()
             .w_full()
@@ -410,45 +407,41 @@ fn folder(s: &State, k: &Kit, bot: &str) -> El {
     )
 }
 
-fn status(
-    s: &State,
-    k: &Kit,
-    section: El,
-    resource: Resource,
-    has_entries: bool,
-    empty: &str,
-) -> El {
+fn status(s: &State, k: &Kit, resource: Resource, has_entries: bool, empty: &str) -> Option<El> {
     let key = resource.path();
     let notice = if let Some(notice) = error(s, &key, k) {
         notice
     } else if has_entries {
-        return section;
+        return None;
     } else if s.panel_cache.contains_key(&key) {
-        return section.child(super::super::empty_note(k, empty));
+        return Some(muted(tr(empty), k).py(8.0));
     } else if s.bot_details.reading.contains(&key) {
-        return section.child(super::super::loading(k));
+        return Some(super::super::loading(k));
     } else if !s.ready {
-        return section;
+        return None;
     } else {
-        super::card(k).child(muted(tr("未能加载文件列表"), k))
+        muted(tr("未能加载文件列表"), k)
     };
-    section.child(notice).child(
-        super::super::compact_off(
-            format!("bot-library-retry-{key}"),
-            tr("重试"),
-            k,
-            !s.ready,
-            move |s| match &resource {
-                Resource::LibraryFiles(bot) if current(s, bot) => read_files(s, bot),
-                Resource::LibraryFolder { bot, path }
-                    if current(s, bot) && s.bot_details.library.folder.as_ref() == Some(path) =>
-                {
-                    read_folder(s, bot, path)
-                }
-                _ => {}
-            },
-        )
-        .self_start(),
+    Some(
+        col().w_full().gap(6.0).py(6.0).child(notice).child(
+            super::super::compact_off(
+                format!("bot-library-retry-{key}"),
+                tr("重试"),
+                k,
+                !s.ready,
+                move |s| match &resource {
+                    Resource::LibraryFiles(bot) if current(s, bot) => read_files(s, bot),
+                    Resource::LibraryFolder { bot, path }
+                        if current(s, bot)
+                            && s.bot_details.library.folder.as_ref() == Some(path) =>
+                    {
+                        read_folder(s, bot, path)
+                    }
+                    _ => {}
+                },
+            )
+            .self_start(),
+        ),
     )
 }
 

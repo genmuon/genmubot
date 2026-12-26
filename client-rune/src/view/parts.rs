@@ -228,7 +228,13 @@ pub fn progress(k: &Kit, value: f32, tone: Color, label: String) -> El {
 /// dialog. `shown` rows show and the rest scroll; end it in a half, which says there is more.
 #[track_caller]
 pub(crate) fn list_box(k: &Kit, key: &str, shown: f32, lines: impl IntoIterator<Item = El>) -> El {
-    let mut list = col()
+    crate::theme::card(k).child(list_body(k, key, shown, lines))
+}
+
+/// A bounded list inside a card that also carries a heading.
+#[track_caller]
+pub(crate) fn list_body(k: &Kit, key: &str, shown: f32, lines: impl IntoIterator<Item = El>) -> El {
+    let list = col()
         .key(key)
         .role("list")
         .w_full()
@@ -236,13 +242,10 @@ pub(crate) fn list_box(k: &Kit, key: &str, shown: f32, lines: impl IntoIterator<
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
         });
-    for (index, line) in lines.into_iter().enumerate() {
-        if index > 0 {
-            list = list.child(crate::theme::hairline(k));
-        }
-        list = list.child(line.w_full().min_h(32.0).px(10.0));
-    }
-    crate::theme::card(k).child(dialog_scroll(k, list).clip_rounded(crate::theme::radius::MD))
+    let rows = lines
+        .into_iter()
+        .map(|line| line.w_full().min_h(32.0).px(10.0));
+    dialog_scroll(k, super::panels::list_rows(k, list, rows)).clip_rounded(crate::theme::radius::MD)
 }
 
 /// A tooltip: a raised surface, 6 by 8 inside, caption type in tabular figures, with the

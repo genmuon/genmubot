@@ -920,15 +920,14 @@ pub(super) fn choice_card(
                         .child(icon(mark, if compact { 16.0 } else { 20.0 }).color(glyph))
                         .a11y_hidden(),
                 )
-                .child(
-                    text(name)
-                        .font(title)
-                        .color(ink)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .max_lines(1)
-                        .truncate(),
-                )
+                .child({
+                    let name = text(name).font(title).color(ink).grow(1.0).min_w(0.0);
+                    if server {
+                        name.wrap_anywhere().max_lines(3)
+                    } else {
+                        name.max_lines(1).truncate()
+                    }
+                })
                 .children(trailing.map(|(_, element)| element))
                 .child(
                     icon(&crate::view::icons::CHEVRON_RIGHT, 16.0)

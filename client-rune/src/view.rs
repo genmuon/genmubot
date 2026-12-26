@@ -41,7 +41,7 @@ pub(crate) mod coordination;
 pub mod copy_field;
 pub(crate) mod diff;
 pub(crate) mod emoji_picker;
-pub(crate) mod field;
+pub mod field;
 pub mod icon_key;
 pub mod icons;
 pub mod island_dock;
@@ -1671,6 +1671,21 @@ fn slider(
     .build(k, set, |_: &mut State, _| {})
 }
 
+/// Horizontal insets, glyph, gap and the visible label of one navigation row.
+/// The column supplies its own padding and any trailing badge.
+pub fn nav_row_width(k: &Kit, title: &str) -> f32 {
+    let face = font(k, 13.0, 500.0);
+    rune::text::measure(title, &[], face, None).0.ceil() + 2.0 * 8.0 + 15.0 + 8.0
+}
+
+/// Both settings sidebars add 8 pt on each side. Bound the width to leave room for the form.
+fn nav_width(k: &Kit, minimum: f32, titles: impl Iterator<Item = &'static str>) -> f32 {
+    titles
+        .map(|title| nav_row_width(k, &tr(title)) + 16.0)
+        .fold(minimum, f32::max)
+        .min(220.0)
+}
+
 /// A dialog's side navigation row: the current one `theme::chosen`, its icon the Bold Duotone
 /// drawing, which every other row takes under the pointer (`icons::hover_glyph`).
 pub fn nav_row(
@@ -1714,7 +1729,8 @@ pub fn nav_row(
             text(title.to_owned())
                 .font(crate::theme::font(k, 13.0, 500.0))
                 .color(ink)
-                .truncate(),
+                .truncate()
+                .help_when_truncated(title.to_owned()),
         );
     // A nested navigation column has its own highlight and drag targets.
     let scope = lens::nav_scope(entry.key_ref().unwrap_or("navigation"));
@@ -1866,14 +1882,14 @@ pub fn select_menu(
 }
 
 /// Whether the list hung under `{key}-trigger` is open: one is at a time.
-pub(crate) fn select_open(s: &State, key: &str) -> bool {
+pub fn select_open(s: &State, key: &str) -> bool {
     s.edits
         .get(SELECT_OPEN)
         .is_some_and(|edit| edit.text == key)
 }
 
 /// Opens the list under `{key}-trigger`, or closes it when it is the open one.
-pub(crate) fn toggle_select(s: &mut State, key: &str) {
+pub fn toggle_select(s: &mut State, key: &str) {
     if select_open(s, key) {
         s.edits.remove(SELECT_OPEN);
     } else {
@@ -2006,7 +2022,7 @@ pub fn select_sm(
 }
 
 /// TextLink with words only.
-fn text_link(k: &Kit, key: &str, label: &str, press: impl Fn(&mut State) + 'static) -> El {
+pub fn text_link(k: &Kit, key: &str, label: &str, press: impl Fn(&mut State) + 'static) -> El {
     tinted_link(k, key, label, k.c.text_accent, press)
 }
 
@@ -2300,14 +2316,7 @@ fn row_lines(
 
 /// List divided: rows with a hairline between them, on no surface of their own.
 pub(crate) fn divided(k: &Kit, rows: Vec<El>) -> El {
-    let mut list = col().w_full().role("list");
-    for (index, line) in rows.into_iter().enumerate() {
-        if index > 0 {
-            list = list.child(crate::theme::hairline(k));
-        }
-        list = list.child(line);
-    }
-    list
+    panels::list_rows(k, col().w_full().role("list"), rows)
 }
 
 /// A single card for a set of fields or records, with dividers only between rows.

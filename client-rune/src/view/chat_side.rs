@@ -999,8 +999,7 @@ fn waiting_section(s: &State, k: &Kit) -> Option<El> {
     let rows = waiting
         .into_iter()
         .enumerate()
-        .map(|(i, (index, what))| ask(s, k, i, index, what))
-        .collect();
+        .map(|(i, (index, what))| ask(s, k, i, index, what));
     Some(awaiting(super::panels::list_rows(k, card, rows)))
 }
 

@@ -567,18 +567,7 @@ fn line(title: &str, k: &Kit) -> El {
 }
 /// A card of rows with hairlines between them.
 fn rows(k: &Kit, items: Vec<El>) -> El {
-    let mut card = crate::theme::card(k).min_w(0.0);
-    for (index, item) in items.into_iter().enumerate() {
-        if index > 0 {
-            card = card.child(crate::theme::hairline(k));
-        }
-        card = card.child(item);
-    }
-    card
-}
-/// SectionHeading: 12/500 ink-2 with a hairline running to the edge.
-fn heading(value: &str, k: &Kit) -> El {
-    super::panels::heading_with(k, value, None)
+    super::panels::list(k, items).min_w(0.0)
 }
 fn button(
     k: &Kit,
@@ -925,7 +914,11 @@ pub(super) fn panel_with_width(s: &State, k: &Kit, width: f32) -> El {
         .key("bot-details-nav")
         .role("navigation")
         .label(tr("Bot 设置"))
-        .w(196.0)
+        .w(super::nav_width(
+            k,
+            196.0,
+            settings_pages().into_iter().map(|(tab, _, _)| label(tab)),
+        ))
         .h_full()
         .gap(2.0)
         .padding(8.0)

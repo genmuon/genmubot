@@ -212,7 +212,47 @@ pub(in crate::view) fn inset_list(k: &Kit, rows: Vec<El>) -> El {
     list_rows(k, crate::theme::inset(k), rows)
 }
 
-pub(in crate::view) fn list_rows(k: &Kit, mut card: El, rows: Vec<El>) -> El {
+/// A heading and its optional action share the surface and dividers of the rows they name.
+pub fn section(k: &Kit, title: &str, action: Option<El>, rows: impl IntoIterator<Item = El>) -> El {
+    section_named(k, tr(title), action, rows)
+}
+
+/// Already localized, including the unmodified names of Bots and other user data.
+pub(in crate::view) fn section_named(
+    k: &Kit,
+    title: String,
+    action: Option<El>,
+    rows: impl IntoIterator<Item = El>,
+) -> El {
+    let face = crate::theme::font(k, 13.0, 600.0);
+    // Give flex wrapping the translated title's actual width before it places the actions.
+    let width = if action.is_some() {
+        rune::text::measure(&title, &[], face, None).0.ceil()
+    } else {
+        0.0
+    };
+    let head = settings_line()
+        .py(3.0)
+        .gaps(4.0, 8.0)
+        .flex_wrap()
+        .justify_end()
+        .child(
+            text(title)
+                .role("heading")
+                .font(face)
+                .color(k.c.text_base)
+                .min_w(0.0)
+                .grow(1.0)
+                .flex_basis(width)
+                .shrink()
+                .wrap_anywhere(),
+        )
+        .children(action.map(El::shrink));
+    list_rows(k, crate::theme::card(k), std::iter::once(head).chain(rows))
+}
+
+/// Separate rows inside the supplied surface, including a flat inset in a larger form.
+pub fn list_rows(k: &Kit, mut card: El, rows: impl IntoIterator<Item = El>) -> El {
     for (index, line) in rows.into_iter().enumerate() {
         if index > 0 {
             card = card.child(crate::theme::hairline(k));
@@ -1281,10 +1321,20 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
     let settings = is_settings_page(page)
         && !desktop_teams
         && (mobile || !matches!(page, "account" | OWNED_TEAMS_PAGE));
+    let entries = if settings && !mobile {
+        settings_entries(s, false)
+    } else {
+        Vec::new()
+    };
+    let nav_width = if entries.is_empty() {
+        0.0
+    } else {
+        super::nav_width(k, 176.0, entries.iter().map(|entry| entry.1))
+    };
     let pane_width = if mobile {
         viewport
     } else {
-        760.0_f32.min(viewport - 40.0) - if settings { 176.5 } else { 0.0 }
+        760.0_f32.min(viewport - 40.0) - if settings { nav_width + 0.5 } else { 0.0 }
     };
     let mut header = row()
         .key("settings-page-header")
@@ -1504,7 +1554,12 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
         {
             super::motion::settings_page(s, page, page_content, 14.0)
         } else {
-            super::motion::settings_page(s, "index", settings_nav(s, page, k, true), -14.0)
+            super::motion::settings_page(
+                s,
+                "index",
+                settings_nav(s, page, k, true, settings_entries(s, true)),
+                -14.0,
+            )
         };
         col().key("settings-sheet").w_full().h_full().child(pane)
     } else {
@@ -1512,7 +1567,7 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
         row()
             .key("settings-sheet")
             .min_h(0.0)
-            .child(settings_nav(s, page, k, false))
+            .child(settings_nav(s, page, k, false, entries).w(nav_width))
             // .settings-nav's border-right.
             .child(el().w(0.5).h_full().fill(crate::theme::separator(k)))
             .child(page_content)
@@ -1576,22 +1631,21 @@ fn settings_entries(s: &State, mobile: bool) -> Vec<NavEntry> {
     personal
 }
 
-fn settings_nav(s: &State, current: &str, k: &Kit, mobile: bool) -> El {
-    let mut nav = if mobile {
-        col().w_full().h_full().gap(1.0)
-    } else {
-        col().w(176.0).h_full().gap(1.0)
-    }
-    .key("settings-navigation")
-    .role("navigation")
-    .label(tr("设置页面"))
-    .padding(if mobile { 12.0 } else { 8.0 })
-    .pt(if mobile { 8.0 } else { 10.0 })
-    .fill(if mobile {
-        rune::Color::TRANSPARENT
-    } else {
-        crate::theme::tint(k)
-    });
+fn settings_nav(s: &State, current: &str, k: &Kit, mobile: bool, entries: Vec<NavEntry>) -> El {
+    let mut nav = col()
+        .w_full()
+        .h_full()
+        .gap(1.0)
+        .key("settings-navigation")
+        .role("navigation")
+        .label(tr("设置页面"))
+        .padding(if mobile { 12.0 } else { 8.0 })
+        .pt(if mobile { 8.0 } else { 10.0 })
+        .fill(if mobile {
+            rune::Color::TRANSPARENT
+        } else {
+            crate::theme::tint(k)
+        });
     let heading = text(tr("设置"))
         .font(crate::theme::title_font(s, k).lh(crate::theme::line(k, 23.8)))
         .color(k.c.text_base)
@@ -1620,7 +1674,7 @@ fn settings_nav(s: &State, current: &str, k: &Kit, mobile: bool) -> El {
     });
 
     let mut deferred_about = None;
-    for (page, name, path, glyph) in settings_entries(s, mobile) {
+    for (page, name, path, glyph) in entries {
         if mobile && page == "about" {
             deferred_about = Some((page, name, path, glyph));
             continue;
@@ -2744,6 +2798,30 @@ mod tests {
                 .iter()
                 .any(|e| e.key.as_deref() == Some("create-bot") && !e.disabled)
         );
+    }
+
+    #[test]
+    fn empty_mail_settings_keep_add_available_without_an_empty_notice_on_failure() {
+        let mut state = State {
+            panel: Some("settings".into()),
+            ready: true,
+            ..State::default()
+        };
+        state.mail.session = Some(7);
+        let mut rt = Runtime::new(state, mobile, (360.0, 700.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        tap(&mut rt, "settings-mail");
+        assert!(rt.find("mail-settings-empty").is_some());
+        rt.update(|s, _| s.mail.error = Some("Mailbox unavailable".into()));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.find("mail-settings-empty").is_none());
+        tap(&mut rt, "mail-settings-add");
+        assert!(rt.state.mail.actions.iter().any(|action| matches!(
+            action,
+            crate::mail_operations::MailAction::CreateMailbox { settings: true }
+        )));
     }
 
     #[test]

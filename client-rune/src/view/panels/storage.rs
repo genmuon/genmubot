@@ -177,36 +177,21 @@ pub(super) fn page(s: &State, k: &Kit) -> El {
         ),
         k,
     ));
-    let mut page = col().w_full().gap(16.0).child(
-        col()
-            .w_full()
-            .gap(5.0)
-            .child(super::heading(k, "常用", None))
-            .child(super::list(k, common_rows)),
-    );
+    let mut page = col()
+        .w_full()
+        .gap(16.0)
+        .child(super::section(k, "常用", None, common_rows));
     if s.team().is_none() {
         page = page.child(backup_section(s, k));
     }
     if !advanced_rows.is_empty() {
-        page = page.child(
-            col()
-                .w_full()
-                .gap(5.0)
-                .child(super::heading(k, "高级存储", None))
-                .child(super::list(k, advanced_rows)),
-        );
+        page = page.child(super::section(k, "高级存储", None, advanced_rows));
     }
     if personal_desktop(s)
         && let Some((line, below)) = s.hooks.navigation().primary_server_section(s, k, None)
     {
         let server_rows: Vec<El> = [line].into_iter().chain(below).collect();
-        page = page.child(
-            col()
-                .w_full()
-                .gap(5.0)
-                .child(super::heading(k, "主服务器迁移", None))
-                .child(super::list(k, server_rows)),
-        );
+        page = page.child(super::section(k, "主服务器迁移", None, server_rows));
     }
     page
 }
@@ -364,12 +349,7 @@ pub(super) fn backup_section_in<H: usage::Host>(h: &H, k: &Kit) -> El {
         content = content.child(list);
     }
 
-    col()
-        .key("backup-section")
-        .w_full()
-        .gap(5.0)
-        .child(super::heading(k, "工作台数据备份", None))
-        .child(usage::bubble(content, k))
+    super::section(k, "工作台数据备份", None, [content]).key("backup-section")
 }
 
 fn password_field<H: usage::Host>(

@@ -30,13 +30,9 @@ pub(super) fn settings_body(s: &View<'_>, k: &Kit) -> El {
             s.mail.enqueue(MailAction::CreateMailbox { settings: true });
         }),
     );
-    let mut body = col()
-        .key("mail-settings-page")
-        .w_full()
-        .gap(5.0)
-        .child(crate::view::panels::heading_with(k, "账号", Some(add)));
+    let mut rows = Vec::new();
     if let Some(error) = &s.mail.error {
-        let mut alert = row().w_full().center_y().gap(8.0).child(
+        let mut alert = row().w_full().px(10.0).py(6.0).center_y().gap(8.0).child(
             crate::view::notice::danger(k, error.as_str())
                 .grow(1.0)
                 .w(0.0),
@@ -53,11 +49,13 @@ pub(super) fn settings_body(s: &View<'_>, k: &Kit) -> El {
                 },
             ));
         }
-        body = body.child(alert);
+        rows.push(alert);
     }
     if let Some(notice) = &s.mail.notice {
-        body = body.child(
+        rows.push(
             crate::view::notice::success(k, genmubot_client_core::i18n::t_server(notice))
+                .px(10.0)
+                .py(6.0)
                 .key("mail-settings-notice"),
         );
     }
@@ -126,9 +124,13 @@ pub(super) fn settings_body(s: &View<'_>, k: &Kit) -> El {
                 k,
             ))
             .child(crate::view::menu_chevron(expanded, 14.0).color(k.c.icon_base));
-        let mut account = group(k).child(heading);
+        let mut account = col().w_full().padding(4.0).child(heading);
         if expanded {
-            account = account.child(crate::theme::hairline(k));
+            account = account
+                .gap(8.0)
+                .px(10.0)
+                .pb(10.0)
+                .child(crate::theme::hairline(k));
             account = if let Some(b) = s.mail.mailbox().filter(|b| b.status.is_some()) {
                 if address.is_none() || b.relogin {
                     account
@@ -148,19 +150,18 @@ pub(super) fn settings_body(s: &View<'_>, k: &Kit) -> El {
                 account
             };
         }
-        body = body.child(account);
+        rows.push(account);
     }
-    if has_accounts {
-        body
-    } else {
-        body.child(crate::view::empty_state(
-            s,
-            k,
-            &crate::view::panels::icons::MAIL,
-            &tr("还没有邮箱"),
-            true,
-        ))
+    if !has_accounts && s.mail.error.is_none() {
+        rows.push(
+            crate::view::muted(tr("还没有邮箱"), k)
+                .key("mail-settings-empty")
+                .role("status")
+                .px(10.0)
+                .py(8.0),
+        );
     }
+    crate::view::panels::section(k, "账号", Some(add), rows).key("mail-settings-page")
 }
 
 pub(super) fn settings(s: &View<'_>, k: &Kit) -> El {

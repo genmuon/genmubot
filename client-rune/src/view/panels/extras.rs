@@ -57,10 +57,9 @@ pub(super) fn about(s: &State, k: &Kit) -> El {
 }
 
 fn history(s: &State, k: &Kit) -> El {
-    let section = col().w_full().gap(5.0).child(heading(k, "更新历史", None));
     let language = genmubot_client_core::i18n::current();
     let Some((latest, older)) = crate::view::release_history().split_first() else {
-        return section;
+        return el();
     };
     let version_card = |(version, day, lines): &crate::view::Release| {
         let head = row()
@@ -86,8 +85,9 @@ fn history(s: &State, k: &Kit) -> El {
             k, lines, language,
         ))
     };
-    let section =
-        section.child(super::list(k, vec![version_card(latest)]).key("about-history-list"));
+    let section = col().w_full().gap(8.0).child(
+        super::section(k, "更新历史", None, [version_card(latest)]).key("about-history-list"),
+    );
     if older.is_empty() {
         return section;
     }

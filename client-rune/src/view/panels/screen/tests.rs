@@ -875,6 +875,13 @@ fn held_this_keyboard_types_on_that_computer() {
         rune::Env::new(false, 1.0),
     );
     rt.frame(0.0);
+    let elements = rt.elements();
+    let keyboard = elements
+        .iter()
+        .find(|el| el.key.as_deref() == Some("screen-keyboard"))
+        .unwrap();
+    let label = keyboard.label.as_deref().unwrap();
+    assert!(label.contains(&tr("远程屏幕")) && label.contains(&tr("键盘")));
     rt.update(|s, _| s.screen.sending = true);
     let (x, y) = rt.find("screen-picture").unwrap();
     rt.pointer_down(x, y);

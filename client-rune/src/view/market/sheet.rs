@@ -3,7 +3,7 @@
 //! the same way.
 use super::*;
 use crate::model::{Action, TeamChange, TeamReply};
-use crate::view::panels::connections;
+use crate::view::panels::{self, connections};
 use genmubot_client_core::i18n::t;
 use rune::ScrollSpec;
 use rune_kit::Kit;
@@ -44,15 +44,18 @@ fn assistants(s: &State) -> bool {
     s.team().is_none()
 }
 
-fn pages(s: &State) -> Vec<(&'static str, &'static str, &'static rune::Icon)> {
-    let mut pages = vec![(APPS, "连接应用", &icons::GRID2_X2)];
-    if assistants(s) {
-        pages.push((ASSISTANTS, "助手", &super::super::panels::icons::BOT));
-    } else {
-        pages.push((TEMPLATES, "团队模板", &super::super::panels::icons::BOT));
-    }
-    pages.push((SKILLS, "技能", &icons::ZAP));
-    pages
+type Page = (&'static str, &'static str, &'static rune::Icon);
+
+fn pages(s: &State) -> [Page; 3] {
+    [
+        (APPS, "连接应用", &icons::GRID2_X2),
+        if assistants(s) {
+            (ASSISTANTS, "助手", &panels::icons::BOT)
+        } else {
+            (TEMPLATES, "团队模板", &panels::icons::BOT)
+        },
+        (SKILLS, "技能", &icons::ZAP),
+    ]
 }
 
 fn current(s: &State) -> &'static str {
@@ -174,24 +177,22 @@ pub(crate) fn answered(s: &mut State, path: &str) {
     }
 }
 
-fn nav(s: &State, k: &Kit, narrow: bool) -> El {
+fn nav(s: &State, k: &Kit, narrow: bool, entries: &[Page]) -> El {
     let page = current(s);
-    let mut nav = if narrow {
-        col().w_full().h_full()
-    } else {
-        col().w(176.0).h_full()
-    }
-    .key("market-nav")
-    .role("navigation")
-    .label(tr("市场页面"))
-    .gap(1.0)
-    .padding(if narrow { 12.0 } else { 8.0 })
-    .pt(if narrow { 8.0 } else { 10.0 })
-    .fill(if narrow {
-        rune::Color::TRANSPARENT
-    } else {
-        crate::theme::tint(k)
-    });
+    let mut nav = col()
+        .w_full()
+        .h_full()
+        .key("market-nav")
+        .role("navigation")
+        .label(tr("市场页面"))
+        .gap(1.0)
+        .padding(if narrow { 12.0 } else { 8.0 })
+        .pt(if narrow { 8.0 } else { 10.0 })
+        .fill(if narrow {
+            rune::Color::TRANSPARENT
+        } else {
+            crate::theme::tint(k)
+        });
     let heading = text(tr("市场"))
         .role("heading")
         .font(crate::theme::title_font(s, k).lh(crate::theme::line(k, 23.8)))
@@ -209,7 +210,7 @@ fn nav(s: &State, k: &Kit, narrow: bool) -> El {
     } else {
         heading
     });
-    for (id, name, glyph) in pages(s) {
+    for &(id, name, glyph) in entries {
         nav = nav.child(super::super::nav_choice(
             super::super::nav_row(
                 k,
@@ -238,19 +239,21 @@ fn nav(s: &State, k: &Kit, narrow: bool) -> El {
 /// The card's content: the pages beside the one chosen; on a phone, the list until a page is
 /// chosen, then that page with the way back.
 pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> El {
+    let entries = pages(s);
     if narrow && !s.stage.reading {
         return col().key("market-sheet").w_full().h_full().child(
-            nav(s, k, true)
+            nav(s, k, true, &entries)
                 .instant_changes()
                 .transition(super::super::motion::page_enter(-14.0, 0.0))
                 .enter_in_instant(),
         );
     }
     let page = current(s);
-    let width = if narrow {
-        super::super::island_dock::window_width(s) - 20.0
+    let (width, nav_width) = if narrow {
+        (super::super::island_dock::window_width(s) - 20.0, 0.0)
     } else {
-        s.stage.card.get()[2] - 176.5
+        let rail = super::super::nav_width(k, 176.0, entries.iter().map(|entry| entry.1));
+        (s.stage.card.get()[2] - rail - 0.5, rail)
     };
     let inner = (width - 32.0 - super::super::parts::SCROLL_ROOM).max(240.0);
     let iconic = width < 520.0;
@@ -284,7 +287,7 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> El {
             None,
         ),
     };
-    let title = pages(s)
+    let title = entries
         .into_iter()
         .find(|(id, ..)| *id == page)
         .map_or("连接应用", |(_, name, _)| name);
@@ -320,6 +323,9 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> El {
     }
     let heading = text(tr(title))
         .key("market-title")
+        .min_w(0.0)
+        .shrink()
+        .truncate()
         // The window is dragged by its title.
         .unselectable()
         .role("heading")
@@ -355,6 +361,7 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> El {
                 .child(
                     text(crumb)
                         .key("market-crumb")
+                        .truncate()
                         .font(crate::theme::title_font(s, k))
                         .color(k.c.text_base)
                         .max_lines(1)
@@ -428,7 +435,7 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(nav(s, k, false))
+        .child(nav(s, k, false, &entries).w(nav_width))
         .child(rune::el().w(0.5).h_full().fill(crate::theme::separator(k)))
         .child(shown)
 }
@@ -560,15 +567,26 @@ fn template_row_with_face(
                 .wrap_anywhere(),
         )
     };
+    // Keep the face and the description together. Reserve a dozen letters beside the
+    // 32 pt face before letting translated actions share the line.
+    let details = row()
+        .grow(1.0)
+        .flex_basis(40.0 + 12.0 * crate::theme::line(k, 13.0))
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(face)
+        .child(words);
     row()
         .key(key)
         .w_full()
         .min_h(32.0)
         .py(4.0)
-        .gap(8.0)
+        .gaps(4.0, 8.0)
+        .flex_wrap()
+        .justify_end()
         .center_y()
-        .child(face)
-        .child(words)
+        .child(details)
         .child(keys)
 }
 
@@ -675,7 +693,7 @@ fn skills(s: &State, k: &Kit) -> El {
         .key("skill-list")
         .w_full()
         .gap(16.0)
-        .child(shared_skills_section(s, k, &shared_found).pt(4.0));
+        .child(shared_skills_section(s, k, &shared_found));
     if found.is_empty() {
         if shared_found.is_empty() {
             out = out.child(
@@ -695,36 +713,25 @@ fn skills(s: &State, k: &Kit) -> El {
     // The server returns each workspace contiguously. Preserve the server order.
     for mine in found.chunk_by(|a, b| a["bot"] == b["bot"]) {
         let name = str_at(mine[0], "bot_name").to_owned();
-        out = out.child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(
-                    row().w_full().min_h(24.0).gap(6.0).center_y().child(
-                        text(name)
-                            .role("heading")
-                            .font(crate::theme::font(k, 13.0, 600.0))
-                            .color(k.c.text_base),
-                    ),
-                )
-                .child(skill_rows(s, k, mine, true)),
-        );
+        out = out.child(panels::section_named(
+            k,
+            name,
+            None,
+            skill_rows(s, k, mine, true),
+        ));
     }
     out
 }
 
-fn skill_rows(s: &State, k: &Kit, mine: &[&Value], can_share: bool) -> El {
-    super::super::panels::list(
-        k,
-        mine.iter()
-            .map(|skill| {
-                row()
-                    .w_full()
-                    .pr(8.0)
-                    .child(skill_row(s, skill, k, can_share))
-            })
-            .collect(),
-    )
+fn skill_rows(s: &State, k: &Kit, mine: &[&Value], can_share: bool) -> Vec<El> {
+    mine.iter()
+        .map(|skill| {
+            row()
+                .w_full()
+                .pr(8.0)
+                .child(skill_row(s, skill, k, can_share))
+        })
+        .collect()
 }
 
 pub(crate) fn bot_skills_path(bot: &str) -> String {
@@ -742,33 +749,31 @@ pub(in crate::view) fn bot_skills(s: &State, k: &Kit, bot: &Value, path: &str) -
         return el();
     }
     let query = s.edits.get(BOT_SKILL_SEARCH).map_or("", |e| e.text.trim());
-    let items = if query.starts_with("https://github.com/") {
-        add_card(s, k, listed, query, Some(id))
-    } else {
-        let q = query.to_lowercase();
-        let found: Vec<_> = all
-            .iter()
-            .filter(|skill| skill["bot"] == id && matches_skill(skill, &q))
-            .collect();
-        if found.is_empty() {
-            super::super::empty_note(
-                k,
-                if q.is_empty() {
-                    "还没有技能"
-                } else {
-                    "没有找到"
-                },
-            )
+    let search = skill_tools(s, k, BOT_SKILL_SEARCH).px(10.0).py(6.0);
+    if query.starts_with("https://github.com/") {
+        return col()
+            .w_full()
+            .gap(8.0)
+            .child(panels::section(k, "技能", None, [search]))
+            .child(add_card(s, k, listed, query, Some(id)));
+    }
+    let q = query.to_lowercase();
+    let found: Vec<_> = all
+        .iter()
+        .filter(|skill| skill["bot"] == id && matches_skill(skill, &q))
+        .collect();
+    let mut items = vec![search];
+    if found.is_empty() {
+        let label = if q.is_empty() {
+            "还没有技能"
         } else {
-            skill_rows(s, k, &found, !bot["team"].is_object())
-        }
-    };
-    col()
-        .w_full()
-        .gap(6.0)
-        .child(super::super::panels::heading_with(k, "技能", None))
-        .child(skill_tools(s, k, BOT_SKILL_SEARCH))
-        .child(items)
+            "没有找到"
+        };
+        items.push(super::super::muted(tr(label), k).px(10.0).py(8.0));
+    } else {
+        items.extend(skill_rows(s, k, &found, !bot["team"].is_object()));
+    }
+    panels::section(k, "技能", None, items)
 }
 
 fn matches_skill(skill: &Value, query: &str) -> bool {
@@ -800,52 +805,36 @@ fn shared_skills_section(s: &State, k: &Kit, found: &[&Value]) -> El {
         super::super::icon_key::Look::accent()
     }
     .disabled(s.busy);
-    let mut section = col().key("shared-skills-section").w_full().gap(8.0).child(
-        super::super::panels::heading_with(
-            k,
-            "共享技能",
-            Some(
-                super::super::icon_key::icon_key(
-                    "shared-skill-new",
-                    toggle_label.clone(),
-                    toggle_glyph,
-                    super::super::panels::heading_key(s),
-                    k,
-                    toggle_look,
-                    move |s| {
-                        if creating {
-                            clear_shared_skill_draft(s);
-                        } else {
-                            s.error = None;
-                            s.edits.remove(SHARED_SKILL_DELETE);
-                            s.edits
-                                .insert(SHARED_SKILL_DRAFT.into(), rune::TextEdit::new("1"));
-                        }
-                    },
-                )
-                .help(if creating {
-                    toggle_label
-                } else {
-                    format!(
-                        "{toggle_label}\n{}",
-                        tr("所有 Bot 都会加载已启用的共享技能")
-                    )
-                }),
-            ),
-        )
-        .key("shared-skills-header"),
-    );
-    if creating {
-        section = section.child(shared_skill_form(s, k));
-    }
-    if found.is_empty() {
-        return section;
-    }
-    section.children(
-        found
-            .iter()
-            .map(|skill| row().w_full().child(shared_skill_row(s, skill, k))),
+    let add = super::super::icon_key::icon_key(
+        "shared-skill-new",
+        toggle_label.clone(),
+        toggle_glyph,
+        super::super::panels::heading_key(s),
+        k,
+        toggle_look,
+        move |s| {
+            if creating {
+                clear_shared_skill_draft(s);
+            } else {
+                s.error = None;
+                s.edits.remove(SHARED_SKILL_DELETE);
+                s.edits
+                    .insert(SHARED_SKILL_DRAFT.into(), rune::TextEdit::new("1"));
+            }
+        },
     )
+    .help(if creating {
+        toggle_label
+    } else {
+        format!(
+            "{toggle_label}\n{}",
+            tr("所有 Bot 都会加载已启用的共享技能")
+        )
+    });
+    let form = creating.then(|| shared_skill_form(s, k));
+    let rows = found.iter().map(|skill| shared_skill_row(s, skill, k));
+    panels::section(k, "共享技能", Some(add), form.into_iter().chain(rows))
+        .key("shared-skills-section")
 }
 
 fn shared_skill_form(s: &State, k: &Kit) -> El {
@@ -869,7 +858,7 @@ fn shared_skill_form(s: &State, k: &Kit) -> El {
             .build(k)
             .key("field-shared-skill-content"),
     );
-    crate::theme::card(k)
+    col()
         .key("shared-skill-form")
         .w_full()
         .padding(12.0)
@@ -1089,10 +1078,9 @@ fn shared_skill_row(s: &State, skill: &Value, k: &Kit) -> El {
             )
     });
     let (icon_box, body) = skill_lead(s, k, title, description, enabled);
-    crate::theme::card(k)
+    col()
         .key(format!("shared-skill-{name}"))
-        .grow(1.0)
-        .w(0.0)
+        .w_full()
         .min_w(0.0)
         .px(10.0)
         .py(8.0)
@@ -1561,6 +1549,41 @@ mod tests {
         let key = rt.presented("go").unwrap().0;
         assert!(words[0] + words[2] <= key[0], "{words:?} {key:?}");
         assert!(words[3] > 24.0, "on two lines: {words:?}");
+    }
+
+    #[test]
+    fn narrow_templates_keep_the_name_and_summary_together_above_wide_actions() {
+        let mut rt = Runtime::new(
+            State::default(),
+            |_, _| {
+                rune::col().w_full().child(template_row_with_face(
+                    &crate::theme::kit(false),
+                    "row".into(),
+                    el().size(32.0, 32.0),
+                    "Recherche- und Analyseassistent",
+                    "Sammelt Informationen und vergleicht Optionen".into(),
+                    el().key("action").size(96.0, 32.0),
+                ))
+            },
+            (240.0, 740.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let [x, y, w, _] = rt.presented("action").unwrap().0;
+        let elements = rt.elements();
+        let summary = elements
+            .iter()
+            .find(|e| e.text.as_deref().is_some_and(|s| s.starts_with("Sammelt")))
+            .unwrap();
+        let [_, top, width, height] = summary.rect;
+        assert!(
+            width >= 195.0 && top + height <= y,
+            "{:?}, {y}",
+            summary.rect
+        );
+        assert!((x + w - 240.0).abs() < 0.5);
     }
 
     #[test]

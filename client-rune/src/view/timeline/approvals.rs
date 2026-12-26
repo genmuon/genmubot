@@ -319,6 +319,7 @@ fn named(k: &Kit, width: f32, high: f32, name: String, beside: El) -> El {
     let name = text(name)
         .font(panels::general::label_font(k))
         .color(k.c.text_muted)
+        .wrap_anywhere()
         .shrink()
         .min_w(0.);
     panels::settings_line()

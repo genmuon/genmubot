@@ -4,22 +4,36 @@ How Genmubot's screens look and behave, and the one written source for it. What 
 for is in [PRODUCT.md](PRODUCT.md), what things are called in [product terms](product-terms.md),
 how things move in [motion](motion.md). Paths like `view.rs` are under `client-rune/src/`.
 
-When the rules leave a choice open, take the plainer screen. A redesign removes rows, duplicate
-entries and colours; it does not add a louder style. To check a change, follow the
+When the rules leave a choice open, take the plainer screen. Remove duplicate entries and
+decoration. Keep the information needed to make a decision. To check a change, follow the
 [verify steps](../.claude/skills/verify/SKILL.md).
 
-## Writing and layout
+## Review a screen
 
-New screens and changes to old ones follow these. Review checks them; no test does. Older
-screens that differ are brought over as they are next changed.
+Use the shared component first. Keep feature-specific rules with the feature. A label that
+only fits in one language, a hidden action or lost input takes priority over visual symmetry.
+
+| Check | Pass condition |
+| --- | --- |
+| Size | Check the actual pane at 1180 × 800 and 480 × 800 windows, plus the smallest supported phone layout for shared screens. At a breakpoint check both sides. Only the intended scroll area moves. |
+| Content | Try empty, loaded, long translated text, busy and failed states. No second error for one failure. Retry keeps the draft. |
+| Interaction | Reach the action by pointer and keyboard. Focus stays visible inside clips. Hover and focus leave neighbours in place. The selected state survives pointer exit. A disabled control cannot run. |
+| Appearance | Check Flow, Solid and Clay in light and dark, including the open menu. Check reduced motion during a change of page. |
+
+Capture and read native scenes. Check the relevant languages in the serial localization tests
+and record which screens and states were exercised. A scene covers its fixtures only. Add a
+regression test for the failing case and a passing control in [properties](properties.md).
+
+## Writing and layout
 
 - Cut every word a person can act without. No explanation under a title or a label: a useful
   but secondary one goes in a tooltip (`.help(..)`), and only a consequence that cannot be undone
   stays on the page. State a fact once per page.
 - Use the terms in [product terms](product-terms.md), one per thing, and no code names.
   A button names its action (Create Bot), never Submit, OK or Confirm.
-- Do not join words with `·`, `|` or `/`. Set them at the two ends of a row, or 8pt apart with the
-  lesser one muted. Screen-reader text uses a comma.
+- Give separate pieces of metadata their own layout instead of joining them with `·`, `|` or
+  `/`. Set them at the two ends of a row, or 8pt apart with the lesser one muted. Screen-reader
+  text uses a comma. Preserve punctuation in content, filenames, paths, dates and ratios.
 - A title and its subtitle share one line, the subtitle against the far end (`titled` in
   `view.rs`). A long subtitle is cut before the title is. The Bot list keeps
   two lines, as do a mail row, whose sender and subject are both read, and the paragraph on a
@@ -29,14 +43,17 @@ screens that differ are brought over as they are next changed.
   interactive card. What a value adds (a conversion, a kind, a reason) has a column of its own;
   without room for one, the table splits or the row does; and only then does it follow the value on
   the value's own line, in the same size. The name above a large figure is not such a line.
-- Every language fits a phone. A row whose parts do not fit side by side wraps, and its buttons
-  move to the next line together; it never squeezes a word into a column. Prefer the shorter
-  translation. `phone_language_tests.rs` checks every page in every language.
+- Every language fits a phone. A form row can stack. Keep a set of actions together and move
+  it below its label when needed. A segmented control stays on one line. Use the compact
+  variant or a select when space runs out. Never shrink type to fit. `phone_language_tests.rs`
+  checks the scenes it lists in every supported language.
 - No label above a title, no zero-padded numbering, no all caps.
 - An input has one label. The line under it is for an error only.
-- A form is one card, one field to a row with a line between: the label in a column on the left,
-  the control filling the rest (`view::field::field`). A row too narrow for both puts the label
-  above. A form in a Bot's reply is laid out the same way.
+- Put each group of related fields on one card. A heading belongs in its first row. Separate
+  adjacent rows with one hairline, without an extra rule at either edge. Use
+  `view::field::field` for a label on the left and a control filling the rest, including in
+  Bot replies. The label moves above when there is no room for both. In a multi-column record
+  collapse pairs to a single column before squeezing the controls.
 - The new-bot dialog has no names beside its fields: the face leads it at 112, name and purpose
   say what they are in their own hints, and a select shows its icon and value, with its name in
   the tooltip and for screen readers. The team Bot's is the same, and its two switches keep only
@@ -56,13 +73,16 @@ screens that differ are brought over as they are next changed.
   could not help: no permission, offline, a wrong value already marked.
 - One dominant element and one filled primary key per view. Leave out counts, times, totals and
   share bars nobody can act on. A badge marks an exception, never the normal state.
-- Words never stand on the page's or a panel's own background: figures, facts and sections go on
-  a card, with the section's heading as the card's first row. A window's title, a list to pick
-  from and the time under a message are the exceptions.
+- Put facts, figures, empty states and errors in their section's card. A page title, navigation,
+  a list to pick from, dates, message times and the live thinking indicator may stand on the
+  background. Keep execution steps, tool calls and elapsed time in the conversation panel.
+  Keep the answer and any decision the reader must make in the conversation.
 - Borders are few and never nested. No coloured left edge, no decorative icon, and no
   `icons::SPARKLES` for AI, skills or memory.
-- A row that opens something is pressable across its full width and looks so before hover: a
-  chevron at its end, no Manage or View key. What else can be done to it goes in one `···` menu.
+- A row opening a detail has one press target across its width, a chevron and an accessible
+  name. Use `list_row::pressable` or `list_row::boxed` inside a clipped list. A separate action
+  such as Copy keeps its own hit area and must never trigger the row. A row toggling a setting
+  exposes its value and toggles once. Static rows have no chevron or hover.
 - Nothing shifts on load, hover or selection, except a strip of glyphs that opens out the pointed
   one's name inside itself (`tabs::named`). The first load shows one still skeleton in the
   shape of the final layout, then the content. Data already held stays on screen instead.
@@ -72,7 +92,8 @@ screens that differ are brought over as they are next changed.
 - Long lists show the first few and "Show more", except those made for browsing (messages, mail,
   files).
 - Charts use straight segments and square marks, and draw isolated points.
-- The main content fits a 1180 × 800 window without scrolling. Check a narrow window too.
+- At 1180 × 800 keep the title, navigation and primary action reachable. Scroll long records and
+  lists inside the pane. Reserve horizontal scrolling for content such as wide tables and code.
 - When a control goes, its state, API, translations and tests go with it.
 
 Words people read can be selected and copied: in replies, cards, forms, questions, widgets,
@@ -96,9 +117,11 @@ grows it into the usage page; nothing sticks out of its inner edge.
 
 ## Scales the tests enforce
 
-Corners come from `theme::radius`: Genmubot UI's five steps (4, 6, 8, 12, 16) and the pill.
-Every surface follows the scale: the composer and onboarding card are 16, the clay surface 16
-and glass panels 12 (`theme::glass_radius`), the action card and stat slab 8 like every card (a slab inside a card 4).
+Corners come from `theme::radius`. Use XS (4) for small insets, SM (6) for inner controls,
+MD (8) for cards and ordinary fields including selects, LG (12) for glass panels, and XL (16)
+for the composer, onboarding card and Clay panels. Reserve PILL for capsules and circles.
+Use the surface helper for the current look (`theme::glass_radius`). An inset highlight and
+its enclosing curve share a centre. A clipped row uses an inside focus ring.
 A test fails on a view that sets a corner with a bare number.
 
 Only Flow renders glass, including the native material on supported desktop windows.
@@ -205,8 +228,9 @@ and a finished paragraph doesn't end on a lone word. Never type a space to get t
 Edges line up. Replies, the owner's messages, the date and the composer share one column
 (`conversation::chat_column`); a scrolling list keeps the same inset on both sides, with the
 scrollbar running inside it.
-Everything focusable wears `theme::focus_ring`; the same file fails on a function that makes
-something focusable without it.
+Focusable controls use `theme::focus_ring` or a component that draws its own ring, including
+`theme::well_state` and `list_row::boxed`. Give icon-only actions a translated name and hover
+hint. Distinguish adjacent actions by their glyphs as well as their names.
 
 One piece each: tabs are `view/tabs.rs` (24pt capsules in a 28pt sunken track, as wide as their
 words, `compact` for a narrow pane), a text link is `link_capsule` in `view.rs`, a pressable
@@ -273,14 +297,12 @@ and a chevron (`bot_exchange::line`), under the date like a turn of its own. It 
 the two names in the middle of its bar and every message on the left, the speaker's name in the
 bubble and the face at its foot.
 
-A page's own tabs (such as Market's Personal and Team)
-stand at the right end of its title row; below 500pt they move to a row under the title, at its
-right. The page's tools (month picker, search, its one primary button) go in the row under the
-title when the page has tabs, in the title row when it has none. The whole layout of these cards
-is the Workbench spec in the Genmubot UI design system. Each tab strip is `tabs::named`: a glyph for every tab, the chosen one's name written beside its
-glyph, the others' names on hover. When the page is narrower than `ICONIC` (520pt,
-`view/company.rs`) the chosen one drops its name too, so the row stays one line. Filters of a
-list (All, Keys and so on) are not page tabs: they stay above the list they filter.
+A page's tabs use `tabs::named` in a single content-width track at the right, just before Close.
+The selected tab shows its name until another is hovered. Below 520pt of **pane** width show
+only glyphs with accessible names and hints. Below 500pt move the strip under the title, still
+right aligned. Keep Close in place. Tools go below the tabs, or beside the title on a page
+without tabs if they fit. List filters stay with their list. A filter in a search field shares
+its well and has a separate hit area. Keep the filter's name available when compact.
 
 In a Bot's reply a card's title is the key that keeps it (`title_chip`, `view/widget/answers.rs`).
 Its data stands on cards of its own (`board`, `view/widget/nodes.rs`): a few short figures large
