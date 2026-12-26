@@ -44,15 +44,18 @@ fn assistants(s: &State) -> bool {
     s.team().is_none()
 }
 
-fn pages(s: &State) -> Vec<(&'static str, &'static str, &'static rune::Icon)> {
-    let mut pages = vec![(APPS, "连接应用", &icons::GRID2_X2)];
-    if assistants(s) {
-        pages.push((ASSISTANTS, "助手", &super::super::panels::icons::BOT));
-    } else {
-        pages.push((TEMPLATES, "团队模板", &super::super::panels::icons::BOT));
-    }
-    pages.push((SKILLS, "技能", &icons::ZAP));
-    pages
+type Page = (&'static str, &'static str, &'static rune::Icon);
+
+fn pages(s: &State) -> [Page; 3] {
+    [
+        (APPS, "连接应用", &icons::GRID2_X2),
+        if assistants(s) {
+            (ASSISTANTS, "助手", &panels::icons::BOT)
+        } else {
+            (TEMPLATES, "团队模板", &panels::icons::BOT)
+        },
+        (SKILLS, "技能", &icons::ZAP),
+    ]
 }
 
 fn current(s: &State) -> &'static str {
@@ -174,24 +177,22 @@ pub(crate) fn answered(s: &mut State, path: &str) {
     }
 }
 
-fn nav(s: &State, k: &Kit, narrow: bool) -> El {
+fn nav(s: &State, k: &Kit, narrow: bool, entries: &[Page]) -> El {
     let page = current(s);
-    let mut nav = if narrow {
-        col().w_full().h_full()
-    } else {
-        col().w(176.0).h_full()
-    }
-    .key("market-nav")
-    .role("navigation")
-    .label(tr("市场页面"))
-    .gap(1.0)
-    .padding(if narrow { 12.0 } else { 8.0 })
-    .pt(if narrow { 8.0 } else { 10.0 })
-    .fill(if narrow {
-        rune::Color::TRANSPARENT
-    } else {
-        crate::theme::tint(k)
-    });
+    let mut nav = col()
+        .w_full()
+        .h_full()
+        .key("market-nav")
+        .role("navigation")
+        .label(tr("市场页面"))
+        .gap(1.0)
+        .padding(if narrow { 12.0 } else { 8.0 })
+        .pt(if narrow { 8.0 } else { 10.0 })
+        .fill(if narrow {
+            rune::Color::TRANSPARENT
+        } else {
+            crate::theme::tint(k)
+        });
     let heading = text(tr("市场"))
         .role("heading")
         .font(crate::theme::title_font(s, k).lh(crate::theme::line(k, 23.8)))
@@ -209,7 +210,7 @@ fn nav(s: &State, k: &Kit, narrow: bool) -> El {
     } else {
         heading
     });
-    for (id, name, glyph) in pages(s) {
+    for &(id, name, glyph) in entries {
         nav = nav.child(super::super::nav_choice(
             super::super::nav_row(
                 k,
@@ -238,19 +239,21 @@ fn nav(s: &State, k: &Kit, narrow: bool) -> El {
 /// The card's content: the pages beside the one chosen; on a phone, the list until a page is
 /// chosen, then that page with the way back.
 pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> El {
+    let entries = pages(s);
     if narrow && !s.stage.reading {
         return col().key("market-sheet").w_full().h_full().child(
-            nav(s, k, true)
+            nav(s, k, true, &entries)
                 .instant_changes()
                 .transition(super::super::motion::page_enter(-14.0, 0.0))
                 .enter_in_instant(),
         );
     }
     let page = current(s);
-    let width = if narrow {
-        super::super::island_dock::window_width(s) - 20.0
+    let (width, nav_width) = if narrow {
+        (super::super::island_dock::window_width(s) - 20.0, 0.0)
     } else {
-        s.stage.card.get()[2] - 176.5
+        let rail = super::super::nav_width(k, 176.0, entries.iter().map(|entry| entry.1));
+        (s.stage.card.get()[2] - rail - 0.5, rail)
     };
     let inner = (width - 32.0 - super::super::parts::SCROLL_ROOM).max(240.0);
     let iconic = width < 520.0;
@@ -284,7 +287,7 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> El {
             None,
         ),
     };
-    let title = pages(s)
+    let title = entries
         .into_iter()
         .find(|(id, ..)| *id == page)
         .map_or("连接应用", |(_, name, _)| name);
@@ -432,7 +435,7 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(nav(s, k, false))
+        .child(nav(s, k, false, &entries).w(nav_width))
         .child(rune::el().w(0.5).h_full().fill(crate::theme::separator(k)))
         .child(shown)
 }

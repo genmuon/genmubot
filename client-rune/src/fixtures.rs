@@ -4475,23 +4475,27 @@ mod localization_tests {
 
     #[test]
     #[ignore = "changes the process language; run localization_tests serially"]
-    fn desktop_navigation_fits_translated_settings_and_bot_labels() {
+    fn desktop_navigation_fits_translated_labels() {
         let _guard = LanguageGuard;
+        type Navigation = (&'static str, f32, fn(&mut State));
+        let cases: [Navigation; 4] = [
+            ("bot-details-nav", 196.0, |s| chat_side(s, Tab::Access)),
+            ("settings-navigation", 176.0, |s| {
+                settings(s);
+                s.panel = Some("settings".into());
+            }),
+            ("market-nav", 176.0, connections),
+            ("market-nav", 176.0, connections_team),
+        ];
         for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
-            genmubot_client_core::i18n::set_language(lang);
-            for bot in [false, true] {
+            for (root, minimum, setup) in cases {
                 let mut state = State {
                     language: lang.into(),
                     ..State::default()
                 };
-                let root = if bot {
-                    chat_side(&mut state, Tab::Access);
-                    "bot-details-nav"
-                } else {
-                    settings(&mut state);
-                    state.panel = Some("settings".into());
-                    "settings-navigation"
-                };
+                setup(&mut state);
+                state.language = lang.into();
+                genmubot_client_core::i18n::set_language(lang);
                 let mut rt = Runtime::new(state, window, (1180.0, 800.0), Env::new(false, 1.0));
                 rt.frame(0.0);
                 rt.settle_all();
@@ -4499,7 +4503,7 @@ mod localization_tests {
                 let [_, _, width, _] = rt.presented(root).expect(root).0;
                 assert!(width <= 220.0);
                 if lang == "zh" {
-                    assert_eq!(width, if bot { 196.0 } else { 176.0 });
+                    assert_eq!(width, minimum);
                 }
                 let elements = rt.elements();
                 for el in elements.iter().filter(|e| e.text_cut) {
