@@ -96,8 +96,9 @@ export async function readOldWord(data: ArrayBuffer): Promise<Block[] | null> {
   const wide = new TextDecoder("utf-16le");
   const text: string[] = [];
   const places: { from: number; file: number; step: number }[] = [];
-  // Pieces may share text that was copied, but not make a small file a huge one.
-  let room = Math.max(main.length, 1 << 20);
+  // Pieces may share text that was copied, so a document may have a few times more of it than its file,
+  // but a small file does not grow huge.
+  let room = main.length * 4 + (1 << 20);
   let count = 0;
   for (let piece = 0; piece < pieces && count < length; piece++) {
     const from = table.getUint32(at + piece * 4, true);

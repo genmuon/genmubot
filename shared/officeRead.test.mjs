@@ -558,9 +558,10 @@ async function within(limit, run) {
     globalThis.Uint8Array = Real;
   }
 }
-/** A compound file whose streams, all of one content, are short ones, behind any number of root entries. */
-function shortStream(names, content, { roots = 1, length = content.length } = {}) {
-  const size = 512;
+/** A compound file whose streams, all of one content, are short ones, behind any number of root entries.
+ * `long` ones may hold a few megabytes. */
+function shortStream(names, content, { roots = 1, length = content.length, long = false } = {}) {
+  const size = long ? 4096 : 512;
   const pool = Math.ceil(content.length / size);
   names = [names].flat();
   const directory = Math.ceil((roots + names.length) / 4);
@@ -569,10 +570,10 @@ function shortStream(names, content, { roots = 1, length = content.length } = {}
     for (let index = 0; index < count; index++) file.writeUInt32LE(index + 1 < count ? first + index + 1 : 0xfffffffe, at + index * 4);
   };
   Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]).copy(file);
-  file.writeUInt16LE(9, 30);
+  file.writeUInt16LE(Math.log2(size), 30);
   file.writeUInt16LE(6, 32);
   // The directory lies behind the pool; streams below the last number are short.
-  for (const [at, value] of [[44, 1], [48, 2 + pool], [56, 0xffffffff], [60, 1], [64, 1], [68, 0xfffffffe]]) file.writeUInt32LE(value, at);
+  for (const [at, value] of [[44, 1], [48, 2 + pool], [56, long ? 0 : 0xffffffff], [60, 1], [64, 1], [68, 0xfffffffe]]) file.writeUInt32LE(value, at);
   file.fill(0xff, 80, size);
   chain(size + 8, 2, pool);
   chain(size + 8 + pool * 4, 2 + pool, directory);
@@ -584,7 +585,7 @@ function shortStream(names, content, { roots = 1, length = content.length } = {}
     file.write(title, at, "utf16le");
     file.writeUInt16LE(title.length * 2 + 2, at + 64);
     file[at + 66] = kind;
-    file.writeUInt32LE(index < roots ? 2 : 0, at + 116);
+    file.writeUInt32LE(index < roots || long ? 2 : 0, at + 116);
     file.writeUInt32LE(bytes, at + 120);
   }
   return Uint8Array.from(file).buffer;
@@ -609,8 +610,8 @@ test("an old workbook takes no more room than its file holds", async () => {
 });
 
 test("an old document or deck that names the same bytes over and over is refused", async () => {
-  const word = (pieces, letters, looks = 0) => {
-    const file = Buffer.alloc(8192);
+  const word = (pieces, letters, { looks = 0, held = 8192 } = {}) => {
+    const file = Buffer.alloc(held);
     file.write("again\r", 0);
     file.writeUInt32LE(pieces * letters, 0x4c);
     // Where the looks are filed: every entry names the file's first page.
@@ -623,12 +624,13 @@ test("an old document or deck that names the same bytes over and over is refused
     file.writeUInt32LE(pieces * 12 + 4, list + 1);
     for (let piece = 0; piece <= pieces; piece++) file.writeUInt32LE(piece * letters, list + 5 + piece * 4);
     for (let piece = 0; piece < pieces; piece++) file.writeUInt32LE(0x40000000, list + 5 + (pieces + 1) * 4 + piece * 8 + 2);
-    return readOldWord(shortStream(["WordDocument", "0Table"], file));
+    return readOldWord(shortStream(["WordDocument", "0Table"], file, { long: held > 8192 }));
   };
-  // Word keeps copied text once, so a few pieces may share it.
+  // Word keeps copied text once, so a few pieces may share it, in a long document as in a short one.
   assert.deepEqual((await word(3, 6)).map((block) => words(block.runs)), ["again", "again", "again"]);
+  assert.equal((await word(3, 600_000, { held: 600_000 })).filter((block) => words(block.runs).endsWith("again")).length, 3);
   await assert.rejects(word(400, 8192), /Not a Word document/);
-  await assert.rejects(word(1, 6, 200), /Not a Word document/);
+  await assert.rejects(word(1, 6, { looks: 200 }), /Not a Word document/);
 
   const deck = (times) => {
     const text = "word ".repeat(800);
