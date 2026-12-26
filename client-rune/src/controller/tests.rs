@@ -2275,6 +2275,25 @@ fn same_scope_reconnect_keeps_live_mail_chat_and_settings_edits() {
 }
 
 #[test]
+fn same_scope_reconnect_keeps_drafts_too_long_to_save() {
+    let (mut state, receive, events) = connected();
+    let stored = json!({"selected":"alpha"});
+    events
+        .send(restored_preferences(0, stored.clone()))
+        .unwrap();
+    poll_once(&mut state);
+    let long = "x".repeat(24_001);
+    state.composer = TextEdit::new(&long);
+    state.drafts.insert("beta".into(), long.clone());
+    receive.try_iter().for_each(drop);
+    send_reconnect(&events, 1, "account-a", "primary-a", stored);
+    poll_once(&mut state);
+    assert!(state.composer.text == long, "the open draft is gone");
+    assert!(state.drafts["beta"] == long, "the parked draft is gone");
+    assert_eq!(saved_prefs(&receive, Some(1))["drafts"], json!({}));
+}
+
+#[test]
 fn vendor_name_drafts_do_not_cross_execution_nodes_or_workbench_scopes() {
     for (node, known_scope, changes_account) in [
         (Some("work-computer"), true, false),
