@@ -591,11 +591,6 @@ pub enum GenmuSetupStep {
     Verify,
 }
 
-pub enum PrimaryMoveAction {
-    Progress,
-    Start { headers: HeaderMap, body: Value },
-}
-
 #[derive(Clone, Copy, Default)]
 pub struct CentralHeaders<'a> {
     pub bot: Option<&'a str>,
@@ -1026,10 +1021,6 @@ pub trait LifecycleHooks: Send + Sync {
         true
     }
 
-    fn primary_replacement_default(&self) -> bool {
-        false
-    }
-
     fn init_db(&self, _c: &Connection) -> rusqlite::Result<()> {
         Ok(())
     }
@@ -1053,7 +1044,7 @@ pub trait LifecycleHooks: Send + Sync {
         })
     }
 
-    fn start_background_tasks(&self, _a: &App, _replaced: bool) -> rusqlite::Result<()> {
+    fn start_background_tasks(&self, _a: &App) -> rusqlite::Result<()> {
         Ok(())
     }
 
@@ -1073,30 +1064,6 @@ pub trait LifecycleHooks: Send + Sync {
 
     fn remote_session_check(&self, _a: &App) -> Box<dyn Fn() -> bool + Send + Sync + 'static> {
         Box::new(|| false)
-    }
-
-    fn primary_move<'a>(
-        &'a self,
-        a: &'a App,
-        action: PrimaryMoveAction,
-    ) -> BoxFuture<'a, ApiResult> {
-        match action {
-            PrimaryMoveAction::Progress => Box::pin(async move {
-                let here = if !a.desktop {
-                    Value::Null
-                } else {
-                    json!(a.desktop_primary.is_some())
-                };
-                Ok(Json(json!({
-                    "state": "idle",
-                    "here": here,
-                    "supports_replace": false,
-                })))
-            }),
-            PrimaryMoveAction::Start { .. } => {
-                Box::pin(async { Err(ApiError(StatusCode::NOT_FOUND, "没有找到".into())) })
-            }
-        }
     }
 
     fn genmu_access<'a>(&'a self, _a: &'a App) -> BoxFuture<'a, Result<Option<String>, ApiError>> {

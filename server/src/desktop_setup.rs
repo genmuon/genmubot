@@ -237,30 +237,8 @@ pub fn routes() -> Router<App> {
         .route("/api/desktop-setup/session", get(session))
         .route("/api/desktop-setup/bootstrap", get(selected_bootstrap))
         .route("/api/desktop-setup/local", post(local))
-        .route(
-            "/api/desktop-setup/move",
-            get(move_progress).post(move_start),
-        )
         // Asked of this computer's own backend, signed in or not, before a hot update of it.
         .route(crate::RETIRE, post(crate::retire))
-}
-
-async fn move_progress(State(a): State<App>) -> ApiResult {
-    a.hooks
-        .lifecycle()
-        .primary_move(&a, crate::hooks::PrimaryMoveAction::Progress)
-        .await
-}
-
-async fn move_start(
-    State(a): State<App>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> ApiResult {
-    a.hooks
-        .lifecycle()
-        .primary_move(&a, crate::hooks::PrimaryMoveAction::Start { headers, body })
-        .await
 }
 
 async fn session(State(a): State<App>, headers: HeaderMap) -> ApiResult {
