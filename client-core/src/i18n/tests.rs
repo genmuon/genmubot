@@ -752,17 +752,13 @@ fn compiled_templates_match_prefix_wildcard_lazy_and_edge_cases() {
     assert_eq!(payload["nested"][0]["text"], "精确匹配");
 }
 
-static GLOBAL_I18N_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 struct GlobalI18nGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
 }
 
 impl GlobalI18nGuard {
     fn lock(reset_words: bool) -> Self {
-        let lock = GLOBAL_I18N_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lock = lock_test_language();
         clear_overlays_for_test();
         overlay(None);
         if reset_words {

@@ -557,6 +557,13 @@ pub fn register_overlay_loader(locale: &str, load: fn() -> Cow<'static, str>) {
     bump_epoch();
 }
 
+// Keep an expected translation and the operation it checks in the same locale.
+#[cfg(test)]
+pub(crate) fn lock_test_language() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[cfg(test)]
 pub fn clear_overlays_for_test() {
     let mut guard = LOCALIZATION.write().unwrap();
