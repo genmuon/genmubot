@@ -8,7 +8,7 @@ use std::{collections::BTreeSet, fs, path::Path};
 const ALLOWED: &[(&str, &str, &str)] = &[
     ("approvals/permission.rs", "static WAITERS", "Keyed by permission action UUID, woken only for an action already verified in the asker's own database."),
     ("attachments/workspace_files.rs", "static SHARED", "Whether this process is the team service, which serves everyone: set once at start, like its umask."),
-    ("backup.rs", "service::home()", "The personal desktop's backups, found at startup and by a primary move; a team member's are their Tenant's (phase 3)."),
+    ("backup.rs", "service::home()", "The personal desktop's backups, found at startup; a team member's are their Tenant's (phase 3)."),
     ("backup.rs", "static BACKUP_LOCK", "Personal desktop backup lock; backup routes reject team mode at the top of every handler."),
     ("backup.rs", "static DIR_SIZE_CACHE", "Personal desktop backup directory-size cache keyed by path and mtime; backup routes reject team mode."),
     ("backup.rs", "static LIST_IN_FLIGHT", "Personal desktop backup listing coalescer; backup routes reject team mode."),
