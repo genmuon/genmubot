@@ -1712,19 +1712,11 @@ pub(super) fn composer(
     // Queue rows sit above the editor. They change the surface shape, not the line layout.
     let queue = queued_messages(s, k, narrow);
     let single_row = compact && queue.is_none();
-    let round = if single_row {
-        // Interpolate from the actual pill radius. The renderer clamps PILL
-        // only after interpolation, which would round the entire expanded box.
-        key.max(one_line) / 2.0 + INLINE_PAD
-    } else {
-        crate::theme::radius::XL
-    };
     let mut form = crate::theme::surface(
         col()
             .key("composer")
             .w_full()
             .min_w(0.0)
-            .children(crate::theme::desktop_face(s, k, 4, Some(round)))
             .children(background_runs(s, k))
             .children(queue)
             .children(plan_active.then(|| {
@@ -1810,7 +1802,13 @@ pub(super) fn composer(
         k,
         4,
     )
-    .radius(round);
+    .radius(if single_row {
+        // Interpolate from the actual pill radius. The renderer clamps PILL
+        // only after interpolation, which would round the entire expanded box.
+        key.max(one_line) / 2.0 + INLINE_PAD
+    } else {
+        crate::theme::radius::XL
+    });
     if !narrow {
         form = form.max_w(super::timeline::REPLY_WIDTH);
     }

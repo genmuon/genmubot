@@ -185,7 +185,7 @@ fn drop(dark: bool, size: [f32; 2], column: bool) -> LensParams {
 
 /// The paper-white body above a lens. Dark glass dims the backdrop in the lens itself, and a
 /// thin veil then lifts it off the page.
-pub(crate) fn milk(tint: f32, dark: bool) -> f32 {
+fn milk(tint: f32, dark: bool) -> f32 {
     if dark {
         opacity(tint, 0.03, 0.12, 0.8)
     } else {

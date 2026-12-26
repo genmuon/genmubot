@@ -299,21 +299,12 @@ fn run_with_hooks(hooks: std::sync::Arc<dyn crate::hooks::ClientHooks>) -> Resul
         // Our own caption strip draws the controls alongside the team switcher.
         app = app.titlebar(rune::Titlebar::new(desktop::windows_chrome::HEIGHT).controls(false));
     }
-    // Transparent, so the Bot list can show the desktop behind the window.
-    let see_through = !tooling.headless() && crate::theme::see_through_supported();
-    crate::theme::set_see_through(see_through);
-    #[cfg(windows)]
-    if see_through {
-        app = app.window_backdrop(rune::WindowBackdrop::Acrylic);
-    }
     app = app.window_options(
-        rune::WindowOptions::default()
-            .transparent(see_through)
-            .visible(
-                !configuration
-                    .as_ref()
-                    .is_some_and(|config| config.background()),
-            ),
+        rune::WindowOptions::default().visible(
+            !configuration
+                .as_ref()
+                .is_some_and(|config| config.background()),
+        ),
     );
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if let Some(config) = &configuration {
