@@ -144,6 +144,13 @@ fn cards_carry_no_guidance_lines_and_zero_cli_vendors_never_ask_to_install_a_cli
             .insert("providers-open".into(), TextEdit::new("opencode-custom"));
     });
     assert!(has_text(&rt, "需要先安装 OpenCode"));
+    update_providers(&mut rt, |s| {
+        let row = &mut s.panel_cache.get_mut("/providers").unwrap()["providers"][2];
+        row["installed"] = Value::Null;
+        row["checking"] = true.into();
+    });
+    assert!(has_text(&rt, "正在读取…"));
+    assert!(!has_text(&rt, "需要先安装"));
 
     // Zero external CLI entries at all (`providers: []`): DeepSeek still asks for no CLI.
     update_providers(&mut rt, |s| {

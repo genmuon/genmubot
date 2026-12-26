@@ -104,6 +104,13 @@ fn provider_status_retries_one_glitch_and_reports_real_refusals() {
         assert!(watch.observed(&Ok(json!({"providers":[]})), now + TRANSIENT_BLIP_RETRY));
         assert!(watch.next(now).is_none());
         assert!(watch.loaded, "the next poll must retain complete rows");
+        watch.select(path);
+        assert!(
+            !watch.loaded,
+            "manual refresh should show each completed row"
+        );
+        assert!(watch.observed(&Ok(json!({"providers":[]})), now));
+        assert!(watch.loaded);
         watch.started(path, &json!({"job":"fixture"}), now);
         assert!(!watch.loaded, "a mutation invalidates the previous rows");
     }

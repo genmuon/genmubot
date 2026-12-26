@@ -4856,6 +4856,9 @@ impl CliStatusWatch {
         if self.page != page {
             self.page = page.into();
             self.clear();
+        } else if self.pending.is_none() {
+            // An explicit refresh on the same computer should also show progress.
+            self.loaded = false;
         }
     }
 
