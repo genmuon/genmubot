@@ -1643,6 +1643,10 @@ fn japanese_okurigana_and_zh_hant_queries_match_manual_sections() {
     assert_eq!(fold_zh_hant_query("收不到郵件"), "收不到邮件");
     assert_eq!(fold_zh_hant_query("語音輸入與朗讀"), "语音输入与朗读");
     assert_eq!(fold_zh_hant_query("怎麼傳送檔案"), "怎么发送文件");
+    assert_eq!(fold_zh_hant_query("📁資料夾+mac/龜"), "📁文件夹+mac/龟");
+    assert!(SPELLINGS
+        .split_ascii_whitespace()
+        .all(|pair| pair.chars().count() == 2));
 
     // Verify Japanese okurigana terms score and distinguish real Japanese section headings/parts.
     let sections = vec![
