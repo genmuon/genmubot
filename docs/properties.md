@@ -11,6 +11,9 @@ Run Rust tests by name with `cargo test --manifest-path <crate>/Cargo.toml <name
 
 | Source | Invariant | How it holds | Test |
 |---|---|---|---|
+| Device models | A blocked CLI or a rejected login cannot supply a model even when subscription discovery found one. | Counterexample | `a_machine_subscription_cannot_override_a_bot_block_or_a_failed_login` |
+| Model source | Device, workspace and effective policy select one model list for display and dispatch. | Exhaustive | `model_source_changes_only_with_the_effective_device_and_policy` |
+| Turn errors | Key rejection, CLI sign-in, model access and temporary outages have distinct recovery paths. A takeover replaces the previous attempt's failure. | Counterexample | `key_refusal_is_not_an_expired_cli_session`, `vendor_model_denial_does_not_tell_the_user_to_replace_a_key` |
 | Report from a reply | Only the matching owner's request can prefill a report. A private team conversation cannot create a shared report. | Counterexample | `report_from_reply_uses_its_own_request_and_cannot_expose_a_private_thread` |
 | Scheduled reports | The prompt and layout can recur. Write permission and the last result cannot. | Counterexample | `report_routine_reuses_the_recipe_not_authority_or_a_previous_result` |
 | Report changes | Compare matching fields and units. Keep the full reply for repeated labels or multiple sections. | Counterexample. Two regions swapped sales totals but the comparison showed no change. | `reports_keep_units_and_skip_table_chrome`, `reports_keep_the_full_reply_when_rows_can_change_places_between_sections`, `reports_keep_the_full_reply_for_repeated_labels_even_when_values_swap` |

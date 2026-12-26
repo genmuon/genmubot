@@ -554,10 +554,7 @@ pub(crate) fn machine_cli_ready(provider: &Value) -> bool {
         Some("antigravity") => provider["machine_cli"] == true,
         _ => false,
     };
-    offered
-        && provider["installed"] == true
-        && provider["enabled"] == true
-        && provider["signed_in"] == true
+    offered && provider["signed_in"] == true && crate::composition::models::cli_ready(provider)
 }
 
 /// A team Bot (the entry's `team` on it) that whoever signed in only chats with: not an admin.

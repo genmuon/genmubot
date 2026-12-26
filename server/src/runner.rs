@@ -572,9 +572,7 @@ pub const LIMITED: &str = "The engine's usage limit was reached";
 /// A run that ended because of a transient upstream/network/overload failure.
 pub const UPSTREAM_ERROR: &str = "上游服务暂时不可用，请稍后重试。";
 /// A run on a vendor's key that the vendor turned away. The chat already words it this way.
-pub const KEY_REFUSED: &str = "模型供应商拒绝了这次请求，可能是 API Key 失效，或不能用这个模型";
-/// A run on a CLI's own sign-in that the CLI or its service turned away.
-pub const NOT_SIGNED_IN: &str = "这个模型还没有登录，或登录已经失效";
+pub use crate::turn_failure::{KEY_REFUSED, NOT_SIGNED_IN};
 pub(crate) const GROK_NEEDS_FULL: &str =
     "Grok Build 只能用「完全」文件权限运行，所以这次没有启动。";
 pub(crate) const PROJECT_MISSING: &str = "找不到这个 Bot 的工作目录，可能被移走或删除了。";
@@ -2937,6 +2935,11 @@ async fn finish_streams(
     match finished {
         Err(e) if e == STOPPED || e == crate::hooks::TEAM_POLICY_CHANGED => Err(e),
         Err(_) if limited => Err(LIMITED.into()),
+        // The account may have access to other models. A 403 must never
+        // invalidate the whole subscription or the vendor's saved key.
+        Err(_) if forbidden && restriction.is_none() => {
+            Err(crate::turn_failure::MODEL_ACCESS_DENIED.into())
+        }
         Err(_) if matches!(auth, TurnAuth::Vendor) && refused => Err(KEY_REFUSED.into()),
         Err(e) => {
             let signed_out = (refused || login_issue) && !forbidden && restriction.is_none();

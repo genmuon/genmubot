@@ -220,7 +220,10 @@ pub(crate) fn upstream_error_hit(text: &str) -> bool {
     if permanent_failure(text) {
         return false;
     }
-    let lower = text.to_ascii_lowercase();
+    upstream_marker(&text.to_ascii_lowercase())
+}
+
+pub(crate) fn upstream_marker(lower: &str) -> bool {
     const UPSTREAM_MARKERS: &[&str] = &[
         "server_error",
         "overloaded_error",
@@ -241,7 +244,7 @@ pub(crate) fn upstream_error_hit(text: &str) -> bool {
     UPSTREAM_MARKERS.iter().any(|m| lower.contains(m))
         || ["500", "502", "503", "504", "529"]
             .iter()
-            .any(|code| crate::has_http_status_indicator(&lower, code))
+            .any(|code| crate::has_http_status_indicator(lower, code))
 }
 fn failure_detail(v: &Value) -> String {
     let mut parts = Vec::new();

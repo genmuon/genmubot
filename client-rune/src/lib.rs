@@ -38,6 +38,8 @@ pub mod profiles;
 pub mod snapshot;
 pub mod theme;
 // Phones don't count yet either; the shared views and dispatch call into it.
+#[path = "../../shared/turn_failure.rs"]
+mod turn_failure;
 #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
 pub mod usage;
 #[path = "../../shared/vault_templates.rs"]

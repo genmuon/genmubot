@@ -2296,7 +2296,15 @@ async fn a_key_the_vendor_refuses_is_told_apart_from_other_failures() {
     assert!(ended(false, turned_away).await.starts_with("CLI exited"));
     let forbidden =
         r#"{"type":"error","message":"unexpected status 403 Forbidden: model not allowed"}"#;
-    assert!(ended(true, forbidden).await.starts_with("CLI exited"));
+    assert_eq!(
+        ended(true, forbidden).await,
+        crate::turn_failure::MODEL_ACCESS_DENIED
+    );
+    let forbidden_key = r#"{"type":"error","message":"HTTP 403: this API key has no permission to use that model"}"#;
+    assert_eq!(
+        ended(true, forbidden_key).await,
+        crate::turn_failure::MODEL_ACCESS_DENIED
+    );
     let spent =
         r#"{"type":"error","message":"unexpected status 401 Unauthorized: quota exceeded"}"#;
     assert_eq!(ended(true, spent).await, LIMITED);

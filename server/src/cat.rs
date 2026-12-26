@@ -1390,59 +1390,18 @@ fn mode_label(a: &App) -> &'static str {
 /// Maps a raw failure event payload into a fixed privacy-safe coarse category.
 /// Never echoes any substring of the raw error message, path, bot name, or prompt.
 fn failure_category(raw_data: &str) -> &'static str {
-    let parsed: Value = serde_json::from_str(raw_data).unwrap_or(Value::Null);
-    let msg = parsed["message"]
-        .as_str()
-        .or_else(|| parsed["error"].as_str())
-        .unwrap_or("");
-    match crate::turn_engine::failure_reason(msg) {
-        Some("limited") => return "额度不足",
-        Some(_) => return "网络超时",
-        None => {}
-    }
-    let msg = msg.to_ascii_lowercase();
-    if crate::has_http_status_indicator(&msg, "401")
-        || msg.contains("unauthorized")
-        || msg.contains("invalid api key")
-        || msg.contains("authentication")
-        || msg.contains("登录已失效")
-        || msg.contains("没登录")
-        || msg.contains("没有登录")
-        || msg.contains("未登录")
-        || msg.contains("api key")
-        || msg.contains("token expired")
-    {
-        "认证失效"
-    } else if crate::has_http_status_indicator(&msg, "429")
-        || msg.contains("quota")
-        || msg.contains("rate limit")
-        || msg.contains("billing")
-        || msg.contains("insufficient")
-        || msg.contains("额度")
-        || msg.contains("限流")
-        || msg.contains("余额不足")
-    {
-        "额度不足"
-    } else if msg.contains("not installed")
-        || msg.contains("not found")
-        || msg.contains("enoent")
-        || msg.contains("未安装")
-        || msg.contains("没装")
-    {
-        "未安装 CLI"
-    } else if msg.contains("timeout")
-        || msg.contains("timed out")
-        || msg.contains("network")
-        || msg.contains("connection")
-        || msg.contains("dns")
-        || msg.contains("eof")
-        || msg.contains("超时")
-        || msg.contains("网络")
-        || msg.contains("连接失败")
-    {
-        "网络超时"
-    } else {
-        "其他错误"
+    use crate::turn_failure::TurnFailure::{self, *};
+    let data = serde_json::from_str(raw_data).unwrap_or(Value::Null);
+    match TurnFailure::saved(&data) {
+        CliAuthExpired => "认证失效",
+        ApiKeyRefused => "检查 API Key",
+        CliMissing => "未安装 CLI",
+        RateLimited | Quota => "额度不足",
+        Upstream | Network => "网络超时",
+        NodeOffline => "执行节点不在线。",
+        PermissionDenied => "权限不足",
+        ModelUnavailable => "配置模型供应商",
+        Other => "其他错误",
     }
 }
 
