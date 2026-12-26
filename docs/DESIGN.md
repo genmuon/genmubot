@@ -183,7 +183,8 @@ The glass opacity setting moves the frost with the milk (`liquid::opacity`): bel
 both thin, so what is behind comes into focus, and above it the milk closes over the lens until
 the sheet is all that shows. Changing the milk alone only made the glass lighter or darker. The
 dimming behind a dialog is fixed, and the appearance page does not blur what is behind it, so a
-change there is seen on the window itself.
+change there is seen on the window itself. Glass shows what is inside the window, never the
+desktop behind it: the window is opaque.
 
 Primary keys use `theme::primary_fill`, a step deeper than the accent in light and lighter in
 dark.
