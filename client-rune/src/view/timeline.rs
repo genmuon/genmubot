@@ -3,6 +3,13 @@ use super::*;
 use crate::composition::{MessageReply, ReplyFrom};
 
 pub(crate) mod approvals;
+mod reuse;
+
+#[cfg(any(test, feature = "fixtures"))]
+pub(crate) fn report_fixture(s: &mut State, entry: i64) {
+    open_tools(s, entry, None);
+    reuse::open(s);
+}
 
 /// A reply at its widest: about 41 CJK characters, or 90 Latin ones, to a line.
 pub(super) const REPLY_WIDTH: f32 = 640.0;
@@ -542,6 +549,7 @@ fn highlight_search_match(node: El, k: &Kit) -> El {
 }
 
 pub(super) struct TimelineIndex {
+    previous_reports: std::collections::HashMap<usize, usize>,
     task_host: std::collections::HashMap<String, (usize, bool)>,
     task_changes: std::collections::HashMap<String, usize>,
     task_changes_host: std::collections::HashMap<String, usize>,
@@ -609,6 +617,11 @@ impl TimelineIndexKey {
             (message["reported"] == true).hash(&mut hash);
             match role {
                 Some("assistant" | "plan") => {
+                    if let Some(id) = message["routine_id"].as_str() {
+                        id.hash(&mut hash);
+                        message["task_status"].as_str().hash(&mut hash);
+                        message["thread"].as_str().hash(&mut hash);
+                    }
                     message["task_id"].as_str().hash(&mut hash);
                     message["speaker"].as_str().hash(&mut hash);
                     (message["notice"] == true).hash(&mut hash);
@@ -876,6 +889,11 @@ impl TimelineIndex {
         let selected_bot = selected_bot_index(s);
         let unread_divider_row = unread_divider_row_in(s, &visible_rows);
         Self {
+            previous_reports: super::report::previous(
+                &s.messages,
+                &visible_rows,
+                &task_changes_host,
+            ),
             task_host,
             task_changes,
             task_changes_host,
@@ -1326,7 +1344,20 @@ pub(super) fn message_row_indexed(
     }
     let cat_actions =
         !user && role == "assistant" && speaker.or(bot).is_some_and(|b| b["special"] == "cat");
-    if user {
+    let comparison = idx
+        .previous_reports
+        .get(&i)
+        .filter(|_| !hit && highlighted_part.is_none() && !big)
+        .and_then(|&before| super::report::chat(s, k, &s.messages[before], m));
+    let mut summary = false;
+    if let Some((header, compact)) = comparison {
+        content = content.child(header);
+        summary = compact;
+    }
+    if summary {
+        // The comparison replaces only the prose. Keep files, receipts and actions below.
+        content = content.w(332.0).max_w_full().shrink();
+    } else if user {
         if m["mode"] == "plan" {
             content = content.child(
                 super::badge::badge(tr("方案模式"), super::badge::Tone::Iris, k)
@@ -2838,6 +2869,12 @@ pub(super) fn tools_menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
             .icon(&icons::BOOKMARK)
             .disabled(off);
     }
+    if reuse::source(s, message).is_some() {
+        list = list
+            .item("message-routine", tr("设为定时任务"), reuse::open)
+            .icon(&super::panels::icons::CALENDAR_CLOCK)
+            .disabled(off);
+    }
     if let Some(task_id) = forkable_task(s, message, &menu.scope.conversation.bot) {
         let fork_off = off || s.handoff_in_flight.is_some();
         list = list
@@ -3252,7 +3289,8 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
             connect_card(s, k, action, service, &mut body, &mut footer);
         } else if pending {
             let questions = questions.cloned().unwrap_or_default();
-            let instant = questions.len() == 1 && questions[0]["multiple"] != true;
+            let reviewing = super::sidebar::review::includes(s, &id, &payload_hash);
+            let instant = !reviewing && questions.len() == 1 && questions[0]["multiple"] != true;
             // Several questions come one at a time, like Codex: answer one, the next takes its place.
             let count = questions.len();
             let step_key = format!("step-{id}-{payload_hash}");
@@ -3517,7 +3555,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                 let submit_id = id.clone();
                 let hash = payload_hash.clone();
                 footer.push(
-                    crate::theme::Button::new(tr("发送"))
+                    crate::theme::Button::new(tr(if reviewing { "确认" } else { "发送" }))
                         .variant(rune_kit::ButtonVariant::Submit)
                         .disabled(!ready || !s.ready || s.busy)
                         .on_press(move |s: &mut State| {

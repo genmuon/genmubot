@@ -1125,6 +1125,15 @@ impl MutationJob {
                 let scope = scope.clone();
                 Self::thread_handoff(action, scope, apply_thread_fork)
             }
+            action if state.is_some_and(|s| crate::view::sidebar::review::deciding(s, &action)) => {
+                let (id, hash) = crate::view::sidebar::review::decision(&action).unwrap();
+                let (id, hash) = (id.to_owned(), hash.to_owned());
+                Self::mutate_apply(action, move |receipt| {
+                    UiApply::new(move |s, tx| {
+                        crate::view::sidebar::review::ack(s, tx, session, &id, &hash, &receipt)
+                    })
+                })
+            }
             action @ Action::BatchActions { .. } => {
                 Self::base(MutationSlot::Blocking, WorkerRefresh::WAITING, move |ctx| {
                     ctx.run_mutate(action).map(|_| UiApply::noop())
@@ -3151,6 +3160,12 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             tx.wake_after(due - now);
         }
     }
+    if state
+        .review_done_until
+        .is_some_and(|until| until <= Instant::now())
+    {
+        state.review_done_until = None;
+    }
     if let Some((at, failed)) = state.waiting_retry
         && state.ready
     {
@@ -4868,6 +4883,9 @@ fn apply_session_reset(state: &mut State) -> bool {
     state.bots_loaded = false;
     state.busy = false;
     state.waiting_batch_confirm = None;
+    state.review = None;
+    state.review_done_until = None;
+    state.repair = None;
     state.pending_computer_moves.clear();
     state.cleared_attempt_bots.clear();
     state.running = false;
@@ -5096,6 +5114,7 @@ fn apply_snapshot(
     // The Bot list's approval cards follow the counts the rows show.
     if !has_waiting {
         state.waiting.clear();
+        state.review = None;
         state.waiting_batch_confirm = None;
         state.waiting_retry = None;
     } else if counts_changed || (changed && state.waiting_retry.is_none()) {
@@ -5809,6 +5828,7 @@ pub(crate) fn apply_prepared_chat(
             .map(|task| json!({ "id": loc.entry_id, "task_id": task }))
     });
     crate::view::sync_side_reads(state);
+    crate::view::sidebar::review::land(state, tx);
     changed | search::after_chat(state, search_entry.as_slice(), tx)
 }
 
@@ -5987,6 +6007,7 @@ pub fn apply_panel(state: &mut State, path: String, value: Result<Value, String>
             state.waiting_batch_confirm = None;
         }
         state.waiting = next;
+        crate::view::sidebar::review::reconcile(state);
         state.waiting_retry = None;
         return true;
     }
@@ -7132,6 +7153,9 @@ fn reset_business_state(state: &mut State) {
     state.boot = Value::Null;
     state.bots.clear();
     state.waiting.clear();
+    state.review = None;
+    state.review_done_until = None;
+    state.repair = None;
     state.waiting_batch_confirm = None;
     state.waiting_retry = None;
     state.groups.clear();

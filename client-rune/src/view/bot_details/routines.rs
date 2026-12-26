@@ -566,15 +566,24 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                             },
                         ),
                     );
-                let record = col()
+                let mut record = col()
                     .key(format!("{prefix}-run-{rid}-{index}"))
                     .w_full()
                     .gap(3.0)
                     .child(header_row)
                     .children(
                         run_error.map(|err| copy(err.to_owned(), k).color(crate::theme::danger(k))),
-                    )
-                    .children(reply.map(|text_body| copy(text_body, k)));
+                    );
+                if let Some((diff, compact)) =
+                    super::super::report::history(s, k, prefix, run, &runs[index + 1..])
+                {
+                    record = record.child(diff);
+                    if !compact && let Some(source) = run.str_nonempty("report_text") {
+                        record = record.child(super::super::markdown::said(s, source, k));
+                    }
+                } else {
+                    record = record.children(reply.map(|text_body| copy(text_body, k)));
+                }
                 runs_body = runs_body.child(record);
             }
         } else if !s.ready {

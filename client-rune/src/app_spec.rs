@@ -282,6 +282,10 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
                 s.developer = true;
             }),
             ("chat-side-turns", fixtures::chat_side_turns),
+            ("report-from-reply", |s| fixtures::report(s, true)),
+            ("report-changes", |s| fixtures::report(s, false)),
+            ("review-queue", fixtures::review_queue),
+            ("repair-return", fixtures::repair_return),
             ("chat-side-profile", |s| {
                 fixtures::chat_side(s, Tab::Profile)
             }),

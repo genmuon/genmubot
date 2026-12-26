@@ -16,6 +16,7 @@ pub fn init(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS routines(id TEXT PRIMARY KEY,bot_id TEXT NOT NULL REFERENCES bots(id),name TEXT NOT NULL,schedule TEXT NOT NULL,prompt TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 1,next_run_at INTEGER NOT NULL,last_run_at INTEGER,created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),quiet INTEGER NOT NULL DEFAULT 0,failure_count INTEGER NOT NULL DEFAULT 0,last_error TEXT);
 CREATE INDEX IF NOT EXISTS routines_due ON routines(enabled,next_run_at);
 CREATE TABLE IF NOT EXISTS routine_watch(routine_id TEXT PRIMARY KEY,path TEXT NOT NULL,pending TEXT);
+CREATE TABLE IF NOT EXISTS routine_reports(routine_id TEXT PRIMARY KEY REFERENCES routines(id) ON DELETE CASCADE,sources TEXT NOT NULL,layout TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS routine_threads(routine_id TEXT PRIMARY KEY REFERENCES routines(id) ON DELETE CASCADE,thread_id TEXT NOT NULL REFERENCES bot_threads(id));")?;
     Ok(())
 }
@@ -35,10 +36,16 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "quiet": r.get::<_, bool>(8)?,
         "failure_count": r.get::<_, i64>(9)?,
         "last_error": r.get::<_, Option<String>>(10)?,
-        "watch": r.get::<_, Option<String>>(11)?
+        "watch": r.get::<_, Option<String>>(11)?,
+        "report": r.get::<_, Option<String>>(12)?.map(|sources| {
+            r.get::<_, String>(13).map(|layout| json!({"sources":sources,"layout":layout}))
+        }).transpose()?
     }))
 }
-const COLUMNS: &str = "r.id,r.bot_id,r.name,r.schedule,r.prompt,r.enabled,r.next_run_at,r.last_run_at,r.quiet,r.failure_count,r.last_error,(SELECT path FROM routine_watch w WHERE w.routine_id=r.id)";
+const COLUMNS: &str = "r.id,r.bot_id,r.name,r.schedule,r.prompt,r.enabled,r.next_run_at,r.last_run_at,r.quiet,r.failure_count,r.last_error,
+    (SELECT path FROM routine_watch WHERE routine_id=r.id),
+    (SELECT sources FROM routine_reports WHERE routine_id=r.id),
+    (SELECT layout FROM routine_reports WHERE routine_id=r.id)";
 
 /// A routine that watches the space instead of the clock waits here until something changes
 /// (`scheduler::notice`). Its own table, so older releases still open the data.
@@ -90,7 +97,7 @@ pub fn all(_a: &App, c: &Connection) -> rusqlite::Result<Value> {
     let mut failing_count = 0usize;
     let mut paused_count = 0usize;
     let rows = q.query_map([rooms::PROVIDER], |r| {
-        Ok((row(r)?, r.get::<_, String>(12)?))
+        Ok((row(r)?, r.get::<_, String>(14)?))
     })?;
     for entry in rows {
         let (mut item, bot_name) = entry?;
@@ -405,7 +412,35 @@ pub async fn all_route(State(a): State<App>, headers: HeaderMap) -> ApiResult {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Report {
+    sources: String,
+    layout: String,
+}
+
+impl Report {
+    fn save(&self, c: &Connection, id: &str) -> Result<(), ApiError> {
+        if self.sources.len() + self.layout.len() > 2048 {
+            return Err(bad("任务内容太长，缩短后再试"));
+        }
+        if [&self.sources, &self.layout]
+            .iter()
+            .any(|value| crate::chat_secrets::contains(value.as_bytes()))
+        {
+            return Err(bad(crate::chat_secrets::REJECTED));
+        }
+        c.execute(
+            "INSERT INTO routine_reports(routine_id,sources,layout) VALUES(?1,?2,?3)
+             ON CONFLICT(routine_id) DO UPDATE SET sources=excluded.sources,layout=excluded.layout",
+            params![id, self.sources.trim(), self.layout.trim()],
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateRoutine {
+    report: Option<Report>,
     bot_id: String,
     name: String,
     #[serde(default)]
@@ -457,6 +492,13 @@ pub async fn create_route(
     }
     validate_name(&req.name)?;
     validate_prompt(&req.prompt)?;
+    if req.report.is_some()
+        && [&req.name, &req.prompt]
+            .iter()
+            .any(|value| crate::chat_secrets::contains(value.as_bytes()))
+    {
+        return Err(bad(crate::chat_secrets::REJECTED));
+    }
     let now = crate::time_util::now();
     const ONE: &str = "定时规则、单次时间和监听路径必须且只能填写一项";
     let trigger =
@@ -497,6 +539,9 @@ pub async fn create_route(
             )?,
         };
         let id = made["id"].as_str().unwrap();
+        if let Some(report) = req.report {
+            report.save(&tx, id)?;
+        }
         if req.now {
             a.require_admission()?;
             let routine = get(&tx, id)?;
@@ -548,6 +593,7 @@ fn authorized_routine(
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Change {
+    report: Option<Report>,
     #[serde(default)]
     enabled: Option<bool>,
     #[serde(default)]
@@ -581,6 +627,17 @@ pub async fn set_enabled(
     )?;
     let c = a.db.lock().unwrap();
     let (routine, bot) = authorized_routine(&a, &c, &headers, &id, true)?;
+    if (routine["report"].is_object() || change.report.is_some())
+        && [
+            name.or(routine["name"].as_str()),
+            change.prompt.as_deref().or(routine["prompt"].as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| crate::chat_secrets::contains(value.as_bytes()))
+    {
+        return Err(bad(crate::chat_secrets::REJECTED));
+    }
     if special::is(&c, &bot)? {
         return Err(bad("特殊 Bot 不能设置定时任务"));
     }
@@ -589,6 +646,9 @@ pub async fn set_enabled(
     }
     let tx = c.unchecked_transaction()?;
     let mut retitled = false;
+    if let Some(report) = change.report {
+        report.save(&tx, &id)?;
+    }
     if let Some(trimmed) = name {
         tx.execute(
             "UPDATE routines SET name=?2 WHERE id=?1",
@@ -751,6 +811,20 @@ pub async fn retry_now(
     Ok(Json(json!({"started": true, "routine": updated})))
 }
 
+/// The short preview loses row boundaries. Only pass a complete, simple report
+/// through for comparison, never the hidden part of a link, plan or card.
+fn comparable_reply(text: &str) -> Option<&str> {
+    (text.len() <= REPLY_SHOWN
+        && text.contains('\n')
+        && !text.contains("](")
+        && !text.contains("~~~")
+        && !text.contains("```")
+        && !text.contains(['<', '>'])
+        && bot_config::strip_cat_actions(text) == text
+        && genmubot_widget::reply::readable(text) == text)
+        .then_some(text)
+}
+
 pub async fn runs(State(a): State<App>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
     let c = a.read_db();
     let (_, bot_id) = authorized_routine(&a, &c, &headers, &id, false)?;
@@ -831,6 +905,8 @@ pub async fn runs(State(a): State<App>, headers: HeaderMap, Path(id): Path<Strin
         } else {
             None
         };
+        let visible = reply.as_deref().filter(|_| !silent);
+        let plain = visible.map(bot_config::plain_reply);
         runs.push(json!({
             "task_id": task,
             "thread": thread,
@@ -839,9 +915,8 @@ pub async fn runs(State(a): State<App>, headers: HeaderMap, Path(id): Path<Strin
             "finished_at": finished_at,
             "duration_ms": duration_ms,
             "error": error,
-            "reply":reply
-                .filter(|_| !silent)
-                .map(|text| bot_workbench::clip(&bot_config::plain_reply(&text), REPLY_SHOWN)),
+            "report_text":visible.filter(|_|status=="completed").and_then(comparable_reply),
+            "reply":plain.map(|text| bot_workbench::clip(&text, REPLY_SHOWN)),
         }));
     }
     Ok(Json(json!({"runs":runs})))

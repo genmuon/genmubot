@@ -35,6 +35,15 @@ pub fn turn_plan_mode(c: &rusqlite::Connection, task_id: &str) -> bool {
     message_flag(c, task_id, "json_extract(payload, '$.mode') = 'plan'")
 }
 
+/// Read-only reports use the same execution constraints as planning, but produce a result.
+pub(crate) fn plan_instruction(c: &rusqlite::Connection, task_id: &str) -> &'static str {
+    if message_flag(c, task_id, "origin IN ('routine','quiet')") {
+        "<plan_mode>\n本轮只读。使用本期的最新数据，按指定来源和版式生成独立完整的报告。按本次运行时间重新确定相对日期。只提供结果或草稿，不做计划，不发送、不写入、不复用之前的操作授权。来源不可用时明确标出缺失，不能沿用旧数值。保留稳定的分段和字段名，方便与上期对照。\n</plan_mode>\n\n"
+    } else {
+        PLAN_MODE_PROMPT
+    }
+}
+
 /// Whether `task_id` is an in-place context compaction turn (`origin = 'compact'`).
 pub fn turn_compact_mode(c: &rusqlite::Connection, task_id: &str) -> bool {
     message_flag(c, task_id, "origin = 'compact'")

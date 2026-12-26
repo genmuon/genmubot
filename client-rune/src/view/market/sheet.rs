@@ -95,6 +95,7 @@ pub(crate) fn visited(s: &mut State) {
 }
 
 pub(crate) fn leave(s: &mut State) {
+    crate::view::notice::repair::clear(s, crate::view::notice::repair::Page::Connector);
     connections::leave_page(s);
     s.edits.remove(SHARED_SKILL_DELETE);
     s.edits.remove(TEAM_TEMPLATE_DELETE);

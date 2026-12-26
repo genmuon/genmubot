@@ -85,7 +85,14 @@ enum OriginalTrigger {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct ReportForm {
+    pub sources: TextEdit,
+    pub layout: TextEdit,
+}
+
+#[derive(Clone, Debug)]
 pub struct RoutineForm {
+    pub(crate) report: Option<ReportForm>,
     pub editing_id: Option<String>,
     pub return_to_bot: Option<String>,
     original_trigger: Option<OriginalTrigger>,
@@ -118,6 +125,7 @@ impl RoutineForm {
             .format("%Y-%m-%d")
             .to_string();
         Self {
+            report: None,
             editing_id: None,
             return_to_bot: None,
             original_trigger: None,
@@ -141,6 +149,13 @@ impl RoutineForm {
         form.editing_id = routine["id"].as_str().map(str::to_owned);
         form.name = TextEdit::new(routine["name"].as_str().unwrap_or(""));
         form.prompt = TextEdit::new(routine["prompt"].as_str().unwrap_or(""));
+        let report = &routine["report"];
+        if report.is_object() {
+            form.report = Some(ReportForm {
+                sources: TextEdit::new(report["sources"].as_str().unwrap_or("")),
+                layout: TextEdit::new(report["layout"].as_str().unwrap_or("")),
+            });
+        }
         form.quiet = routine["quiet"] == true;
 
         if let Some(watch) = routine["watch"]
@@ -366,6 +381,20 @@ impl RoutineForm {
                 "quiet": self.quiet,
             })
         };
+        if let Some(report) = &self.report {
+            let sources = report.sources.text.trim();
+            let layout = report.layout.text.trim();
+            if sources.len() + layout.len() > 2048 {
+                return Err(t_server("任务内容太长，缩短后再试"));
+            }
+            if [sources, layout, prompt, name]
+                .into_iter()
+                .any(crate::composition::protected_chat_text)
+            {
+                return Err(crate::composition::protected_chat_notice());
+            }
+            body["report"] = json!({"sources":sources,"layout":layout});
+        }
         if !self.trigger_unchanged() {
             match self.build_schedule()? {
                 ScheduleSpec::Cron(cron) => body["schedule"] = cron.into(),
@@ -460,7 +489,7 @@ pub(crate) fn eligible_bots(s: &State) -> Vec<&Value> {
 }
 
 fn build_body_for(s: &State, form: &RoutineForm) -> Result<Value, String> {
-    if !form.bot_locked
+    if (!form.bot_locked || form.report.is_some())
         && !eligible_bots(s)
             .iter()
             .any(|bot| bot["id"].as_str() == Some(form.bot_id.as_str()))
@@ -470,8 +499,14 @@ fn build_body_for(s: &State, form: &RoutineForm) -> Result<Value, String> {
     form.build_body()
 }
 
-fn dismiss_bot_picker(s: &mut State) {
-    if super::super::select_open(s, BOT_PICKER_KEY) {
+fn picker_open(s: &State) -> bool {
+    [BOT_PICKER_KEY, MODE, WEEKDAY]
+        .iter()
+        .any(|key| super::super::select_open(s, key))
+}
+
+fn dismiss_pickers(s: &mut State) {
+    if picker_open(s) {
         s.edits.remove(super::super::SELECT_OPEN);
     }
 }
@@ -487,7 +522,7 @@ fn return_to_bot_settings(s: &mut State, bot_id: &str) {
 
 /// Called by the controller when a routine create/update completes, right before clearing the form.
 pub(crate) fn close_bot_picker(s: &mut State) {
-    dismiss_bot_picker(s);
+    dismiss_pickers(s);
     if s.panel.as_deref() == Some(PAGE)
         && let Some(bot_id) = s
             .routines
@@ -500,14 +535,14 @@ pub(crate) fn close_bot_picker(s: &mut State) {
 }
 
 pub(crate) fn open(s: &mut State) {
-    dismiss_bot_picker(s);
+    dismiss_pickers(s);
     s.routines.form = None;
     s.routines.confirm_delete = None;
     super::open(s, PAGE, Some(PATH));
 }
 
 pub(crate) fn open_create(s: &mut State, bot_id: Option<&str>) {
-    dismiss_bot_picker(s);
+    dismiss_pickers(s);
     let return_to_bot = (s.panel.as_deref() == Some("bot-settings"))
         .then(|| {
             bot_id
@@ -552,7 +587,7 @@ pub(crate) fn open_create(s: &mut State, bot_id: Option<&str>) {
 }
 
 pub(crate) fn open_edit(s: &mut State, routine: &Value) {
-    dismiss_bot_picker(s);
+    dismiss_pickers(s);
     let return_to_bot = (s.panel.as_deref() == Some("bot-settings"))
         .then(|| {
             routine["bot_id"]
@@ -572,10 +607,15 @@ pub(crate) fn open_edit(s: &mut State, routine: &Value) {
 }
 
 pub(crate) fn close_form(s: &mut State) {
-    dismiss_bot_picker(s);
-    let return_to = s.routines.form.take().and_then(|f| f.return_to_bot);
+    dismiss_pickers(s);
+    let form = s.routines.form.take();
     s.error = None;
-    if let Some(bot_id) = return_to {
+    if form
+        .as_ref()
+        .is_some_and(|f| f.report.is_some() && f.editing_id.is_none())
+    {
+        super::close(s);
+    } else if let Some(bot_id) = form.and_then(|f| f.return_to_bot) {
         return_to_bot_settings(s, &bot_id);
     }
 }
@@ -596,8 +636,8 @@ pub(crate) fn step_back(s: &mut State) -> bool {
     if s.routines.confirm_delete.take().is_some() {
         return true;
     }
-    if super::super::select_open(s, BOT_PICKER_KEY) {
-        dismiss_bot_picker(s);
+    if picker_open(s) {
+        dismiss_pickers(s);
         return true;
     }
     if s.routines.form.is_some() {
@@ -608,13 +648,13 @@ pub(crate) fn step_back(s: &mut State) -> bool {
 }
 
 pub(crate) fn close(s: &mut State) {
-    dismiss_bot_picker(s);
+    dismiss_pickers(s);
     s.routines.form = None;
     s.routines.confirm_delete = None;
 }
 
 pub(crate) fn reset(s: &mut State) {
-    dismiss_bot_picker(s);
+    dismiss_pickers(s);
     s.routines.form = None;
     s.routines.confirm_delete = None;
     s.routines.runs.clear();
@@ -762,6 +802,13 @@ pub(crate) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
     {
         let _ = bot_picker(s, k, form, Some((view, &mut layer)));
     }
+    if let Some(form) = &s.routines.form {
+        for key in [MODE, WEEKDAY] {
+            if super::super::select_open(s, key) {
+                let _ = schedule_field(s, k, form, key, Some(&mut layer));
+            }
+        }
+    }
     layer
 }
 
@@ -793,11 +840,7 @@ fn matches_filter(routine: &Value, filter: Filter) -> bool {
     }
 }
 
-pub(super) fn page(s: &State, k: &Kit) -> El {
-    if let Some(form) = &s.routines.form {
-        return builder_view(s, k, form);
-    }
-
+pub(super) fn list(s: &State, k: &Kit) -> El {
     let mut body = col().key("routines-panel").w_full().gap(10.0);
     let Some(data) = s.panel_cache.get(PATH) else {
         if s.error.is_none() {
@@ -1003,6 +1046,80 @@ fn bot_picker(
     )
 }
 
+const MODE: &str = "routines-form-mode";
+const WEEKDAY: &str = "routines-form-day";
+const MODES: [(&str, &str, ScheduleMode); 7] = [
+    ("daily", "每天", ScheduleMode::Daily),
+    ("workdays", "工作日", ScheduleMode::Workdays),
+    ("weekly", "每周", ScheduleMode::Weekly),
+    ("hourly", "每小时", ScheduleMode::Hourly),
+    ("once", "一次性", ScheduleMode::Once),
+    ("watch", "资料变更", ScheduleMode::Watch),
+    ("custom", "自定义", ScheduleMode::Custom),
+];
+const DAYS: [&str; 7] = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+
+fn schedule_field(
+    s: &State,
+    k: &Kit,
+    form: &RoutineForm,
+    key: &'static str,
+    layer: Option<&mut Vec<El>>,
+) -> El {
+    let (label, options, current) = if key == WEEKDAY {
+        (
+            tr("星期"),
+            DAYS.map(tr),
+            (usize::from(form.weekday) + 6) % 7,
+        )
+    } else {
+        (
+            tr("执行计划"),
+            MODES.map(|(_, label, _)| tr(label)),
+            MODES
+                .iter()
+                .position(|(_, _, m)| *m == form.mode)
+                .unwrap_or(0),
+        )
+    };
+    let trigger = format!("{key}-trigger");
+    let open = super::super::select_open(s, key);
+    let disabled = !s.ready || s.busy;
+    if let Some(layer) = layer {
+        if open && !disabled {
+            let width = rune::memo::layout(&trigger).map_or(160.0, |r| r[2]);
+            layer.extend(super::super::select_menu(
+                s,
+                k,
+                key,
+                &label,
+                &options,
+                Some(current),
+                width,
+                move |s, index, _| {
+                    if let Some(form) = s.routines.form.as_mut() {
+                        if key == WEEKDAY {
+                            form.weekday = ((index + 1) % 7) as u8;
+                        } else {
+                            form.mode = MODES[index].2;
+                        }
+                    }
+                },
+            ));
+        }
+        return el();
+    }
+    super::super::select_field(
+        k,
+        &trigger,
+        &label,
+        &options[current],
+        open,
+        disabled,
+        move |s| super::super::toggle_select(s, key),
+    )
+}
+
 fn form_mut(s: &mut State) -> &mut RoutineForm {
     s.routines
         .form
@@ -1014,12 +1131,15 @@ pub(super) fn form_title(s: &State) -> Option<&'static str> {
     let form = s.routines.form.as_ref()?;
     Some(if form.editing_id.is_some() {
         "编辑定时任务"
+    } else if form.report.is_some() {
+        "设为定时任务"
     } else {
         "新建定时任务"
     })
 }
 
-fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
+pub(super) fn builder(s: &State, k: &Kit) -> Option<(El, El)> {
+    let form = s.routines.form.as_ref()?;
     let locked = !s.ready || s.busy;
     let editing = form.editing_id.is_some();
 
@@ -1053,7 +1173,10 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
                         .color(k.c.text_base)
                         .min_w(0.0)
                         .truncate(),
-                ),
+                )
+                .children(form.report.as_ref().map(|_| {
+                    super::super::badge::badge(tr("只读"), super::super::badge::Tone::Plain, k)
+                })),
         )
     } else {
         named("所属 Bot", bot_picker(s, k, form, None))
@@ -1091,21 +1214,16 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
         |f| &mut f.name,
     );
 
-    let mut mode_strip = tabs::choices(k, "routines-mode-tabs", "执行计划");
-    for (id, label, mode) in [
-        ("daily", "每天", ScheduleMode::Daily),
-        ("workdays", "工作日", ScheduleMode::Workdays),
-        ("weekly", "每周", ScheduleMode::Weekly),
-        ("hourly", "每小时", ScheduleMode::Hourly),
-        ("once", "一次性", ScheduleMode::Once),
-        ("watch", "资料变更", ScheduleMode::Watch),
-        ("custom", "自定义", ScheduleMode::Custom),
-    ] {
-        mode_strip = mode_strip.child(mode_tab(k, id, label, mode, form.mode, locked));
-    }
-    let mode_strip = row()
-        .w_full()
-        .child(mode_strip.shrink().min_w(0.0).scroll_x());
+    let narrow = (1.0..=760.0).contains(&super::super::island_dock::window_width(s));
+    let mode_strip = if form.report.is_some() || narrow || super::super::quota::PHONE {
+        schedule_field(s, k, form, MODE, None)
+    } else {
+        let mut strip = tabs::choices(k, "routines-mode-tabs", "执行计划");
+        for (id, label, mode) in MODES {
+            strip = strip.child(mode_tab(k, id, label, mode, form.mode, locked));
+        }
+        row().w_full().child(strip.shrink().min_w(0.0).scroll_x())
+    };
 
     let time_input = || {
         form_input(
@@ -1118,34 +1236,7 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
     let schedule_inputs = match form.mode {
         ScheduleMode::Daily | ScheduleMode::Workdays => vec![time_input()],
         ScheduleMode::Weekly => {
-            const DAYS: [(u8, &str); 7] = [
-                (1, "周一"),
-                (2, "周二"),
-                (3, "周三"),
-                (4, "周四"),
-                (5, "周五"),
-                (6, "周六"),
-                (0, "周日"),
-            ];
-            let mut weekdays = tabs::choices(k, "routines-weekdays", "星期");
-            for (day, label) in DAYS {
-                weekdays = weekdays.child(tabs::choice_on(
-                    k,
-                    "routines-weekdays",
-                    &format!("routines-weekday-{day}"),
-                    &tr(label),
-                    form.weekday % 7 == day,
-                    locked,
-                    move |s| {
-                        if let Some(form) = s.routines.form.as_mut() {
-                            form.weekday = day;
-                        }
-                    },
-                ));
-            }
-            let weekdays = row()
-                .w_full()
-                .child(weekdays.shrink().min_w(0.0).scroll_x());
+            let weekdays = schedule_field(s, k, form, WEEKDAY, None);
             vec![named("星期", weekdays), time_input()]
         }
         // The line under the plan says when.
@@ -1307,7 +1398,25 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
     let plan = col().gap(6.0).child(mode_strip).child(preview_el);
     let mut rows = vec![bot_section, name_field, named("执行计划", plan)];
     rows.extend(schedule_inputs);
-    rows.extend([prompt_field, quiet_row]);
+    rows.push(prompt_field);
+    if let Some(report) = &form.report {
+        rows.push(form_input(
+            "来源",
+            (
+                &report.sources,
+                "来源",
+                tr("按任务内容"),
+                "routines-form-sources",
+            ),
+            |f| &mut f.report.as_mut().unwrap().sources,
+        ));
+        rows.push(form_input(
+            "版式",
+            (&report.layout, "版式", tr("段落"), "routines-form-layout"),
+            |f| &mut f.report.as_mut().unwrap().layout,
+        ));
+    }
+    rows.push(quiet_row);
     let footer = col()
         .w_full()
         .gap(6.0)
@@ -1316,17 +1425,13 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
         }))
         .child(buttons);
 
-    col()
-        .key("routines-builder")
-        .w_full()
-        .gap(12.0)
-        .child(
-            crate::theme::card(k)
-                .px(10.0)
-                .py(6.0)
-                .child(super::super::divided(k, rows).gap(super::FORM_GAP)),
-        )
-        .child(footer)
+    let body = col().key("routines-builder").w_full().gap(12.0).child(
+        crate::theme::card(k)
+            .px(10.0)
+            .py(6.0)
+            .child(super::super::divided(k, rows).gap(super::FORM_GAP)),
+    );
+    Some((body, footer))
 }
 
 fn mode_tab(
@@ -1450,6 +1555,32 @@ mod tests {
             }),
         );
         s
+    }
+
+    #[test]
+    fn stacked_report_fields_keep_the_primary_action_on_screen() {
+        for size in [(320., 568.), (360., 780.), (390., 500.)] {
+            let mut s = State::default();
+            crate::fixtures::report(&mut s, true);
+            let mut rt = Runtime::new(s, crate::fixtures::window, size, Env::new(false, 1.));
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            for key in ["routines-form-cancel", "routines-form-submit"] {
+                let (x, y) = rt.find(key).unwrap();
+                assert!(
+                    x > 0. && x < size.0 && y > 0. && y < size.1,
+                    "{key} at {x},{y}"
+                );
+            }
+            tap(&mut rt, "routines-form-submit");
+            assert!(
+                rt.state
+                    .actions
+                    .iter()
+                    .any(|a| matches!(a, Action::Routine { .. }))
+            );
+        }
     }
 
     #[test]

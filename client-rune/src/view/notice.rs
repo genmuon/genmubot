@@ -8,6 +8,8 @@ use crate::model::State;
 use crate::theme::{font, tr};
 use serde_json::Value;
 
+pub(crate) mod repair;
+
 thread_local! {
     static ASK_CAT: Cell<bool> = const { Cell::new(true) };
 }
@@ -193,12 +195,16 @@ pub(super) fn recovery_button(
             return None;
         }
         let app = (github || personal).then_some("github");
+        let back = repair::capture(s, task, repair::Target::Connector { team, app });
         return Some(super::compact_off(
             format!("open-connector-error-{task}"),
             tr("重新连接"),
             k,
             disabled,
-            move |s| connections::reconnect(s, team, app),
+            move |s| {
+                connections::reconnect(s, team, app);
+                s.repair = back.clone();
+            },
         ));
     }
     let setup = provider_action(message);
@@ -243,6 +249,7 @@ pub(super) fn recovery_button(
             && (permission || s.can_move_bot(bot))
         {
             let id = id.to_owned();
+            let back = repair::capture(s, task, repair::Target::Access);
             return Some(super::compact_off(
                 key,
                 tr("权限和连接"),
@@ -256,6 +263,7 @@ pub(super) fn recovery_button(
                             && super::bot_details::showing(s)
                         {
                             super::bot_details::select_tab(s, super::bot_details::Tab::Access);
+                            s.repair = back.clone();
                         }
                     }
                 },
@@ -390,8 +398,21 @@ pub(super) fn recovery_button(
             .find(|(id, ..)| *id == node)
             .map_or_else(|| tr("执行节点"), |(_, name, _)| name.to_owned())
     });
+    let task = task.to_owned();
     let setup = super::compact_off(key, label, k, disabled, move |s| {
         open_bot_providers(s, Some((&id, &run)));
+        s.repair = repair::capture(
+            s,
+            &task,
+            repair::Target::Provider {
+                computer: s.providers_computer.clone(),
+                source: s
+                    .edits
+                    .get("providers-open")
+                    .map(|edit| edit.text.clone())
+                    .unwrap_or_default(),
+            },
+        );
     });
     Some(if let Some(name) = device {
         row()

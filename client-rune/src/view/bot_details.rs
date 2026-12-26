@@ -291,6 +291,7 @@ pub(super) fn step_back_panel(s: &mut State) -> bool {
 }
 
 pub(super) fn close_panel(s: &mut State) {
+    super::notice::repair::clear(s, super::notice::repair::Page::Access);
     s.bot_details.renaming = false;
     s.bot_details.rename_pending = None;
     s.bot_details.avatar_editing = false;
@@ -664,7 +665,12 @@ fn body(s: &State, k: &Kit, bot: &Value, tab: Tab) -> El {
     }
     content.child(match tab {
         Tab::Profile => profile(s, k, bot),
-        Tab::Access => access::view(s, k, bot),
+        Tab::Access => super::notice::repair::with_bar(
+            s,
+            k,
+            super::notice::repair::Page::Access,
+            access::view(s, k, bot),
+        ),
         Tab::Channels => {
             if channels::supported(bot) {
                 channels::section(s, k, bot)

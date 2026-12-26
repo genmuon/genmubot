@@ -403,6 +403,25 @@ fn syncing_a_provider_respects_an_isolated_primarys_supported_presets() {
 }
 
 #[test]
+fn switching_computers_keeps_the_way_back_but_not_the_draft_or_retry() {
+    for size in [(390., 844.), (1180., 800.)] {
+        let mut s = State::default();
+        fixtures::repair_return(&mut s);
+        s.put("/computers", json!({"computers":[{"id":"primary","name":"Main"},{"id":"studio","name":"Studio","online":true}]}));
+        s.ed("vendor-key-test", "fixture");
+        let mut rt = runtime(s, size);
+        assert!(rt.find("repair-retry").is_some());
+        pick_computer(&mut rt, "studio");
+        assert!(rt.read("/providers?computer=studio"));
+        assert!(!rt.state.edits.contains_key("vendor-key-test"));
+        assert!(rt.no("repair-retry"));
+        rt.tap_key("repair-return");
+        assert!(rt.state.panel.is_none() && rt.state.repair.is_none());
+        assert!(!rt.state.actions.iter().any(Action::is_mutation));
+    }
+}
+
+#[test]
 fn the_computer_select_reports_work_connections_even_without_a_computer_helper() {
     let mut s = provider_state();
     s.put("/computers", json!({"computers":[{"id":"mac","name":"Primary"},{"id":"studio","name":"Studio","online":false,"work_online":true},{"id":"laptop","name":"Laptop","online":true,"work_online":false},{"id":"legacy","name":"Legacy","online":true}]}));
