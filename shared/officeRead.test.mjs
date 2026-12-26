@@ -558,11 +558,12 @@ async function within(limit, run) {
     globalThis.Uint8Array = Real;
   }
 }
-/** A compound file with one stream, kept among the short ones, behind any number of root entries. */
-function shortStream(name, content, { roots = 1, length = content.length } = {}) {
+/** A compound file whose streams, all of one content, are short ones, behind any number of root entries. */
+function shortStream(names, content, { roots = 1, length = content.length } = {}) {
   const size = 512;
   const pool = Math.ceil(content.length / size);
-  const directory = Math.ceil((roots + 1) / 4);
+  names = [names].flat();
+  const directory = Math.ceil((roots + names.length) / 4);
   const file = Buffer.alloc((3 + pool + directory) * size);
   const chain = (at, first, count) => {
     for (let index = 0; index < count; index++) file.writeUInt32LE(index + 1 < count ? first + index + 1 : 0xfffffffe, at + index * 4);
@@ -577,9 +578,9 @@ function shortStream(name, content, { roots = 1, length = content.length } = {})
   chain(size + 8 + pool * 4, 2 + pool, directory);
   chain(size * 2, 0, Math.ceil(content.length / 64));
   Buffer.from(content).copy(file, size * 3);
-  for (let index = 0; index <= roots; index++) {
+  for (let index = 0; index < roots + names.length; index++) {
     const at = (3 + pool) * size + index * 128;
-    const [title, kind, bytes] = index < roots ? ["Root Entry", 5, content.length] : [name, 2, length];
+    const [title, kind, bytes] = index < roots ? ["Root Entry", 5, content.length] : [names[index - roots], 2, length];
     file.write(title, at, "utf16le");
     file.writeUInt16LE(title.length * 2 + 2, at + 64);
     file[at + 66] = kind;
@@ -605,6 +606,50 @@ test("an old workbook takes no more room than its file holds", async () => {
   const [first, second] = await readOldSheets(shortStream("Workbook", book));
   assert.deepEqual([first.name, second.name], ["数据", "Two"]);
   assert.equal(second.rows, first.rows);
+});
+
+test("an old document or deck that names the same bytes over and over is refused", async () => {
+  const word = (pieces, letters, looks = 0) => {
+    const file = Buffer.alloc(8192);
+    file.write("again\r", 0);
+    file.writeUInt32LE(pieces * letters, 0x4c);
+    // Where the looks are filed: every entry names the file's first page.
+    file.writeUInt32LE(looks && 0x1800, 0xfa);
+    file.writeUInt32LE(looks && looks * 8 + 4, 0xfe);
+    // Every piece is the file's first letters, a byte each.
+    const list = 0x200;
+    file.writeUInt32LE(list, 0x1a2);
+    file[list] = 2;
+    file.writeUInt32LE(pieces * 12 + 4, list + 1);
+    for (let piece = 0; piece <= pieces; piece++) file.writeUInt32LE(piece * letters, list + 5 + piece * 4);
+    for (let piece = 0; piece < pieces; piece++) file.writeUInt32LE(0x40000000, list + 5 + (pieces + 1) * 4 + piece * 8 + 2);
+    return readOldWord(shortStream(["WordDocument", "0Table"], file));
+  };
+  // Word keeps copied text once, so a few pieces may share it.
+  assert.deepEqual((await word(3, 6)).map((block) => words(block.runs)), ["again", "again", "again"]);
+  await assert.rejects(word(400, 8192), /Not a Word document/);
+  await assert.rejects(word(1, 6, 200), /Not a Word document/);
+
+  const deck = (times) => {
+    const text = "word ".repeat(800);
+    const file = Buffer.alloc(8192);
+    const record = (at, head, kind, length) => {
+      file.writeUInt16LE(head, at);
+      file.writeUInt16LE(kind, at + 2);
+      file.writeUInt32LE(length, at + 4);
+      return at + 8;
+    };
+    // The last save, and where it says the document (1) and its slide (2) lie.
+    const slide = 0x70 + times * 12;
+    for (const [at, value] of [[16, 0x20], [0x34, 0x40], [0x38, 1], [0x48, (2 << 20) | 1], [0x4c, 0x60], [0x50, slide]]) file.writeUInt32LE(value, at);
+    record(0x40, 0, 0x1772, 12);
+    record(record(0x60, 15, 0x3e8, 8 + times * 12), 15, 0xff0, times * 12);
+    for (let index = 0; index < times; index++) file.writeUInt32LE(2, record(0x70 + index * 12, 0, 0x3f3, 4));
+    file.write(text, record(record(slide, 15, 0x3ee, 8 + text.length), 0, 0xfa8, text.length));
+    return readOldSlides(shortStream(["PowerPoint Document", "Current User"], file));
+  };
+  assert.equal(words((await deck(1))[0][0].runs), "word ".repeat(800));
+  await assert.rejects(deck(300), /Not a PowerPoint 97 file/);
 });
 
 test("a zip unpacks to a limit, and a picture only once", async () => {
