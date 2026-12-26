@@ -2038,7 +2038,12 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
         total_count,
     } = selection;
     let mailbox_path = Resource::Mailboxes(id.clone()).path();
-    let mut header_end = row().gap(8.0).center_y().min_w(0.0).flex_wrap();
+    let mut header_end = row()
+        .gap(8.0)
+        .center_y()
+        .justify_end()
+        .min_w(0.0)
+        .flex_wrap();
     let show_count = total_count > 0 && !loading && !failed;
     if show_count {
         let count_label = genmubot_client_core::i18n::t(

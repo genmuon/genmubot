@@ -1865,14 +1865,14 @@ pub fn select_menu(
 }
 
 /// Whether the list hung under `{key}-trigger` is open: one is at a time.
-pub(crate) fn select_open(s: &State, key: &str) -> bool {
+pub fn select_open(s: &State, key: &str) -> bool {
     s.edits
         .get(SELECT_OPEN)
         .is_some_and(|edit| edit.text == key)
 }
 
 /// Opens the list under `{key}-trigger`, or closes it when it is the open one.
-pub(crate) fn toggle_select(s: &mut State, key: &str) {
+pub fn toggle_select(s: &mut State, key: &str) {
     if select_open(s, key) {
         s.edits.remove(SELECT_OPEN);
     } else {

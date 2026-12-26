@@ -214,18 +214,28 @@ pub(in crate::view) fn inset_list(k: &Kit, rows: Vec<El>) -> El {
 
 /// A heading and its optional action share the surface and dividers of the rows they name.
 pub fn section(k: &Kit, title: &str, action: Option<El>, rows: impl IntoIterator<Item = El>) -> El {
+    let title = tr(title);
+    let face = crate::theme::font(k, 13.0, 600.0);
+    // Give flex wrapping the translated title's actual width before it places the actions.
+    let width = if action.is_some() {
+        rune::text::measure(&title, &[], face, None).0.ceil()
+    } else {
+        0.0
+    };
     let head = settings_line()
         .py(3.0)
         .gaps(4.0, 8.0)
         .flex_wrap()
         .justify_end()
         .child(
-            text(tr(title))
+            text(title)
                 .role("heading")
-                .font(crate::theme::font(k, 13.0, 600.0))
+                .font(face)
                 .color(k.c.text_base)
                 .min_w(0.0)
                 .grow(1.0)
+                .flex_basis(width)
+                .shrink()
                 .wrap_anywhere(),
         )
         .children(action.map(El::shrink));
