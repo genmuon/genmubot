@@ -439,12 +439,14 @@ pub fn clear_node_edits(s: &mut State) {
 }
 
 fn clear_provider_form(s: &mut State) {
+    s.providers_order.take();
     close_more_menu(s);
     // Draft keys and confirmations belong to the computer where the form was opened.
     s.edits.retain(|key, _| !node_edit(key));
 }
 
 pub(crate) fn clear_session_edits(s: &mut State) {
+    s.providers_order.take();
     s.edits.retain(|key, _| {
         !node_edit(key) || key == "providers-open" || key.starts_with("vendor-name-")
     });
@@ -555,12 +557,28 @@ fn listing(s: &State, k: &Kit, mobile: bool) -> El {
     }
     let mut sections = col().key("providers-list").w_full().gap(18.0);
     if !clis.is_empty() {
+        // Rank once on entry. A sign-in check must not move a row under the pointer.
         let mut ordered: Vec<_> = clis.iter().collect();
-        ordered.sort_by_key(|p| {
-            let installed = p["installed"] == true;
-            let configured = p["signed_in"] == true || p["account"].is_string();
-            (!installed, !configured)
-        });
+        if let Some(order) = s.providers_order.get() {
+            ordered.sort_by_key(|p| {
+                order
+                    .iter()
+                    .position(|id| p["id"] == *id)
+                    .unwrap_or(usize::MAX)
+            });
+        } else {
+            ordered.sort_by_key(|p| {
+                let installed = p["installed"] == true;
+                let configured = p["signed_in"] == true || p["account"].is_string();
+                (!installed, !configured)
+            });
+            s.providers_order.get_or_init(|| {
+                ordered
+                    .iter()
+                    .filter_map(|p| p["id"].as_str().map(str::to_owned))
+                    .collect()
+            });
+        }
         let mut cli_rows = Vec::with_capacity(ordered.len());
         for provider in ordered {
             let id = provider["id"].as_str().unwrap_or("");

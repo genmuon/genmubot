@@ -7237,6 +7237,7 @@ fn reset_business_state(state: &mut State) {
     state.panel_cache.clear();
     state.replies.recent_read = None;
     state.providers_computer = None;
+    state.providers_order.take();
     state.providers_computers_checked = None;
     state.settings_pending = false;
     state.usage_edge_computer = None;

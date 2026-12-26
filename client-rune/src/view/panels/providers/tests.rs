@@ -101,6 +101,35 @@ fn has_text(rt: &rune::Runtime<State>, needle: &str) -> bool {
 }
 
 #[test]
+fn a_login_result_cannot_move_a_cli_under_the_pointer() {
+    for width in [480.0, 1180.0] {
+        let mut s = State {
+            ready: true,
+            fixture: true,
+            panel: Some("providers".into()),
+            ..State::default()
+        };
+        s.panel_cache.insert(
+            "/providers".into(),
+            json!({"providers": [
+                {"id":"codex","name":"Codex","enabled":true,"checking":true},
+                {"id":"claude","name":"Claude Code","enabled":true,"checking":true}
+            ]}),
+        );
+        let mut rt = render_providers_at(s, (width, 800.0));
+        let before = rt.find("provider-toggle-codex").unwrap();
+        update_providers(&mut rt, |s| {
+            s.panel_cache.get_mut("/providers").unwrap()["providers"][1] = json!({
+                "id":"claude","name":"Claude Code","enabled":true,"installed":true,"signed_in":true
+            });
+        });
+        assert_eq!(rt.find("provider-toggle-codex"), Some(before));
+        update_providers(&mut rt, clear_node_edits);
+        assert_eq!(rt.find("provider-toggle-claude"), Some(before));
+    }
+}
+
+#[test]
 fn cards_carry_no_guidance_lines_and_zero_cli_vendors_never_ask_to_install_a_cli() {
     let mut s = State {
         ready: true,
