@@ -5095,11 +5095,11 @@ fn save_preferences(
             changes.remove("colourTheme");
         }
         // Primaries up to 1.0.22 refuse `bottomGap`, and the whole save with it. As `bottom`, 72
-        // is read as the room of the former bar, so only that gap keeps its own name.
+        // is read as the room of the former bar, so that gap goes a hair smaller.
         if let Some(panel) = changes.get_mut("dockPanel").and_then(Value::as_object_mut)
-            && panel.get("bottomGap").is_some_and(|gap| gap != 72.0)
             && let Some(gap) = panel.remove("bottomGap")
         {
+            let gap = if gap == 72.0 { json!(71.99) } else { gap };
             panel.insert("bottom".into(), gap);
         }
     }

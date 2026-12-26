@@ -121,7 +121,7 @@ fn valid(key: &str, value: &Value) -> bool {
             let side = |key: &&str| number(&value[*key], 0.0, 1_000_000.0);
             panel.len() == 4
                 && ["left", "right", "top"].iter().all(side)
-                // Apps since 1.0.13 may name the gap below the panel `bottomGap`.
+                // Apps from 1.0.13 to 1.0.22 name the gap below the panel `bottomGap`.
                 && ["bottom", "bottomGap"].iter().any(side)
                 && value["right"].as_f64() > value["left"].as_f64()
         }),
