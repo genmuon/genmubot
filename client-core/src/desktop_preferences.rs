@@ -13,7 +13,6 @@ const WORKBENCH_PREFERENCE_KEYS: &[&str] = &[
     "glassMode",
     "colourTheme",
     "glassTint",
-    "clearSidebar",
     "fontSize",
     "uiSize",
     "composerHeight",
@@ -180,7 +179,7 @@ mod tests {
 
     #[test]
     fn composer_height_is_a_primary_layout_delta_including_reset_to_default() {
-        assert_eq!(WORKBENCH_PREFERENCE_KEYS.len(), 23);
+        assert_eq!(WORKBENCH_PREFERENCE_KEYS.len(), 22);
         assert_eq!(
             workbench_preferences(&json!({"composerHeight":240,"drafts":{}})),
             json!({"composerHeight":240})
