@@ -16,6 +16,9 @@ use genmubot_client_core::{collab, i18n, live::Link, Api, Server, State};
 use serde_json::{json, Value};
 use std::sync::Mutex;
 
+// The language header test changes the process locale. Keep it stable across error comparisons.
+static LANGUAGE: Mutex<()> = Mutex::new(());
+
 struct Owner {
     server: Arc<Server>,
     home: tempfile::TempDir,
@@ -284,6 +287,7 @@ fn extended_deadline_reads_and_patches_use_the_same_owned_csrf_transport() {
 
 #[test]
 fn csrf_language_and_manual_retry_id_share_the_single_transport() {
+    let _language = LANGUAGE.lock().unwrap();
     i18n::set_language("ja");
     let listener = listener();
     let port = listener.local_addr().unwrap().port();
@@ -373,6 +377,7 @@ fn a_dropped_mutation_response_is_not_replayed() {
 
 #[test]
 fn a_change_whose_answer_a_gateway_lost_may_have_been_made() {
+    let _language = LANGUAGE.lock().unwrap();
     let told = |status: &str, change: bool| {
         let listener = listener();
         let port = listener.local_addr().unwrap().port();
