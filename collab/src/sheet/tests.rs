@@ -1742,6 +1742,24 @@ fn rules_and_page_breaks_follow_the_rows_and_what_cannot_is_refused() {
 }
 
 #[test]
+fn a_link_to_a_web_page_about_comments_is_no_comment() {
+    let cells = data(&[("A2", "<v>1</v>")]);
+    let sheet = format!("{cells}<hyperlinks><hyperlink ref=\"A2\" r:id=\"rId1\"/></hyperlinks>");
+    let book = |target: &str| {
+        let rels = format!("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"x\" Target={target}/></Relationships>");
+        let more = [("xl/worksheets/_rels/sheet1.xml.rels", &rels[..])];
+        sheets(&[("S", &sheet)], "", &more)
+    };
+    let row = moving("S", true, 0, 1, true);
+    let web = book("\"https://example.com/r/excel/comments/1\" TargetMode=\"External\"");
+    let saved = change("x.xlsx", &web, &row).unwrap();
+    let text = part(&saved, "xl/worksheets/sheet1.xml");
+    assert!(text.contains("<hyperlink ref=\"A3\""), "{text}");
+    let own = book("\"../comments1.xml\"");
+    assert!(change("x.xlsx", &own, &row).is_err());
+}
+
+#[test]
 fn a_column_keeps_its_style_through_a_width_and_gives_it_to_new_cells() {
     let cells = format!(
         "<cols><col min=\"1\" max=\"3\" width=\"9\" style=\"1\" outlineLevel=\"1\"/></cols>{}",

@@ -151,10 +151,12 @@ pub fn resolve_target(base_dir: &str, target: &str) -> String {
 }
 
 /// Parses an OOXML `.rels` XML payload into `Id -> resolved_target` entries relative to `base_dir`.
+/// An address outside the file, such as a web link's, is no part of it and is left out.
 pub fn parse_rels(xml: &str, base_dir: &str) -> HashMap<String, String> {
     with_xml_lenient(xml, |root| {
         root.descendants()
             .filter(|n| n.tag_name().name() == "Relationship")
+            .filter(|n| n.attribute("TargetMode") != Some("External"))
             .filter_map(|n| {
                 let id = n
                     .attributes()
