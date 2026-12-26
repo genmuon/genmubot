@@ -443,11 +443,13 @@ fn may_signal(group: i32) -> bool {
     group > 1 && group != unsafe { libc::getpgrp() }
 }
 #[cfg(unix)]
-fn signal_group(group: i32, signal: i32) {
-    if may_signal(group) {
-        // SAFETY: kill takes no pointers, and the group was checked above.
-        unsafe { libc::kill(-group, signal) };
+fn signal_group(group: i32, signal: i32) -> bool {
+    if !may_signal(group) {
+        return false;
     }
+    // SAFETY: kill takes no pointers, and the group was checked above.
+    (unsafe { libc::kill(-group, signal) } == 0)
+        || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 /// Every process this user may look at, as pid -> (parent, group).
 #[cfg(target_os = "macos")]
@@ -503,19 +505,20 @@ fn process_table() -> std::collections::HashMap<i32, (i32, i32)> {
 // Known limit: a process whose parent already exited belongs to nobody here and lives on, as does
 // everything outside the group when a sandbox hides the process list.
 #[cfg(unix)]
-fn kill_tree(leader: i32) {
-    if !may_signal(leader) {
-        return;
-    }
+fn kill_tree(leader: i32, processes: impl Fn() -> std::collections::HashMap<i32, (i32, i32)>) {
     let mut groups = vec![leader];
     let mut stopped = 0;
     // Stopped first, they cannot start another command between the look and the kill.
     while stopped < groups.len() {
         for group in &groups[stopped..] {
-            signal_group(*group, libc::SIGSTOP);
+            // A normal wait often reaped the last member. A reaped leader alone
+            // is not sufficient: its group may still have live descendants.
+            if !signal_group(*group, libc::SIGSTOP) && stopped == 0 {
+                return;
+            }
         }
         stopped = groups.len();
-        let table = process_table();
+        let table = processes();
         while let Some((_, group)) = table.values().find(|(parent, group)| {
             !groups.contains(group)
                 && may_signal(*group)
@@ -545,7 +548,7 @@ impl ProcessGroupGuard {
     }
     /// Also what its descendants run in groups of their own.
     pub(crate) fn terminate_tree(&mut self) {
-        kill_tree(self.leader());
+        kill_tree(self.leader(), process_table);
     }
     pub fn disarm(&mut self) {
         self.0 = None;

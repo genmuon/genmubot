@@ -492,7 +492,7 @@ fn gemini_session_resume_supports_unified_and_legacy_disk_formats() {
         {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"result": "[package]"}}}]},
         {"role": "model", "parts": [{"text": "Done reading."}]}
     ]);
-    std::fs::write(dir.path().join("legacy.json"), legacy.to_string()).unwrap();
+    std::fs::write(dir.path().join("legacy.json"), format!(" \n\t{legacy}")).unwrap();
     let loaded = load_turn_session(Some(dir.path()), "legacy").unwrap();
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].user, "Read Cargo.toml");

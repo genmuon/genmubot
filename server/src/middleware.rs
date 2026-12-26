@@ -110,13 +110,13 @@ pub fn extract_if_none_match(headers: &axum::http::HeaderMap) -> Option<String> 
 }
 
 pub fn compute_weak_etag(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
+    use ring::digest::{digest, SHA256};
     use std::fmt::Write as _;
 
-    let digest = Sha256::digest(bytes);
+    let digest = digest(&SHA256, bytes);
     let mut etag = String::with_capacity(3 + 32 + 1);
     etag.push_str("W/\"");
-    for byte in &digest[..16] {
+    for byte in &digest.as_ref()[..16] {
         let _ = write!(&mut etag, "{byte:02x}");
     }
     etag.push('"');

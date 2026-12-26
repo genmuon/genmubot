@@ -1321,10 +1321,11 @@ struct TurnBaselineRow {
 }
 
 fn take_turn_baseline(c: &Connection, task_id: &str) -> rusqlite::Result<Option<TurnBaselineRow>> {
-    let baseline = c
+    c.prepare_cached(
+            "DELETE FROM turn_memory_baselines WHERE task_id=?1
+             RETURNING memory_hash, memory_text, skills_json, owner_gen, agents_hash, agents_owner_gen, bot_gen",
+        )?
         .query_row(
-            "SELECT memory_hash, memory_text, skills_json, owner_gen, agents_hash, agents_owner_gen, bot_gen
-             FROM turn_memory_baselines WHERE task_id=?1",
             [task_id],
             |r| {
                 Ok(TurnBaselineRow {
@@ -1338,12 +1339,7 @@ fn take_turn_baseline(c: &Connection, task_id: &str) -> rusqlite::Result<Option<
                 })
             },
         )
-        .optional()?;
-    c.execute(
-        "DELETE FROM turn_memory_baselines WHERE task_id=?1",
-        [task_id],
-    )?;
-    Ok(baseline)
+        .optional()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1496,17 +1492,34 @@ pub async fn capture_turn_baseline_async(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn persist_turn_receipt(
-    c: &Connection,
-    bot: &str,
-    thread: &str,
-    task_id: &str,
-    baseline: Option<TurnBaselineRow>,
+/// File observations only. The baseline is consumed exactly once, in the terminal transaction.
+pub(crate) struct TurnReceipt<'a> {
+    bot: &'a str,
+    thread: &'a str,
+    task_id: &'a str,
+    private: bool,
     now_memory_hash: Option<String>,
     now_agents_hash: Option<String>,
     after_skills: Option<BTreeMap<String, String>>,
+}
+
+pub(crate) fn persist_turn_receipt(
+    c: &Connection,
+    receipt: TurnReceipt<'_>,
 ) -> rusqlite::Result<()> {
+    let TurnReceipt {
+        bot,
+        thread,
+        task_id,
+        private,
+        now_memory_hash,
+        now_agents_hash,
+        after_skills,
+    } = receipt;
+    let baseline = take_turn_baseline(c, task_id)?;
+    if private {
+        return Ok(());
+    }
     let session = if thread.is_empty() {
         bot.to_owned()
     } else {
@@ -1603,41 +1616,43 @@ fn persist_turn_receipt(
     Ok(())
 }
 
-/// Compares post-turn state against the baseline captured before the turn off the database lock,
-/// snapshotting bot memory edits, updating this session's seen hash only when this turn modified
-/// the file, and persisting a receipt when memory, shared memory, or skills changed.
-pub async fn record_turn_receipt_async(
+/// Resolve paths under a read guard and scan without holding any database connection.
+pub(crate) async fn scan_turn_receipt<'a>(
     a: &App,
-    bot: &str,
-    thread: &str,
-    task_id: &str,
-) -> rusqlite::Result<()> {
-    let (baseline, memory_path, agents_path, skills_root, strict) = {
-        let c = a.db.lock().unwrap();
+    bot: &'a str,
+    thread: &'a str,
+    task_id: &'a str,
+) -> rusqlite::Result<Option<TurnReceipt<'a>>> {
+    let private = is_private_team_thread(a, thread);
+    let (memory_path, agents_path, skills_root) = {
+        let c = a.read_db();
         if special::is(&c, bot)? {
-            return Ok(());
+            return Ok(None);
         }
-        let baseline = take_turn_baseline(&c, task_id)?;
-        if is_private_team_thread(a, thread) {
-            return Ok(());
+        if private
+            || !c
+                .prepare_cached("SELECT 1 FROM turn_memory_baselines WHERE task_id=?1")?
+                .exists([task_id])?
+        {
+            return Ok(Some(TurnReceipt {
+                bot,
+                thread,
+                task_id,
+                private,
+                now_memory_hash: None,
+                now_agents_hash: None,
+                after_skills: None,
+            }));
         }
-        let memory_path = baseline
-            .as_ref()
-            .and_then(|_| file(&c, bot, "MEMORY.md").ok());
-        let agents_path = baseline
-            .as_ref()
-            .and_then(|_| file(&c, bot, "AGENTS.md").ok());
-        let skills_root = if baseline.is_some() {
+        (
+            file(&c, bot, "MEMORY.md").ok(),
+            file(&c, bot, "AGENTS.md").ok(),
             file(&c, bot, "skills")
                 .ok()
-                .and_then(|p| p.parent().map(FsPath::to_path_buf))
-        } else {
-            None
-        };
-        let strict = a.hooks.policy().member(a).is_some();
-        (baseline, memory_path, agents_path, skills_root, strict)
+                .and_then(|p| p.parent().map(FsPath::to_path_buf)),
+        )
     };
-
+    let strict = a.hooks.policy().member(a).is_some();
     let (now_memory_hash, now_agents_hash, after_skills) = tokio::task::spawn_blocking(move || {
         let now_memory_hash = memory_path.map(|p| hash_text(&read(&p)));
         let now_agents_hash = agents_path.map(|p| hash_text(&read(&p)));
@@ -1648,17 +1663,31 @@ pub async fn record_turn_receipt_async(
     .await
     .unwrap_or((None, None, None));
 
-    let c = a.db.lock().unwrap();
-    persist_turn_receipt(
-        &c,
+    Ok(Some(TurnReceipt {
         bot,
         thread,
         task_id,
-        baseline,
+        private,
         now_memory_hash,
         now_agents_hash,
         after_skills,
-    )
+    }))
+}
+
+/// Collect a receipt outside normal task settlement, with the same atomic baseline update.
+pub async fn record_turn_receipt_async(
+    a: &App,
+    bot: &str,
+    thread: &str,
+    task_id: &str,
+) -> rusqlite::Result<()> {
+    if let Some(receipt) = scan_turn_receipt(a, bot, thread, task_id).await? {
+        let c = a.db();
+        let tx = c.unchecked_transaction()?;
+        persist_turn_receipt(&tx, receipt)?;
+        tx.commit()?;
+    }
+    Ok(())
 }
 
 /// Batch-loads turn memory receipts for the requested task IDs in a single query.

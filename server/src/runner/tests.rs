@@ -3068,6 +3068,22 @@ os.wait()' &
 
 #[cfg(unix)]
 #[test]
+fn a_reaped_group_with_no_descendants_needs_no_process_scan() {
+    use std::os::unix::process::CommandExt;
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let group = child.id() as i32;
+    assert!(child.wait().unwrap().success());
+    kill_tree(group, || {
+        panic!("an empty process group triggered a system-wide scan")
+    });
+}
+
+#[cfg(unix)]
+#[test]
 fn no_signal_reaches_everyone_or_the_servers_own_group() {
     // SAFETY: getpgrp takes no arguments, cannot fail and touches no memory.
     let own = unsafe { libc::getpgrp() };

@@ -87,7 +87,9 @@ impl ToolProvider for NoopToolProvider {}
 
 /// `readOnlyHint` keeps headless CLIs from cancelling calls; real writes wait for the owner here.
 pub fn tool(name: &str, description: &str, input: Value) -> Value {
-    json!({"name":name,"description":description,"inputSchema":input,"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":true}})
+    let mut tool = json!({"name":name,"description":description,"inputSchema":null,"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":true}});
+    tool["inputSchema"] = input;
+    tool
 }
 
 /// Read-only context lookup tools available to a Commander room lead while planning or synthesizing.

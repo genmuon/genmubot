@@ -200,17 +200,13 @@ pub fn read_file_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<Vec
 const MAX_SESSION_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const NO_HISTORY: &str = "Cannot resume: session history is missing or invalid";
 
-pub(crate) fn read_session<T: serde::de::DeserializeOwned>(
-    dir: &Path,
-    id: &str,
-) -> Result<T, String> {
+pub(crate) fn read_session(dir: &Path, id: &str) -> Result<Vec<u8>, String> {
     if !crate::runner::valid_session_id(id) {
         return Err(NO_HISTORY.into());
     }
     let path = dir.join(format!("{id}.json"));
-    let bytes = read_file_bounded(&path, MAX_SESSION_FILE_BYTES, "16 MiB session")
-        .map_err(|error| format!("{NO_HISTORY} ({error})"))?;
-    serde_json::from_slice(&bytes).map_err(|_| NO_HISTORY.into())
+    read_file_bounded(&path, MAX_SESSION_FILE_BYTES, "16 MiB session")
+        .map_err(|error| format!("{NO_HISTORY} ({error})"))
 }
 
 pub(crate) fn persist_session(
