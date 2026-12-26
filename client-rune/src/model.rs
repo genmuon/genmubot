@@ -3342,20 +3342,18 @@ impl State {
     /// The providers page's list. Another desktop's tab shows only that desktop's own: until it has
     /// answered, the primary's list with its live switches would be saved as that desktop's.
     pub fn providers_data(&self) -> &Value {
+        let page = self.providers_page();
         self.panel_cache
-            .get(&self.providers_page())
+            .get(&providers_preview_path(&page, 0))
+            .or_else(|| self.panel_cache.get(&page))
             .unwrap_or(&Value::Null)
     }
 
     /// The CLI sign-ins and upgrades the providers page shows: another desktop's come with its
     /// list, this one's with the bootstrap.
     pub fn cli_source(&self) -> &Value {
-        static NONE: Value = Value::Null;
         match &self.providers_computer {
-            Some(_) => self
-                .panel_cache
-                .get(&self.providers_page())
-                .unwrap_or(&NONE),
+            Some(_) => self.providers_data(),
             None => &self.boot,
         }
     }
@@ -4465,7 +4463,20 @@ pub fn providers_on(computer: Option<&str>) -> String {
     }
 }
 
-/// Whether `path` reads a primary or work-computer CLI providers page.
+pub(crate) fn providers_preview_path(path: &str, pending: usize) -> String {
+    let sep = if path.contains('?') { '&' } else { '?' };
+    format!("{path}{sep}preview={pending}")
+}
+
+pub(crate) fn providers_checking(value: &Value) -> usize {
+    value
+        .list("providers")
+        .iter()
+        .filter(|row| row["checking"] == true)
+        .count()
+}
+
+/// Whether the path reads a primary or work-computer CLI providers page.
 pub(crate) fn is_providers_read(path: &str) -> bool {
     path == "/providers" || path.starts_with("/providers?computer=")
 }

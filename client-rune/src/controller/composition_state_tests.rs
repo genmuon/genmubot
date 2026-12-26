@@ -539,7 +539,21 @@ fn a_sync_receipt_names_its_target_until_the_source_changes() {
         }))
     };
     let mut tx = Tx::default();
+    let saved_on = crate::model::providers_on(Some("studio"));
+    let preview = crate::model::providers_preview_path(&saved_on, 0);
+    state
+        .panel_cache
+        .insert(saved_on.clone(), json!({"vendors":[]}));
+    state
+        .panel_cache
+        .insert(preview.clone(), json!({"vendors":[]}));
+    state
+        .panel_cache
+        .insert("/providers".into(), json!({"company":true}));
     apply(&mut state, saved("sync-key", Some("studio")), &mut tx);
+    assert!(!state.panel_cache.contains_key(&saved_on));
+    assert!(!state.panel_cache.contains_key(&preview));
+    assert_eq!(state.panel_cache["/providers"]["company"], true);
     assert_eq!(state.edits["vendor-sync-done-openai"].text, "studio");
     apply(&mut state, saved("vendor-save", None), &mut tx);
     assert!(!state.edits.contains_key("vendor-sync-done-openai"));

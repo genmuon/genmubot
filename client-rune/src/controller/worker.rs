@@ -1604,23 +1604,9 @@ impl<'a> MutationContext<'a> {
                 };
                 *self.providers_watched = true;
                 self.cli_watch.started(&read_back, &value, Instant::now());
-                if matches!(
-                    operation.as_str(),
-                    "choices"
-                        | "login-key"
-                        | "logout"
-                        | "uninstall"
-                        | "vendor-save"
-                        | "vendor-delete"
-                        | "sync-key"
-                ) {
-                    self.emit(Event::Panel {
-                        value: mutation_api(self.api, session)
-                            .and_then(|client| client.get_slow(&read_back, 30)),
-                        path: read_back,
-                    });
-                    *self.refresh_providers = false;
-                } else {
+                // Refresh through the existing node watch. Never put another computer's
+                // CLI probe in the blocking mutation lane after a successful save.
+                if self.cli_watch.page == read_back {
                     *self.refresh_providers = true;
                 }
                 let another_installation =
@@ -1639,12 +1625,11 @@ impl<'a> MutationContext<'a> {
                 }))
             }
             Err(error) => {
-                if shared_choices || matches!(operation.as_str(), "logout" | "uninstall") {
-                    self.emit(Event::Panel {
-                        value: mutation_api(self.api, session)
-                            .and_then(|client| client.get_slow(&read_back, 30)),
-                        path: read_back,
-                    });
+                if self.cli_watch.page == read_back
+                    && (shared_choices || matches!(operation.as_str(), "logout" | "uninstall"))
+                {
+                    self.cli_watch.pending = None;
+                    *self.refresh_providers = true;
                 }
                 Err(error)
             }
@@ -4087,20 +4072,24 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         let Some(client) = self.api.as_ref().filter(|api| api.is_current()) else {
             return;
         };
-        if let Some(pending) = &self.cli_watch.pending {
-            let value = match pending.try_recv() {
+        while let Some(pending) = &self.cli_watch.pending {
+            let (partial, value) = match pending.try_recv() {
                 Ok(value) => value,
                 Err(mpsc::TryRecvError::Empty) => return,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    Err("后台读取没有完成。".to_owned().into())
+                    (false, Err("后台读取没有完成。".to_owned().into()))
                 }
             };
-            self.cli_watch.pending = None;
-            if !self.refresh_providers && self.cli_watch.observed(&value, Instant::now()) {
+            if !self.refresh_providers
+                && (partial || self.cli_watch.observed(&value, Instant::now()))
+            {
                 self.emit(Event::Panel {
                     path: self.cli_watch.page.clone(),
                     value: value.map_err(|error| error.said),
                 });
+            }
+            if !partial {
+                self.cli_watch.pending = None;
             }
         }
         if !self.refresh_providers && !self.cli_watch.due(Instant::now()) {
@@ -4109,12 +4098,35 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         // A slow work computer must not hold the chat worker or a cancellation behind it.
         let api = client.for_poll();
         let path = self.cli_watch.page.clone();
+        // Keep complete rows steady during periodic refreshes.
+        let preview = self.refresh_providers && !self.cli_watch.loaded;
         let wake = self.wake.clone();
         let (tx, rx) = mpsc::channel();
         self.cli_watch.pending = Some(rx);
         self.refresh_providers = false;
         std::thread::spawn(move || {
-            let _ = tx.send(api.get_slow_coded(&path, 30));
+            if preview {
+                let mut previous = 0;
+                loop {
+                    let url = crate::model::providers_preview_path(&path, previous);
+                    let value = api.get_slow_coded(&url, 30);
+                    let pending = value.as_ref().map_or(0, crate::model::providers_checking);
+                    if tx.send((pending > 0, value)).is_err() {
+                        return;
+                    }
+                    wake_worker(&wake);
+                    if pending == 0 || !api.is_current() {
+                        return;
+                    }
+                    // Only wait for progress while there are several unresolved CLIs.
+                    // A changed installation or an older node can also end the round.
+                    if pending == 1 || (previous > 0 && pending >= previous) {
+                        break;
+                    }
+                    previous = pending;
+                }
+            }
+            let _ = tx.send((false, api.get_slow_coded(&path, 30)));
             wake_worker(&wake);
         });
     }
@@ -4812,7 +4824,8 @@ fn array(value: Value, key: &str) -> Vec<Value> {
 /// reports a stage change only once. A timeout on either path must not lose the refresh.
 struct CliStatusWatch {
     page: String,
-    pending: Option<mpsc::Receiver<Coded>>,
+    pending: Option<mpsc::Receiver<(bool, Coded)>>,
+    loaded: bool,
     until: Option<Instant>,
     retry_at: Option<Instant>,
     retrying: bool,
@@ -4822,6 +4835,7 @@ impl Default for CliStatusWatch {
         Self {
             page: "/providers".into(),
             pending: None,
+            loaded: false,
             until: None,
             retry_at: None,
             retrying: false,
@@ -4847,6 +4861,7 @@ impl CliStatusWatch {
 
     fn clear(&mut self) {
         self.pending = None;
+        self.loaded = false;
         self.until = None;
         self.retry_at = None;
         self.retrying = false;
@@ -4858,6 +4873,7 @@ impl CliStatusWatch {
         }
         // A pre-mutation read must not put an old login prompt back on screen.
         self.pending = None;
+        self.loaded = false;
         self.retrying = false;
         if reply["sent"] == true || reply["job"].as_str().is_some_and(|id| !id.is_empty()) {
             self.until = Some(
@@ -4920,6 +4936,7 @@ impl CliStatusWatch {
             }
             _ => self.clear(),
         }
+        self.loaded = reply.is_ok();
         true
     }
 
@@ -6494,6 +6511,49 @@ mod etag_tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_partial_provider_page_finishes_on_the_same_node_without_another_click() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (_home, server, session, api) = ready_test_api(listener.local_addr().unwrap().port());
+        let path = "/providers?computer=studio";
+        let thread = std::thread::spawn(move || {
+            for (suffix, pending) in [("&preview=0", 2), ("&preview=2", 1), ("", 0)] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let request = BufReader::new(&socket).lines().next().unwrap().unwrap();
+                assert!(
+                    request.starts_with(&format!("GET /api{path}{suffix} ")),
+                    "{request}"
+                );
+                let body = json!({"providers":[{"id":"codex","checking": pending > 1},
+                    {"id":"claude","checking":pending > 0}]})
+                .to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        let (mut worker, events) = test_worker();
+        worker.backend = server.clone();
+        worker.api = Some(api);
+        worker.handle_read_panel(session, path.into());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for checking in [2, 1, 0] {
+            loop {
+                worker.poll_providers_refresh();
+                if let Ok(Event::Panel { path: page, value }) = events.try_recv() {
+                    assert_eq!(page, path);
+                    assert_eq!(crate::model::providers_checking(&value.unwrap()), checking);
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(worker.cli_watch.pending.is_none());
+        server.quit();
+        thread.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn idle_remote_code_confirmation_completes_without_a_chat_or_list_update() {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -6503,7 +6563,12 @@ mod etag_tests {
             for stage in ["signing_in", "gateway", "done"] {
                 let (mut socket, _) = listener.accept().unwrap();
                 let request = BufReader::new(&socket).lines().next().unwrap().unwrap();
-                assert!(request.starts_with("GET /api/providers?computer=studio "));
+                let target = if stage == "signing_in" {
+                    "GET /api/providers?computer=studio&preview=0 "
+                } else {
+                    "GET /api/providers?computer=studio "
+                };
+                assert!(request.starts_with(target), "{request}");
                 if stage == "gateway" {
                     write!(socket, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                     continue;

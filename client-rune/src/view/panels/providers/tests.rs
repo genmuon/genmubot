@@ -1,6 +1,17 @@
 use super::*;
 
 #[test]
+fn a_pending_provider_has_no_login_verdict_or_destructive_actions() {
+    let row = json!({"id":"codex","installed":true,"enabled":true,"checking":true});
+    assert!(!can_be_default(&row));
+    assert_eq!(cli_status(&row, None), tr("正在读取…"));
+    let actions = cli_management(&State::default(), &row, None);
+    assert!(!actions.can_logout && !actions.can_uninstall);
+    let job = json!({"stage":"signing_in"});
+    assert_eq!(cli_status(&row, Some(&job)), tr("等你登录"));
+}
+
+#[test]
 fn a_failed_turn_does_not_offer_an_unconfirmed_cli_as_the_default() {
     let row = json!({"id": "antigravity", "installed": true, "enabled": true, "signed_in": null, "login_unconfirmed": true});
     assert!(!can_be_default(&row));

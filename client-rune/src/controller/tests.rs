@@ -3493,6 +3493,27 @@ fn provider_loading_skips_only_the_visible_catalogue_prefetch() {
 }
 
 #[test]
+fn provider_preview_never_replaces_the_chat_catalogue_or_survives_a_node_switch() {
+    let (mut state, _receive, _events) = connected();
+    state.panel = Some("providers".into());
+    let path = "/providers?computer=studio";
+    state.providers_computer = Some("studio".to_string());
+    let preview = json!({"providers":[{"id":"codex","checking":true}],"vendors":[{"id":"api"}]});
+    assert!(apply_panel(&mut state, path.into(), Ok(preview.clone())));
+    assert_eq!(state.providers_data(), &preview);
+    assert!(!state.panel_cache.contains_key(path));
+    assert_eq!(state.cli_source(), &preview);
+    state.providers_computer = None;
+    assert!(!apply_panel(&mut state, path.into(), Ok(preview)));
+    assert!(state.providers_data().is_null());
+    state.providers_computer = Some("studio".to_string());
+    let ready = json!({"providers":[{"id":"codex","signed_in":true}]});
+    apply_panel(&mut state, path.into(), Ok(ready.clone()));
+    assert_eq!(state.providers_data(), &ready);
+    assert_eq!(state.panel_cache[path], ready);
+}
+
+#[test]
 fn active_provider_panel_refreshes_on_the_existing_snapshot_tick_without_clearing_forms() {
     let (mut state, _receive, _events) = connected();
     state.panel = Some("providers".into());

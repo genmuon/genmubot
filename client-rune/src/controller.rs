@@ -6053,6 +6053,21 @@ pub fn apply_panel(state: &mut State, path: String, value: Result<Value, String>
         && (page != Some("providers")
             || !path.starts_with("/providers")
             || path == state.providers_page());
+    if crate::model::is_providers_read(&path) {
+        // A partial settings reply cannot replace the model picker's last complete
+        // catalogue, invalidate a login form, or follow the user to another node.
+        let preview = crate::model::providers_preview_path(&path, 0);
+        match value {
+            Ok(partial) if crate::model::providers_checking(&partial) > 0 => {
+                if !active || page != Some("providers") {
+                    return false;
+                }
+                state.panel_cache.insert(preview, partial);
+                return true;
+            }
+            _ => state.panel_cache.remove(&preview),
+        };
+    }
     let mut default_apply = |state: &mut State, reply: Result<Value, String>| {
         apply_panel_default(state, &path, reply, active)
     };
@@ -6884,6 +6899,16 @@ pub(crate) fn apply_provider_saved_with_notice(
     ) {
         let settings = crate::model::providers_on(computer.as_deref());
         refresh_provider_catalogues(state, computer.as_deref(), &settings);
+        // Only the visible computer has a follow-up read. A later visit to a
+        // different target must not render its pre-save credentials or choices.
+        if state.providers_computer != computer
+            || crate::view::panels::active_page(state) != Some("providers")
+        {
+            state.panel_cache.remove(&settings);
+            state
+                .panel_cache
+                .remove(&crate::model::providers_preview_path(&settings, 0));
+        }
     }
     if operation == "sync-key" {
         state.edits.insert(
