@@ -48,22 +48,6 @@ fn ids(value: &Value, limit: usize) -> bool {
     })
 }
 
-fn repository(repo: &str) -> bool {
-    let Some((owner, name)) = repo.split_once('/') else {
-        return false;
-    };
-    repo.len() <= 140
-        && !owner.is_empty()
-        && !name.is_empty()
-        && !matches!(name, "." | "..")
-        && owner
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-}
-
 pub fn repository_selection(value: &Value) -> bool {
     let Some(repos) = value
         .as_array()
@@ -73,8 +57,9 @@ pub fn repository_selection(value: &Value) -> bool {
     };
     let mut seen = HashSet::new();
     repos.iter().all(|repo| {
-        repo.as_str()
-            .is_some_and(|repo| repository(repo) && seen.insert(repo.to_ascii_lowercase()))
+        repo.as_str().is_some_and(|repo| {
+            crate::bot_config::valid_repo(repo) && seen.insert(repo.to_ascii_lowercase())
+        })
     })
 }
 
