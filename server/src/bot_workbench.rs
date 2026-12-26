@@ -73,7 +73,7 @@ fn deltas(one: bool) -> String {
     };
     format!(
         "SELECT e.id FROM events e INDEXED BY events_task_cursor LEFT JOIN (
-             SELECT task_id, max(id) AS last FROM events INDEXED BY events_task_cursor
+             SELECT task_id, max(id) AS last FROM events INDEXED BY events_run_start
              WHERE task_id IN ({runs}) AND kind='fallback' GROUP BY task_id
          ) f ON f.task_id=e.task_id
          WHERE e.task_id IN ({runs}) AND e.id>coalesce(f.last,0)

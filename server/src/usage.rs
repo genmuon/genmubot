@@ -1318,7 +1318,7 @@ fn workbench_run_rows(
                 json_extract(r.data,'$.usage'), (
                     SELECT start.data FROM events start
                     WHERE start.task_id=r.task_id AND start.id<r.id
-                      AND start.kind IN ('running','fallback')
+                      AND (start.kind='running' OR start.kind='fallback')
                     ORDER BY start.id DESC LIMIT 1
                 ) {columns}
          FROM events r {joins}

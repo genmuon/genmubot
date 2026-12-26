@@ -16,7 +16,7 @@ CREATE INDEX IF NOT EXISTS events_kind_created ON events(kind,created_at)
     OR kind IN ('connector_action_started','connector_action_finished')
     OR (instr(data,'usage')>0 OR instr(data,'\u')>0);
 CREATE INDEX IF NOT EXISTS events_run_start ON events(task_id,id)
- WHERE kind IN ('running','fallback');";
+ WHERE kind='running' OR kind='fallback';";
 
 pub fn table_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
     conn.query_row(
@@ -360,7 +360,7 @@ mod tests {
             assert_eq!(
                 ids(
                     "events_run_start",
-                    "task_id='t' AND kind IN ('running','fallback')"
+                    "task_id='t' AND (kind='running' OR kind='fallback')"
                 ),
                 [1, 3]
             );

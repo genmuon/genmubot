@@ -2511,6 +2511,7 @@ fn a_completed_run_keeps_its_reply_and_drops_its_deltas() {
         .join("\n");
     assert!(
         plan.contains("SEARCH e USING INDEX events_task_cursor (task_id=?)")
+            && plan.contains("events_run_start")
             && !plan.contains("events_kind_created"),
         "{plan}"
     );
@@ -10183,76 +10184,49 @@ async fn an_answer_set_aside_keeps_its_question_but_no_approval_card() {
     assert_eq!(undecided(&a), (vec![], vec![json!(question)]));
 }
 
-#[tokio::test]
-async fn persist_output_coalesces_consecutive_stream_deltas_and_preserves_boundaries() {
-    let (a, _dir) = fixture();
-    let task_id = "t-coalesce";
+#[test]
+fn persist_output_coalesces_consecutive_stream_deltas_and_preserves_boundaries() {
+    let delta = |index, field: &str, text: &str| {
+        json!({"type":"stream_event","event":{"type":"content_block_delta","index":index,
+            "delta":{"type":format!("{field}_delta"),(field):text}}})
+    };
+    let start =
+        json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"m-1"}}});
+    let mut batch = vec![("output".to_owned(), start.clone())];
+    let mut expected = batch.clone();
+    for (index, field, n) in [(0, "thinking", 20), (0, "text", 25), (1, "text", 3)] {
+        let mut joined = String::new();
+        for i in 0..n {
+            let part = format!("{i}語 ");
+            batch.push(("output".into(), delta(index, field, &part)));
+            joined.push_str(&part);
+        }
+        expected.push(("output".into(), delta(index, field, &joined)));
+    }
+    for (n, kind) in [crate::runner::LINES, crate::runner::REMOTE_BATCH]
+        .into_iter()
+        .enumerate()
     {
-        let c = a.db();
-        c.execute(
-            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
-             VALUES(?1,'b','stream test','running',?1)",
-            [task_id],
-        )
-        .unwrap();
-    }
-    let mut batch = vec![(
-        "output".to_owned(),
-        json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"m-1"}}}),
-    )];
-    for idx in 0..20 {
         batch.push((
-            "output".to_owned(),
-            json!({
-                "type": "stream_event",
-                "event": {
-                    "type": "content_block_delta",
-                    "index": 0,
-                    "delta": {"type": "thinking_delta", "thinking": format!("th{idx} ")}
-                }
-            }),
+            kind.into(),
+            json!({"n":n,"stream":"output","events":[
+            ["output",delta(2,"text","hel")], ["output",delta(2,"text","lo")],
+            ["stderr",delta(2,"text","!")], ["output",delta(2,"text","world")]]}),
+        ));
+        expected.push((
+            kind.into(),
+            json!({"n":n,"stream":"output","events":[
+            ["output",delta(2,"text","hello")], ["stderr",delta(2,"text","!")],
+            ["output",delta(2,"text","world")]]}),
         ));
     }
-    for idx in 0..25 {
-        batch.push((
-            "output".to_owned(),
-            json!({
-                "type": "stream_event",
-                "event": {
-                    "type": "content_block_delta",
-                    "index": 1,
-                    "delta": {"type": "text_delta", "text": format!("w{idx} ")}
-                }
-            }),
-        ));
+    for text in ["x".repeat(24 * 1024), "尾".to_string()] {
+        let frame = ("output".to_owned(), delta(0, "text", &text));
+        expected.push(frame.clone());
+        batch.push(frame);
     }
-    batch.push((
-        crate::runner::LINES.to_owned(),
-        json!({
-            "stream": "output",
-            "n": 1,
-            "events": [
-                ["output", {"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"hel"}}}],
-                ["output", {"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"lo"}}}]
-            ]
-        }),
-    ));
     crate::turn_engine::coalesce_stream_batch(&mut batch);
-    // 1 message_start + 1 coalesced thinking_delta (index 0) + 1 coalesced text_delta (index 1) + 1 LINES item (coalesced to 1 inner event).
-    assert_eq!(batch.len(), 4);
-    assert!(batch[1].1["event"]["delta"]["thinking"]
-        .as_str()
-        .unwrap()
-        .starts_with("th0 th1 "));
-    assert!(batch[2].1["event"]["delta"]["text"]
-        .as_str()
-        .unwrap()
-        .ends_with("w23 w24 "));
-    assert_eq!(
-        batch[3].1["events"][0][1]["event"]["delta"]["text"],
-        json!("hello")
-    );
-    assert_eq!(batch[3].1["events"].as_array().unwrap().len(), 1);
+    assert_eq!(batch, expected);
 }
 
 #[test]

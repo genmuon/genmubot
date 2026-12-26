@@ -200,7 +200,7 @@ fn upsert_fts(c: &Connection, entry_id: i64, text: Option<&str>) -> rusqlite::Re
 // A single write and a backfill must index exactly the same visible text.
 const INDEX_ROWS: &str = "SELECT ce.id, ce.kind, CASE WHEN ce.kind='user_message' THEN
          COALESCE(json_extract(bm.payload,'$.display_content'), ce.content) END,
-         e.kind, e.data, bm.origin, bm.rowid,
+         e.kind, e.data, bm.origin, CASE WHEN ce.kind='user_message' THEN bm.rowid END,
          (ce.kind='user_message' AND json_extract(bm.payload,'$.hidden') IS NOT NULL)
              OR COALESCE(tt.thread_id,'') LIKE 'bg:%'
      FROM bot_chat_entries ce
@@ -385,19 +385,18 @@ fn is_index_caught_up(c: &Connection) -> rusqlite::Result<bool> {
     Ok(max_entry_id <= last_entry_id && max_message_rowid <= last_message_rowid)
 }
 
-// Word prefixes cannot represent ASCII infixes or contextual case changes.
-// Only take the index writer when the query can use the resulting bigrams.
-fn uses_bigrams(q: &str) -> bool {
-    q.chars().any(char::is_alphanumeric)
-        && !q
-            .chars()
-            .any(|c| c.is_ascii_alphanumeric() || c.is_lowercase() || c.is_uppercase())
+// A matching phrase must contain this run even when its other words are ASCII
+// infixes or depend on contextual case conversion. Verify the full phrase below.
+fn bigram_literal(q: &str) -> Option<&str> {
+    q.split(|c: char| c.is_ascii() || !c.is_alphanumeric() || c.is_lowercase() || c.is_uppercase())
+        .filter(|part| !part.is_empty())
+        .max_by_key(|part| part.len())
 }
 
 /// Catch up `chat_search_fts` in bounded lock/yield chunks so cold-start backfill on a large DB
 /// never holds `a.db.lock()` across the whole table. Returns `true` when caught up.
 fn sync_index_chunked(a: &App, q: &str) -> rusqlite::Result<bool> {
-    if !uses_bigrams(q) {
+    if bigram_literal(q).is_none() {
         return Ok(false);
     }
     if is_index_caught_up(&a.read_db())? {
@@ -405,7 +404,10 @@ fn sync_index_chunked(a: &App, q: &str) -> rusqlite::Result<bool> {
     }
     for batch in 0..SYNC_MAX_BATCHES_PER_CALL {
         let done = {
-            let c = a.db.lock().unwrap();
+            // A reader can still search committed text while a reply is being written.
+            let Ok(c) = a.db.try_lock() else {
+                return Ok(false);
+            };
             sync_index_step(&c, SYNC_BATCH_SIZE)?
         };
         if done {
@@ -713,44 +715,47 @@ fn scan_with_sync(
     // searches exclude Help once in SQL, before either search path fills its page.
     let excluded;
     let (bot_filter, target) = if let Some(bot) = scope.bot {
-        ("AND ce.bot_id=?3", Some(bot))
+        ("AND ce.bot_id=?2", Some(bot))
     } else {
         excluded = crate::cat::id(c)?;
-        ("AND ce.bot_id IS NOT ?3", excluded.as_deref())
+        ("AND ce.bot_id IS NOT ?2", excluded.as_deref())
     };
     // A prefix-only page can crowd out newer substrings. Use one newest-first
     // cursor: bigrams for indexed scripts, literal candidates for ASCII infixes.
     let lower = q.to_lowercase();
-    let indexed = fts_ready && uses_bigrams(q);
-    let (source, order, predicate, term, output) = if let Some(expr) =
-        indexed.then(|| fts_query(q)).flatten()
-    {
+    let index = fts_ready
+        .then(|| bigram_literal(q))
+        .flatten()
+        .and_then(fts_query);
+    let (source, order, predicate, term) = if let Some(expr) = index {
         (
             MATCHED,
             "chat_search_fts.rowid",
             "chat_search_fts MATCH ?1".to_owned(),
             format!("({expr}) OR {UNINDEXED_TAIL}"),
-            None,
         )
     } else {
-        // SQLite LIKE folds only ASCII. Keep a literal part of mixed-case queries
-        // and check the complete visible text in Rust, including computed cards.
+        // Match one part stable across JSON escaping, block joins and SQLite's ASCII
+        // case folding. Escaped Unicode and computed cards still need full decoding.
         let literal = lower
-            .split(|c: char| !c.is_ascii() && (c.is_lowercase() || c == '\u{307}'))
+            .split(|c: char| {
+                c.is_control()
+                    || matches!(c, '"' | '\\' | '/')
+                    || !c.is_ascii() && (c.is_lowercase() || c == '\u{307}')
+            })
             .max_by_key(|s| s.len())
             .unwrap_or_default();
-        let encoded = serde_json::to_string(literal).expect("A string serializes");
         (
             "bot_chat_entries ce", "ce.id",
             format!("((ce.kind='user_message' AND {content} LIKE ?1 ESCAPE '\\')
-                OR (e.kind='output' AND (e.data LIKE ?2 ESCAPE '\\' OR instr(e.data,'genmubot-card')>0)))"),
-            pattern(literal), Some(pattern(&encoded[1..encoded.len() - 1])),
+                OR (e.kind='output' AND (e.data LIKE ?1 ESCAPE '\\' OR instr(e.data,'genmubot-card')>0 OR instr(e.data,'\\u')>0)))"),
+            pattern(literal),
         )
     };
     // A room shows a member's reply in its only tab, even when the task ran in another.
     let mut query = c.prepare_cached(&format!(
         "SELECT ce.id,ce.bot_id,ce.kind,{content},ce.created_at,e.kind,e.data,
-                CASE WHEN b.provider=?6 THEN '' ELSE {thread} END,b.name,ce.task_id,bm.origin
+                CASE WHEN b.provider=?5 THEN '' ELSE {thread} END,b.name,ce.task_id,bm.origin
          FROM {source}
          LEFT JOIN bot_messages bm ON bm.task_id=ce.task_id
          LEFT JOIN events e ON e.id=ce.event_id
@@ -761,13 +766,12 @@ fn scan_with_sync(
            AND m.deleted_at IS NULL
            AND (ce.kind<>'user_message' OR json_extract(bm.payload,'$.hidden') IS NULL)
            AND {thread} NOT LIKE 'bg:%'
-           AND (?4 IS NULL OR ce.task_id<>?4)
-           AND (?5 IS NULL OR {thread}=?5)
+           AND (?3 IS NULL OR ce.task_id<>?3)
+           AND (?4 IS NULL OR {thread}=?4)
          ORDER BY {order} DESC"
     ))?;
     let rows = query.query(rusqlite::params![
         term,
-        output,
         target,
         scope.task,
         scope.thread,
@@ -1338,10 +1342,16 @@ mod tests {
         let writing = a.db.lock().unwrap();
         let (found, waits) = std::sync::mpsc::channel();
         let reader = a.clone();
-        std::thread::spawn(move || found.send(find(&reader)));
+        std::thread::spawn(move || {
+            let ascii = find(&reader);
+            let cjk = recall(&reader, "b", "asking", "天气").unwrap();
+            found.send((ascii, cjk))
+        });
         let hits = waits.recv_timeout(std::time::Duration::from_secs(20));
         drop(writing);
-        assert_eq!(hits.unwrap().as_array().unwrap().len(), 1);
+        let (ascii, cjk) = hits.unwrap();
+        assert_eq!(ascii.as_array().unwrap().len(), 1);
+        assert_eq!(cjk["hits"].as_array().unwrap().len(), 3);
     }
 
     #[test]
@@ -1376,6 +1386,38 @@ mod tests {
             entry_spoken_text("user_message", Some(msg.to_owned()), None, None, None).as_deref(),
             Some(msg)
         );
+    }
+
+    #[test]
+    fn escaped_reply_text_is_searchable_before_and_after_indexing() {
+        let c = fixture();
+        c.execute(
+            "INSERT INTO events(id,task_id,kind,data) VALUES(42,'t','output',?1)",
+            [r#"{"type":"item.completed","item":{"type":"agent_message","text":"\u00e9\u0063ho \u6e2c\u8a66"}}"#],
+        ).unwrap();
+        bot_workbench::record(&c, "t", 42).unwrap();
+        crate::event(
+            &c,
+            "t",
+            "output",
+            json!({"type":"assistant","message":{"content":[
+                {"type":"text","text":"first block"},{"type":"text","text":"second block"}
+            ]}}),
+        )
+        .unwrap();
+        for ready in [false, true] {
+            assert_eq!(
+                scan_with_sync(&c, "block\nsecond", &Scope::default(), &LISTED, ready)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            for q in ["cho", "測試", "ho 測試"] {
+                let hits = scan_with_sync(&c, q, &Scope::default(), &LISTED, ready).unwrap();
+                assert_eq!(hits.len(), 1, "{q}, ready={ready}");
+                assert_eq!(hits[0]["text"], "écho 測試");
+            }
+        }
     }
 
     #[test]
@@ -1677,6 +1719,15 @@ mod tests {
             [json!({"display_content":"周报汇总"}).to_string()],
         )
         .unwrap();
+        // An answer may arrive before the late prompt is refreshed.
+        crate::event(
+            &c,
+            "t1",
+            "output",
+            json!({"type":"item.completed","item":{"type":"agent_message","text":"回复"}}),
+        )
+        .unwrap();
+        assert_eq!(find(&c, "周报").unwrap().len(), 1);
         assert_eq!(find(&c, "周报").unwrap()[0]["text"], "周报汇总");
         assert!(find(&c, "原始").unwrap().is_empty());
     }
@@ -2176,7 +2227,7 @@ mod tests {
                 .collect()
         };
 
-        // A prefix comes from the index, the middle of a word from the scan beside it.
+        // Find both a prefix and the middle of a word.
         for q in ["quartz", "uartz"] {
             let Json(main) = find("b", "", q).await.unwrap();
             let mut expected: Vec<_> = (0..40).map(|i| format!("m{i}")).collect();
@@ -2694,7 +2745,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replies_dedup_across_fts_and_like_passes_and_in_chat_finds_infixes_beside_prefixes() {
+    async fn replies_dedup_by_newest_hit_and_in_chat_finds_infixes_beside_prefixes() {
         let c = Connection::open_in_memory().unwrap();
         init_db(&c).unwrap();
         c.execute(
@@ -2704,7 +2755,7 @@ mod tests {
         .unwrap();
 
         // 1. Same assistant reply (`message.id = "m-grow"`) stored twice:
-        // earlier snapshot matches FTS ("bar prefix"), newer snapshot matches only Pass 2 LIKE ("foobar infix").
+        // the earlier snapshot matches a prefix, the newer one an infix.
         c.execute(
             "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t-grow','b','ask','completed','kg')",
             [],
@@ -2725,8 +2776,7 @@ mod tests {
         assert_eq!(hits.len(), 1, "expected 1 deduped hit, got {hits:?}");
         assert_eq!(hits[0]["text"], "foobar infix");
 
-        // 2. In-chat search lists every match: an indexed prefix does not hide the ASCII infixes
-        // only the LIKE pass finds.
+        // 2. In-chat search lists every match: an indexed prefix does not hide a newer infix.
         c.execute_batch(
             "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES
                ('t-idx','b','Quartz indexed 100%_ 石英','completed','ki'),
@@ -2736,7 +2786,7 @@ mod tests {
         .unwrap();
         bot_workbench::record(&c, "t-idx", 3).unwrap();
         bot_workbench::record(&c, "t-unidx", 4).unwrap();
-        // Out of FTS while `chat_search_state` is caught up, so only the LIKE pass can find it.
+        // Out of FTS while `chat_search_state` is caught up, so only the literal scan can find it.
         delete_task(&c, "t-unidx").unwrap();
 
         let app = crate::app(c);
@@ -2763,7 +2813,7 @@ mod tests {
             assert_eq!(tasks, ["t-idx", "t-unidx"], "{q}");
         }
 
-        // ASCII infix query gets 0 FTS hits, so Pass 2 LIKE runs and finds both.
+        // The same holds when both matches are infixes.
         let Json(infix) = run_in_chat("uartz").await.unwrap();
         let infix_tasks: Vec<&str> = infix["hits"]
             .as_array()
