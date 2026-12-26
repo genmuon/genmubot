@@ -63,45 +63,70 @@ CREATE INDEX IF NOT EXISTS forgotten_by_bot ON forgotten_turns(bot_id);
     titles::init(c)?;
     Ok(())
 }
-/// Which frames [`drop_deltas`] takes: from one run, or from the last week's. Always from the runs
-/// to their events: left to SQLite, the sweep at start reads every output ever saved, twice.
-fn deltas(one: bool) -> String {
-    let runs = if one {
-        "SELECT id FROM tasks WHERE id=?1 AND status='completed'"
-    } else {
-        "SELECT id FROM tasks WHERE status='completed' AND updated_at>=strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 days')"
-    };
-    format!(
-        "SELECT e.id FROM events e INDEXED BY events_task_cursor LEFT JOIN (
-             SELECT task_id, max(id) AS last FROM events INDEXED BY events_run_start
-             WHERE task_id IN ({runs}) AND kind='fallback' GROUP BY task_id
-         ) f ON f.task_id=e.task_id
-         WHERE e.task_id IN ({runs}) AND e.id>coalesce(f.last,0)
-         AND e.kind='output' AND json_extract(e.data,'$.type')='stream_event'
-         AND json_extract(e.data,'$.event.type') IS NOT 'message_start'"
-    )
-}
-/// A completed run's reply is in its final messages, so the deltas that streamed it are only
-/// weight: thousands of rows per run for every later page load. A stopped run and the
-/// attempts before a fallback keep them, because they may contain the only copy of that
-/// model's last words. Each message keeps its first frame: clients show the reply under that
-/// entry, so marks and bookmarks point at it. `task` is the run just finished, found by
-/// its own events; without one, the last week's runs, for a trim that failed or never came
-/// (the server stopped right after a run) — never all of history again at every start.
-pub fn drop_deltas(c: &Connection, task: Option<&str>) -> rusqlite::Result<usize> {
-    let deltas = deltas(task.is_some());
-    let task = || rusqlite::params_from_iter(task);
+
+// Visit the completed runs first so a trim seeks into each run's event range once.
+// Stopped runs and attempts before a fallback may have no other copy of the reply.
+// Keep the first frame of each message for marks and bookmarks.
+const DELTAS: &str = "SELECT json_group_array(e.id) FROM json_each(?1) batch
+     CROSS JOIN tasks t ON t.id=batch.value
+     CROSS JOIN events e INDEXED BY events_task_cursor ON e.task_id=t.id
+     WHERE t.status='completed' AND e.id>coalesce((
+         SELECT max(id) FROM events INDEXED BY events_run_start
+         WHERE task_id=t.id AND kind='fallback'
+     ),0) AND e.kind='output' AND json_extract(e.data,'$.type')='stream_event'
+       AND json_extract(e.data,'$.event.type') IS NOT 'message_start'";
+
+fn trim_batch(c: &Connection, runs: &[impl serde::Serialize]) -> rusqlite::Result<usize> {
     let tx = c.unchecked_transaction()?;
-    tx.prepare_cached(&format!(
-        "DELETE FROM bot_chat_entries WHERE event_id IN ({deltas})"
-    ))?
-    .execute(task())?;
+    let ids: String = tx
+        .prepare_cached(DELTAS)?
+        .query_row([serde_json::to_string(runs).unwrap()], |r| r.get(0))?;
+    if ids == "[]" {
+        return Ok(0);
+    }
+    tx.prepare_cached(
+        "DELETE FROM bot_chat_entries WHERE event_id IN (SELECT value FROM json_each(?1))",
+    )?
+    .execute([&ids])?;
     let removed = tx
-        .prepare_cached(&format!("DELETE FROM events WHERE id IN ({deltas})"))?
-        .execute(task())?;
+        .prepare_cached("DELETE FROM events WHERE id IN (SELECT value FROM json_each(?1))")?
+        .execute([&ids])?;
     tx.commit()?;
     Ok(removed)
 }
+
+fn recent_runs(c: &Connection) -> rusqlite::Result<Vec<String>> {
+    c.prepare(
+        "SELECT id FROM tasks WHERE status='completed'
+        AND updated_at>=strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 days') ORDER BY updated_at",
+    )?
+    .query_map([], |r| r.get(0))?
+    .collect()
+}
+
+/// Remove redundant stream frames for one completed run or the past week.
+pub fn drop_deltas(c: &Connection, task: Option<&str>) -> rusqlite::Result<usize> {
+    match task {
+        Some(id) => trim_batch(c, &[id]),
+        None => trim_batch(c, &recent_runs(c)?),
+    }
+}
+
+// Release the writer between batches. Each run and its chat entries stay atomic.
+// A later launch can finish an interrupted sweep without recording a checkpoint.
+pub(super) fn sweep_deltas(app: &App) -> rusqlite::Result<()> {
+    let runs = recent_runs(&app.read_db())?;
+    for batch in runs.chunks(16) {
+        if app.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        trim_batch(&app.db(), batch)?;
+        // Let waiting foreground requests take the writer before the next batch.
+        std::thread::yield_now();
+    }
+    Ok(())
+}
+
 pub fn record(c: &Connection, task_id: &str, event_id: i64) -> rusqlite::Result<()> {
     let is_stream_delta: bool = c
         .prepare_cached(

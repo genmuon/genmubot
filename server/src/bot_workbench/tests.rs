@@ -2502,20 +2502,63 @@ fn a_completed_run_keeps_its_reply_and_drops_its_deltas() {
     assert_eq!((events("other"), events("old")), (0, 1));
     // It costs by last week's runs, not by everything ever saved.
     let plan = c
-        .prepare(&format!("EXPLAIN QUERY PLAN {}", super::deltas(false)))
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", super::DELTAS))
         .unwrap()
-        .query_map([], |r| r.get::<_, String>(3))
+        .query_map([r#"["now"]"#], |r| r.get::<_, String>(3))
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap()
         .join("\n");
     assert!(
-        plan.contains("SEARCH e USING INDEX events_task_cursor (task_id=?)")
+        plan.contains("SEARCH e USING INDEX events_task_cursor (task_id=? AND id>?)")
             && plan.contains("events_run_start")
             && !plan.contains("events_kind_created"),
         "{plan}"
     );
 }
+#[test]
+fn a_startup_sweep_can_resume_after_a_later_batch_rolls_back() {
+    let (a, _dir) = fixture();
+    let c = a.db();
+    for i in 0..33 {
+        let id = format!("run-{i}");
+        c.execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key,updated_at)
+             VALUES(?1,'b','p','completed',?1,strftime('%Y-%m-%dT%H:%M:%fZ','now',?2))",
+            params![id, format!("-{} seconds", 100 - i)],
+        )
+        .unwrap();
+        event(&c, &id, "output", json!({"type":"stream_event"})).unwrap();
+    }
+    c.execute_batch(
+        "CREATE TRIGGER fail_late BEFORE DELETE ON events WHEN OLD.task_id='run-32'
+         BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+    )
+    .unwrap();
+    drop(c);
+    let pending = || {
+        a.db()
+            .query_row(
+                "SELECT count(*) FROM events e JOIN bot_chat_entries ce ON ce.event_id=e.id",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert!(sweep_deltas(&a).is_err());
+    let left = pending();
+    assert!((1..33).contains(&left));
+    a.db().execute_batch("DROP TRIGGER fail_late").unwrap();
+    a.shutting_down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    sweep_deltas(&a).unwrap();
+    assert_eq!(pending(), left);
+    a.shutting_down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    sweep_deltas(&a).unwrap();
+    assert_eq!(pending(), 0);
+}
+
 #[test]
 fn a_completed_fallback_keeps_the_first_models_stream_in_history() {
     let (a, _d) = fixture();
