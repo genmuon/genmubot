@@ -760,6 +760,18 @@ impl Hub {
         self.connector(id)
             .is_ok_and(|c| connected(&self.store, c, a.hooks.policy().shared(a)))
     }
+    /// Turn setup needs only the ids, not the settings UI for every connector.
+    pub(crate) fn connected_ids<'a>(
+        &'a self,
+        a: &crate::App,
+    ) -> impl Iterator<Item = &'static str> + 'a {
+        let shared = a.hooks.policy().shared(a);
+        self.all()
+            .into_iter()
+            .filter(move |c| connected(&self.store, c, shared))
+            .map(|c| c.id)
+    }
+
     pub fn display_name(&self, id: &str) -> Option<&'static str> {
         self.connector(id).ok().map(|connector| connector.name)
     }

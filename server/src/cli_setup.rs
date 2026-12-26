@@ -2690,7 +2690,7 @@ exit 2
         async fn row(a: &App) -> Value {
             let Json(mut page) = providers::list(
                 State(a.clone()),
-                axum::extract::Query(providers::On { computer: None }),
+                axum::extract::Query(providers::On::default()),
             )
             .await
             .unwrap();

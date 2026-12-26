@@ -376,6 +376,10 @@ fn refresh_key(s: &State, k: &Kit) -> Option<El> {
 /// Chat and the model picker must show the catalogue of the Bot's execution node.
 pub(in crate::view) fn open_on(s: &mut State, computer: Option<String>, source: Option<&str>) {
     clear_node_edits(s);
+    s.panel_cache.remove(&crate::model::providers_preview_path(
+        &s.providers_page(),
+        0,
+    ));
     s.providers_computer = computer;
     s.edits.remove("providers-open");
     if let Some(id) = source.filter(|id| !id.is_empty() && *id != "new") {
@@ -394,6 +398,10 @@ fn choose_computer(s: &mut State, computer: Option<String>) {
         .get("providers-open")
         .map(|edit| edit.text.clone())
         .filter(|id| !id.is_empty() && id != "new");
+    s.panel_cache.remove(&crate::model::providers_preview_path(
+        &s.providers_page(),
+        0,
+    ));
     s.providers_computer = computer;
     // Stay in the repair flow while looking at another computer. Its controls
     // and key drafts are separate. Only the original node can offer a retry.
@@ -431,12 +439,14 @@ pub fn clear_node_edits(s: &mut State) {
 }
 
 fn clear_provider_form(s: &mut State) {
+    s.providers_order.take();
     close_more_menu(s);
     // Draft keys and confirmations belong to the computer where the form was opened.
     s.edits.retain(|key, _| !node_edit(key));
 }
 
 pub(crate) fn clear_session_edits(s: &mut State) {
+    s.providers_order.take();
     s.edits.retain(|key, _| {
         !node_edit(key) || key == "providers-open" || key.starts_with("vendor-name-")
     });
@@ -534,6 +544,9 @@ fn listing(s: &State, k: &Kit, mobile: bool) -> El {
     // Drill-down detail (BoltAI / macOS System Settings style): clicking any provider opens a
     // clean, full-width configuration page with `<` in the header bar to return to the list.
     if let Some(provider) = cli {
+        if provider["checking"] == true && !job(provider).is_some_and(cli_job_active) {
+            return crate::view::loading(k);
+        }
         return cli_detail(provider).instant_changes();
     }
     if let Some((saved, preset)) = api {
@@ -544,12 +557,28 @@ fn listing(s: &State, k: &Kit, mobile: bool) -> El {
     }
     let mut sections = col().key("providers-list").w_full().gap(18.0);
     if !clis.is_empty() {
+        // Rank once on entry. A sign-in check must not move a row under the pointer.
         let mut ordered: Vec<_> = clis.iter().collect();
-        ordered.sort_by_key(|p| {
-            let installed = p["installed"] == true;
-            let configured = p["signed_in"] == true || p["account"].is_string();
-            (!installed, !configured)
-        });
+        if let Some(order) = s.providers_order.get() {
+            ordered.sort_by_key(|p| {
+                order
+                    .iter()
+                    .position(|id| p["id"] == *id)
+                    .unwrap_or(usize::MAX)
+            });
+        } else {
+            ordered.sort_by_key(|p| {
+                let installed = p["installed"] == true;
+                let configured = p["signed_in"] == true || p["account"].is_string();
+                (!installed, !configured)
+            });
+            s.providers_order.get_or_init(|| {
+                ordered
+                    .iter()
+                    .filter_map(|p| p["id"].as_str().map(str::to_owned))
+                    .collect()
+            });
+        }
         let mut cli_rows = Vec::with_capacity(ordered.len());
         for provider in ordered {
             let id = provider["id"].as_str().unwrap_or("");
@@ -678,7 +707,9 @@ fn default_provider(s: &State) -> Option<&str> {
 
 /// Whether new Bots could run on this CLI: installed, signed in, and open to Bots here.
 fn can_be_default(provider: &Value) -> bool {
-    provider["team_console"] != true && crate::composition::models::cli_ready(provider)
+    provider["checking"] != true
+        && provider["team_console"] != true
+        && crate::composition::models::cli_ready(provider)
 }
 
 fn default_badge(k: &Kit) -> El {
@@ -714,6 +745,9 @@ fn cli_status(provider: &Value, job: Option<&Value>) -> String {
                 .unwrap_or_else(|| tr("出错了"));
         }
         _ => {}
+    }
+    if provider["checking"] == true {
+        return tr("正在读取…");
     }
     if provider["installed"] == false {
         return tr("未安装");
@@ -1498,7 +1532,7 @@ fn cli_management<'a>(s: &State, provider: &'a Value, job: Option<&'a Value>) ->
     let console = provider["team_console"] == true;
     let can_configure = !console && (!isolated_primary(s) || installable(s, provider));
     let active = job.is_some_and(cli_job_active);
-    let ready = provider["installed"] == true && !active;
+    let ready = provider["installed"] == true && !active && provider["checking"] != true;
     let signed_in = if provider["id"] == "opencode" {
         !provider["account"].is_null()
     } else {

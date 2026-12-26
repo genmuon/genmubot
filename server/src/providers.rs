@@ -103,6 +103,7 @@ fn with_default_effort(mut row: Value, default: Option<&str>) -> Value {
 /// One result for both the computer's own page and its owner's remote view.
 #[derive(Clone, Default)]
 struct Found {
+    checked: Option<Instant>,
     signed_in: Option<bool>,
     subscription: Option<bool>,
     /// Unchecked on a personal listing. A checked None is a failed config probe,
@@ -112,6 +113,10 @@ struct Found {
     models: Vec<Value>,
 }
 impl Found {
+    fn needs_store(&self, id: &str) -> bool {
+        id == "codex" && self.machine_store.is_none() && self.status(id, true) == Some(true)
+    }
+
     fn status(&self, id: &str, machine: bool) -> Option<bool> {
         if machine && matches!(id, "codex" | "claude") {
             Some(self.signed_in == Some(true) && self.subscription == Some(true))
@@ -127,7 +132,6 @@ struct Heard {
     /// Moves on at every `forget_models`: answers asked for before a sign-in or an install
     /// started are not kept.
     era: u64,
-    at: Option<Instant>,
     found: BTreeMap<String, Found>,
     models: BTreeMap<&'static str, (Instant, Vec<Value>)>,
     antigravity_login: cli_setup::AntigravityLogin,
@@ -165,7 +169,8 @@ pub struct Probes {
     /// One round of asking at a time. A listing with nothing to show waits for the round already
     /// asking (the one at startup) instead of starting another: Codex asks one at a time, so a
     /// second round would wait for the first one's time limit and then for its own.
-    round: tokio::sync::Mutex<()>,
+    round: Arc<tokio::sync::Mutex<()>>,
+    row_ready: tokio::sync::Notify,
     /// Two Codex app servers starting at once on a fresh home fight over its state; one at a time.
     pub codex: tokio::sync::Mutex<()>,
     /// Coalesce concurrent `agy models` readiness probes so a turn preflight and a status poll
@@ -248,7 +253,6 @@ impl Probes {
     pub fn forget(&self) {
         let mut heard = self.heard.lock().unwrap();
         heard.era += 1;
-        heard.at = None;
         heard.found.clear();
         heard.models.clear();
     }
@@ -324,8 +328,7 @@ async fn ask(a: &App, id: &str) -> Found {
         signed_in,
         account,
         models,
-        subscription: None,
-        machine_store: None,
+        ..Default::default()
     }
 }
 /// Reuse recent answers only while the last check is fresh.
@@ -336,32 +339,45 @@ async fn ask_all(
     machine: bool,
     refresh: bool,
 ) -> Option<BTreeMap<String, Found>> {
-    let (era, mut found, previous) = {
+    let (era, mut cached) = {
         let heard = a.probes.heard.lock().unwrap();
-        if refresh || heard.at.is_none_or(|at| at.elapsed() >= RECHECK) {
-            (heard.era, BTreeMap::new(), None)
+        let ready = if refresh {
+            BTreeMap::new()
         } else {
-            (heard.era, heard.found.clone(), heard.at)
-        }
+            recent(&heard, ids, Instant::now())
+        };
+        (heard.era, ready)
     };
-    let fresh = futures_util::future::join_all(
-        ids.iter()
-            .filter(|id| !found.contains_key(*id))
-            .map(|id| async move { (id.clone(), ask(a, id).await) }),
-    )
-    .await;
-    found.extend(fresh);
-    if machine && needs_store(&found, ids) {
-        let store = machine_codex_store(a).await;
-        if let Some(login) = found.get_mut("codex") {
-            login.machine_store = Some(store);
+    let rows = futures_util::future::join_all(ids.iter().map(|id| {
+        let known = cached.remove(id);
+        async move {
+            let mut answer = match known {
+                Some(row) if !machine || !row.needs_store(id) => return (id.clone(), row),
+                Some(row) => row,
+                None => ask(a, id).await,
+            };
+            // Resolve Codex on its own schedule, including a personal login reused
+            // by the owner's remote page. Never expose an unchecked subscription.
+            if machine && answer.needs_store(id) {
+                answer.machine_store = Some(machine_codex_store(a).await);
+            }
+            let mut heard = a.probes.heard.lock().unwrap();
+            if heard.era == era {
+                let mut row = answer.clone();
+                row.checked.get_or_insert_with(Instant::now);
+                heard.found.insert(id.clone(), row);
+                a.probes.row_ready.notify_waiters();
+            }
+            (id.clone(), answer)
         }
-    }
+    }))
+    .await;
+    let found = rows.into_iter().collect();
     keep(
         &mut a.probes.heard.lock().unwrap(),
         era,
         &found,
-        previous.unwrap_or_else(Instant::now),
+        Instant::now(),
     )
     .then_some(found)
 }
@@ -370,39 +386,83 @@ fn keep(heard: &mut Heard, era: u64, found: &BTreeMap<String, Found>, now: Insta
         return false;
     }
     heard.found = found.clone();
-    heard.at = Some(now);
+    for answer in heard.found.values_mut() {
+        answer.checked.get_or_insert(now);
+    }
     true
 }
-fn reuse(heard: &Heard, ids: &[String], now: Instant) -> Option<BTreeMap<String, Found>> {
-    (now.duration_since(heard.at?) < RECHECK && ids.iter().all(|id| heard.found.contains_key(id)))
-        .then(|| heard.found.clone())
-}
-fn needs_store(found: &BTreeMap<String, Found>, ids: &[String]) -> bool {
-    ids.iter().any(|id| id == "codex")
-        && found.get("codex").is_some_and(|login| {
-            login.machine_store.is_none() && login.status("codex", true) == Some(true)
+fn recent(heard: &Heard, ids: &[String], now: Instant) -> BTreeMap<String, Found> {
+    ids.iter()
+        .filter_map(|id| {
+            let answer = heard.found.get(id)?;
+            (now.saturating_duration_since(answer.checked?) < RECHECK)
+                .then(|| (id.clone(), answer.clone()))
         })
+        .collect()
 }
-
 /// A remote page may be read only once after a node switch. Share a live
 /// check with other readers instead of returning the expired result to the first.
-async fn answers(a: &App, ids: &[String], machine: bool) -> BTreeMap<String, Found> {
+async fn answers(
+    a: &App,
+    ids: &[String],
+    machine: bool,
+    preview: Option<u8>,
+) -> BTreeMap<String, Found> {
     let p = &a.probes;
     if ids.iter().any(|id| id == "antigravity") {
         let modified = cli_setup::antigravity_login_times(a);
         p.heard.lock().unwrap().check_antigravity(modified);
     }
+    let ready = || {
+        let mut rows = recent(&p.heard.lock().unwrap(), ids, Instant::now());
+        if machine {
+            rows.retain(|id, row| !row.needs_store(id));
+        }
+        rows
+    };
     let fresh = || {
-        reuse(&p.heard.lock().unwrap(), ids, Instant::now())
-            .filter(|found| !machine || !needs_store(found, ids))
+        let rows = ready();
+        (rows.len() == ids.len()).then_some(rows)
     };
     if let Some(found) = fresh() {
         return found;
+    }
+    if let Some(previous) = preview {
+        // Only the settings page may show a partial catalogue. Leave the same round
+        // running for the full read, even if this window closes or changes nodes.
+        if let Ok(round) = p.round.clone().try_lock_owned() {
+            let a = a.clone();
+            let ids = ids.to_owned();
+            tokio::spawn(async move {
+                let _round = round;
+                probe_round(&a, &ids, machine).await;
+            });
+        }
+        if previous == 0 {
+            // Coalesce fast answers on first paint. Follow-ups wait for progress
+            // or for this round to finish, without a timer or a new CLI process.
+            let _ = tokio::time::timeout(Duration::from_millis(100), p.round.lock()).await;
+            return ready();
+        }
+        loop {
+            let changed = p.row_ready.notified();
+            let rows = ready();
+            if ids.len() - rows.len() < usize::from(previous) {
+                return rows;
+            }
+            tokio::select! {
+                _ = changed => {},
+                _ = p.round.lock() => return ready(),
+            }
+        }
     }
     let _round = p.round.lock().await;
     if let Some(found) = fresh() {
         return found;
     }
+    probe_round(a, ids, machine).await
+}
+async fn probe_round(a: &App, ids: &[String], machine: bool) -> BTreeMap<String, Found> {
     match ask_all(a, ids, machine, false).await {
         Some(found) => found,
         // Sign-in or installation finished while the first round was still asking.
@@ -423,7 +483,7 @@ pub fn warm(a: &App) {
     let a = a.clone();
     tokio::spawn(async move {
         // Share the terminal PATH barrier and one login probe with the first foreground read.
-        engines(&a, false).await;
+        engines(&a, false, None).await;
     });
 }
 fn login_target(remote: bool) -> cli_setup::LoginTarget {
@@ -1126,8 +1186,13 @@ pub fn company_catalogue(a: &App, c: &Connection) -> rusqlite::Result<CompanyCat
 }
 /// The CLIs on this computer, whether each is signed in and what it can run: all of the providers
 /// page that is the computer's own. Another desktop answers it for work computers.
-async fn engines(a: &App, machine: bool) -> Value {
-    crate::service::wait_terminal_path().await;
+async fn engines(a: &App, machine: bool, preview: Option<u8>) -> Value {
+    // The login shell may take seconds. No CLI can be probed or offered for
+    // installation until its location is known, but API settings are independent.
+    if preview != Some(0) {
+        crate::service::wait_terminal_path().await;
+    }
+    let locating = preview == Some(0) && !crate::service::terminal_path_known();
     let mut providers = runner::catalog(a);
     let ids: Vec<String> = providers
         .as_array()
@@ -1135,13 +1200,29 @@ async fn engines(a: &App, machine: bool) -> Value {
         .flatten()
         .filter_map(|provider| usable(a, provider))
         .collect();
-    let mut found = answers(a, &ids, machine).await;
+    let mut found = if locating {
+        BTreeMap::new()
+    } else {
+        answers(a, &ids, machine, preview).await
+    };
     for provider in providers.as_array_mut().into_iter().flatten() {
         let id = provider["id"].as_str().unwrap_or_default();
-        let answer = found
-            .remove(id)
-            .filter(|_| ids.iter().any(|usable| usable == id))
-            .unwrap_or_default();
+        if locating
+            || (preview.is_some()
+                && !found.contains_key(id)
+                && ids.iter().any(|usable| usable == id))
+        {
+            if locating {
+                provider["installed"] = Value::Null;
+                provider["installable"] = false.into();
+            }
+            provider["checking"] = json!(true);
+            provider["signed_in"] = Value::Null;
+            provider["account"] = Value::Null;
+            provider["models"] = json!([]);
+            continue;
+        }
+        let answer = found.remove(id).unwrap_or_default();
         let unconfirmed = provider["installed"] == true && a.probes.login_unconfirmed(id);
         let uninstall_reason = (provider["installed"] == true)
             .then(|| cli_setup::uninstall_reason(a, id))
@@ -1181,12 +1262,12 @@ async fn engines(a: &App, machine: bool) -> Value {
 }
 /// The final job snapshot stops remote polling. If setup invalidated the first
 /// read, use the refreshed answers with that snapshot, never the old sign-in.
-async fn engines_with_jobs(a: &App, machine: bool) -> (Value, Vec<Value>) {
+async fn engines_with_jobs(a: &App, machine: bool, preview: Option<u8>) -> (Value, Vec<Value>) {
     let era = a.probes.heard.lock().unwrap().era;
-    let mut providers = engines(a, machine).await;
+    let mut providers = engines(a, machine, preview).await;
     let jobs = a.cli.snapshot();
     if a.probes.heard.lock().unwrap().era != era {
-        providers = engines(a, machine).await;
+        providers = engines(a, machine, preview).await;
     }
     (providers, jobs)
 }
@@ -1329,19 +1410,28 @@ pub async fn upgrade_machine_clis(
 ) -> ApiResult {
     with_machine_owner(&a, &node, || cli_setup::upgrade_now(&a))
 }
+/// A settings request on the existing fixed-path desktop transport.
+#[derive(Clone, Copy)]
+pub struct SettingsPreview(pub u8);
+
 /// `GET /api/providers` as a work computer answers it: its CLIs, jobs and local vendor catalogue.
 pub async fn engines_here(
     State(a): State<App>,
+    preview: Option<axum::Extension<SettingsPreview>>,
     node: Option<axum::Extension<NodeContext>>,
 ) -> ApiResult {
-    crate::service::wait_terminal_path().await;
+    let preview = preview.map(|axum::Extension(SettingsPreview(n))| n);
     if let Some(axum::Extension(node)) = node.as_ref().filter(|_| a.desktop_primary.is_some()) {
         // Its owner sees this Mac's CLIs as its own providers page has them; other admins only
         // which there are, with no sign-in or account of the owner's.
         let owner = current_machine_owner(&a, &node.0);
         let (mut providers, cli_jobs) = if owner {
-            engines_with_jobs(&a, true).await
+            engines_with_jobs(&a, true, preview).await
         } else {
+            // No probe is allowed on another owner's behalf.
+            if preview != Some(0) {
+                crate::service::wait_terminal_path().await;
+            }
             (runner::catalog(&a), Vec::new())
         };
         let (choices, cli_updates) = if owner {
@@ -1364,6 +1454,10 @@ pub async fn engines_here(
             row["machine_cli"] =
                 (owner && row["id"].as_str().is_some_and(runner::machine_provider)).into();
             if !owner {
+                if preview == Some(0) && !crate::service::terminal_path_known() {
+                    row["installed"] = Value::Null;
+                    row["checking"] = true.into();
+                }
                 row["installable"] = false.into();
                 row["models"] = json!([]);
             }
@@ -1384,7 +1478,7 @@ pub async fn engines_here(
         })));
     }
     let choices = saved_choices(&a.db.lock().unwrap())?;
-    let (providers, cli_jobs) = engines_with_jobs(&a, false).await;
+    let (providers, cli_jobs) = engines_with_jobs(&a, false, preview).await;
     Ok(Json(json!({
         "providers": providers,
         "cli_jobs": cli_jobs,
@@ -1424,6 +1518,10 @@ impl ModelSource {
 /// Which computer a providers request is for: none is this one. A team's `?bot=` rides along.
 #[derive(Default, Deserialize)]
 pub struct On {
+    /// Settings only. Zero asks for a first paint, then the number of rows
+    /// still checking. Unset means a complete result (e.g. for model selection).
+    #[serde(default)]
+    pub preview: Option<u8>,
     #[serde(default)]
     pub computer: Option<String>,
 }
@@ -1444,10 +1542,17 @@ pub async fn list(State(a): State<App>, Query(on): Query<On>) -> ApiResult {
 }
 
 #[cfg(unix)]
-pub async fn list_for(a: &App, computer: String, owner: String, own_cli: bool) -> ApiResult {
+pub async fn list_for(
+    a: &App,
+    computer: String,
+    owner: String,
+    own_cli: bool,
+    preview: Option<u8>,
+) -> ApiResult {
     listed(
         a,
         On {
+            preview,
             computer: Some(computer),
         },
         Some(owner),
@@ -1467,8 +1572,12 @@ async fn listed(a: &App, on: On, owner: Option<String>, own_cli: bool) -> ApiRes
         })));
     }
     let (mut providers, mut jobs) = match &on.computer {
-        None => (engines(a, false).await, None),
+        None => (engines(a, false, on.preview).await, None),
         Some(computer) => {
+            let mut request = json!({"method":"GET","path":"/api/providers"});
+            if let Some(previous) = on.preview {
+                request["preview"] = previous.into();
+            }
             let (status, mut there) = a
                 .hooks
                 .execution()
@@ -1477,7 +1586,7 @@ async fn listed(a: &App, on: On, owner: Option<String>, own_cli: bool) -> ApiRes
                     computer,
                     owner,
                     hooks::AskKind::Desktop,
-                    json!({"method":"GET","path":"/api/providers"}),
+                    request,
                     Duration::from_secs(25),
                     #[cfg(unix)]
                     None,

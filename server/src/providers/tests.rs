@@ -1492,6 +1492,7 @@ async fn only_changing_the_active_cli_preference_releases_old_bot_and_tab_models
             State(a.clone()),
             Path("codex".into()),
             Query(On {
+                preview: None,
                 computer: node.map(str::to_owned),
             }),
             Json(ProviderChoices {
@@ -1921,6 +1922,30 @@ async fn a_codex_bot_uses_the_picture_tool_only_with_another_named_source() {
 }
 
 #[tokio::test]
+async fn a_remote_codex_check_does_not_queue_behind_another_cli() {
+    let a = crate::solo_app();
+    let ids = ["antigravity".to_owned(), "codex".to_owned()];
+    // The personal page has already checked login. Only the remote view needs the store.
+    a.probes.heard.lock().unwrap().found.insert(
+        "codex".into(),
+        Found {
+            checked: Some(Instant::now()),
+            signed_in: Some(true),
+            subscription: Some(true),
+            ..Default::default()
+        },
+    );
+    // Hold both probes so neither can launch a real CLI. A single poll should enqueue
+    // both, even while Antigravity is blocked.
+    let _other = a.probes.antigravity.lock().await;
+    let store = a.probes.codex.lock().await;
+    let mut round = std::pin::pin!(ask_all(&a, &ids, true, false));
+    assert!(futures_util::poll!(round.as_mut()).is_pending());
+    drop(store);
+    assert!(a.probes.codex.try_lock().is_err());
+}
+
+#[tokio::test]
 async fn a_machine_catalogue_and_launch_require_the_same_codex_store() {
     let mut a = crate::solo_app();
     a.catalog_override = Some(json!([{"id":"codex","installed":true,"enabled":true}]));
@@ -1939,8 +1964,8 @@ async fn a_machine_catalogue_and_launch_require_the_same_codex_store() {
             &BTreeMap::from([("codex".into(), found)]),
             Instant::now()
         ));
-        let local = engines(&a, false).await;
-        let machine = engines(&a, true).await;
+        let local = engines(&a, false, None).await;
+        let machine = engines(&a, true, None).await;
         assert_eq!(local[0]["signed_in"], true);
         assert!(local[0]["bots_unavailable"].is_null());
         assert_eq!(machine[0]["signed_in"] == true, ready);
@@ -1968,6 +1993,7 @@ async fn a_listing_cannot_overrule_a_failed_turn_with_a_cached_account_or_models
                 machine_store: Some(Some("file")),
                 account: Some("fixture".into()),
                 models: vec![json!({"id":"fixture"})],
+                ..Default::default()
             },
         )
     };
@@ -1986,7 +2012,7 @@ async fn a_listing_cannot_overrule_a_failed_turn_with_a_cached_account_or_models
     assert_eq!(signed_in_lately(probes, "codex"), Some(true));
     for machine in [false, true] {
         assert!(answer(1));
-        let rows = engines(&a, machine).await;
+        let rows = engines(&a, machine, None).await;
         assert!(rows[0]["signed_in"].is_null() && rows[0]["account"].is_null());
         assert_eq!(rows[0]["login_unconfirmed"], true);
         assert_eq!(rows[1]["signed_in"], true);
@@ -1997,9 +2023,87 @@ async fn a_listing_cannot_overrule_a_failed_turn_with_a_cached_account_or_models
     probes.finish_setup("claude", true);
     assert!(!probes.record_login("claude", 0, true));
     assert!(answer(3));
-    let rows = engines(&a, false).await;
+    let rows = engines(&a, false, None).await;
     assert_eq!(rows[0]["signed_in"], true);
     assert!(rows[0]["login_unconfirmed"].is_null());
+}
+
+#[tokio::test]
+async fn provider_preview_can_show_one_login_while_another_probe_is_busy() {
+    let (mut a, _dir) = crate::tests::with_bot();
+    a.catalog_override = Some(json!([
+        {"id":"claude","installed":true,"enabled":true},
+        {"id":"codex","installed":true,"enabled":true},
+        {"id":"cursor","installed":false,"enabled":true}
+    ]));
+    let _busy = a.probes.round.lock().await;
+    let publish = |id: &str| {
+        let mut heard = a.probes.heard.lock().unwrap();
+        let era = heard.era;
+        assert!(keep(
+            &mut heard,
+            era,
+            &BTreeMap::from([(
+                id.to_owned(),
+                Found {
+                    signed_in: Some(true),
+                    account: Some("visible".into()),
+                    ..Default::default()
+                }
+            )]),
+            Instant::now()
+        ));
+    };
+    let progress = list(
+        State(a.clone()),
+        Query(On {
+            preview: Some(2),
+            computer: None,
+        }),
+    );
+    tokio::pin!(progress);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut progress)
+            .await
+            .is_err()
+    );
+    publish("codex");
+    a.probes.row_ready.notify_waiters();
+    let Json(changed) = tokio::time::timeout(Duration::from_secs(1), progress)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(changed["providers"][1]["signed_in"], true);
+    assert_eq!(changed["providers"][0]["checking"], true);
+    let preview = || {
+        list(
+            State(a.clone()),
+            Query(On {
+                preview: Some(0),
+                computer: None,
+            }),
+        )
+    };
+    let Json(first) = tokio::time::timeout(Duration::from_secs(2), preview())
+        .await
+        .expect("settings waited for an unrelated CLI")
+        .unwrap();
+    assert_eq!(first["providers"][0]["checking"], true);
+    assert!(first["providers"][0]["signed_in"].is_null());
+    assert_eq!(first["providers"][1]["signed_in"], true);
+    assert!(first["providers"][2].get("checking").is_none());
+    assert!(tokio::time::timeout(
+        Duration::from_millis(20),
+        list(State(a.clone()), Query(On::default()))
+    )
+    .await
+    .is_err());
+    a.probes.forget_cli("codex");
+    publish("claude");
+    let Json(next) = preview().await.unwrap();
+    assert_eq!(next["providers"][0]["signed_in"], true);
+    assert_eq!(next["providers"][1]["checking"], true);
+    assert!(next["providers"][1]["account"].is_null());
 }
 
 #[test]
@@ -2011,7 +2115,7 @@ fn the_page_shows_the_last_answers_and_asks_again_only_when_due() {
     };
     let ids = vec!["claude".to_owned(), "codex".to_owned()];
     // Nothing heard yet: the first listing waits for the CLIs.
-    assert!(reuse(&heard, &ids, start).is_none());
+    assert!(recent(&heard, &ids, start).is_empty());
     let answers = BTreeMap::from([
         (
             "claude".to_owned(),
@@ -2029,11 +2133,12 @@ fn the_page_shows_the_last_answers_and_asks_again_only_when_due() {
         ),
     ]);
     assert!(keep(&mut heard, 3, &answers, start));
-    let found = reuse(&heard, &ids, start + RECHECK / 2).unwrap();
+    let found = recent(&heard, &ids, start + RECHECK / 2);
+    assert_eq!(found.len(), ids.len());
     assert_eq!(found["claude"].signed_in, Some(true));
-    assert!(reuse(&heard, &ids, start + RECHECK).is_none());
+    assert!(recent(&heard, &ids, start + RECHECK).is_empty());
     // A CLI that can answer now and was never asked is asked, not shown as nothing.
-    assert!(reuse(&heard, &["cursor".to_owned()], start).is_none());
+    assert!(recent(&heard, &["cursor".to_owned()], start).is_empty());
     // Answers asked for before a sign-in moved the era on are dropped.
     heard.era = 4;
     let stale = BTreeMap::from([(

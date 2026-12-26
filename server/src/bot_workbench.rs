@@ -80,6 +80,12 @@ const DELTAS: &str = "SELECT json_group_array(e.id) FROM json_each(?1) batch
 
 fn trim_batch(c: &Connection, runs: &[impl serde::Serialize]) -> rusqlite::Result<usize> {
     let tx = c.unchecked_transaction()?;
+    let removed = trim_in(&tx, runs)?;
+    tx.commit()?;
+    Ok(removed)
+}
+
+pub(crate) fn trim_in(tx: &Connection, runs: &[impl serde::Serialize]) -> rusqlite::Result<usize> {
     let ids: String = tx
         .prepare_cached(DELTAS)?
         .query_row([serde_json::to_string(runs).unwrap()], |r| r.get(0))?;
@@ -90,11 +96,8 @@ fn trim_batch(c: &Connection, runs: &[impl serde::Serialize]) -> rusqlite::Resul
         "DELETE FROM bot_chat_entries WHERE event_id IN (SELECT value FROM json_each(?1))",
     )?
     .execute([&ids])?;
-    let removed = tx
-        .prepare_cached("DELETE FROM events WHERE id IN (SELECT value FROM json_each(?1))")?
-        .execute([&ids])?;
-    tx.commit()?;
-    Ok(removed)
+    tx.prepare_cached("DELETE FROM events WHERE id IN (SELECT value FROM json_each(?1))")?
+        .execute([&ids])
 }
 
 fn recent_runs(c: &Connection) -> rusqlite::Result<Vec<String>> {
@@ -207,19 +210,51 @@ pub fn bot_with_main(
     id: &str,
     main: Option<&str>,
 ) -> Result<Value, ApiError> {
+    let value = live_bot(
+        a,
+        c,
+        id,
+        &format!("{} AND b.id=?1", bot_config::BOT_SELECT),
+        |r| bot_config::bot_row(a, r),
+    )?;
+    Ok(bot_config::enrich_batched(a, c, value, main, None)?)
+}
+
+/// Submitting or replaying a message should not calculate a month's usage,
+/// unread previews and the rest of the Bot list while holding the writer.
+pub(crate) fn message_target(a: &crate::App, c: &Connection, id: &str) -> Result<Value, ApiError> {
+    live_bot(
+        a,
+        c,
+        id,
+        "SELECT b.provider,b.project FROM bots b LEFT JOIN bot_metadata m ON m.bot_id=b.id
+         WHERE m.deleted_at IS NULL AND b.id=?1",
+        |r| {
+            Ok(
+                json!({"id": id, "provider": r.get::<_, String>(0)?, "project": r.get::<_, String>(1)?}),
+            )
+        },
+    )
+}
+
+fn live_bot(
+    a: &crate::App,
+    c: &Connection,
+    id: &str,
+    query: &str,
+    read: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<Value>,
+) -> Result<Value, ApiError> {
     if a.hooks.execution().purging(a, id) {
         return Err(ApiError(StatusCode::CONFLICT, WORK_PURGING.into()));
     }
-    let value = c
-        .prepare_cached(&format!("{} AND b.id=?1", bot_config::BOT_SELECT))?
-        .query_row([id], |r| bot_config::bot_row(a, r))
+    c.prepare_cached(query)?
+        .query_row([id], read)
         .map_err(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => {
                 ApiError(StatusCode::NOT_FOUND, "找不到这个 Bot".into())
             }
             other => other.into(),
-        })?;
-    Ok(bot_config::enrich_batched(a, c, value, main, None)?)
+        })
 }
 
 pub fn all(a: &crate::App, c: &Connection) -> rusqlite::Result<Vec<Value>> {

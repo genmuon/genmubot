@@ -8,7 +8,7 @@
 use rusqlite::{Connection, OpenFlags};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 const MAX_IDLE_READERS_SERVER: usize = 4;
@@ -27,6 +27,7 @@ struct ReadDbPoolInner {
     /// Dedicated read-only connection used only for O(1) `PRAGMA data_version` checks on WAL DBs.
     version_conn: Mutex<Option<Connection>>,
     fallback_seq: AtomicU64,
+    checkpointing: AtomicBool,
 }
 
 impl Default for ReadDbPoolInner {
@@ -38,6 +39,7 @@ impl Default for ReadDbPoolInner {
             idle: Mutex::new(Vec::new()),
             version_conn: Mutex::new(None),
             fallback_seq: AtomicU64::new(1),
+            checkpointing: AtomicBool::new(false),
         }
     }
 }
@@ -80,8 +82,45 @@ impl ReadDbPool {
                 idle: Mutex::new(Vec::new()),
                 version_conn: Mutex::new(None),
                 fallback_seq: AtomicU64::new(1),
+                checkpointing: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Start a passive checkpoint before SQLite's normal 1000-page backstop
+    /// can put a disk sync on the next message's COMMIT. A busy DB can wait for
+    /// another turn. Never change the writer's sync or auto-checkpoint settings.
+    pub(crate) fn checkpoint_after_turn(
+        &self,
+        writer: &Connection,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if self.inner.checkpointing.load(Ordering::Relaxed) || self.current_path().is_none() {
+            return None;
+        }
+        let pending = writer
+            .prepare_cached("PRAGMA main.wal_checkpoint(NOOP)")
+            .ok()?
+            .query_row([], |row| Ok(row.get::<_, i64>(1)? - row.get::<_, i64>(2)?))
+            .ok()?;
+        if pending < 640 || self.inner.checkpointing.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let pool = self.clone();
+        let generation = self.inner.generation.load(Ordering::SeqCst);
+        Some(tokio::task::spawn_blocking(move || {
+            // Keep the same file bound until the connection closes, just like a pooled reader.
+            let binding = pool.current_path();
+            if let Some(path) = binding
+                .as_deref()
+                .filter(|_| pool.inner.generation.load(Ordering::SeqCst) == generation)
+            {
+                if let Ok(c) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                {
+                    let _ = c.execute_batch("PRAGMA busy_timeout=0; PRAGMA synchronous=NORMAL; PRAGMA main.wal_checkpoint(PASSIVE);");
+                }
+            }
+            pool.inner.checkpointing.store(false, Ordering::Release);
+        }))
     }
 
     fn current_path(&self) -> RwLockReadGuard<'_, Option<PathBuf>> {
@@ -272,6 +311,45 @@ fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn checkpoint_after_a_turn_releases_backlog_without_reentering_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("turn.db");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA page_size=4096; PRAGMA journal_mode=WAL;
+            PRAGMA synchronous=NORMAL; CREATE TABLE items (body BLOB);
+            INSERT INTO items VALUES(zeroblob(3145728));",
+            )
+            .unwrap();
+        let pool = ReadDbPool::from_connection(&writer);
+        let backlog = || {
+            writer
+                .query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
+                    Ok(row.get::<_, i32>(1)? - row.get::<_, i32>(2)?)
+                })
+                .unwrap()
+        };
+        assert!(backlog() > 750);
+        pool.checkpoint_after_turn(&writer)
+            .expect("large backlog remained on the commit path")
+            .await
+            .unwrap();
+        assert_eq!(backlog(), 0);
+        assert!(pool.checkpoint_after_turn(&writer).is_none());
+        assert_eq!(
+            writer
+                .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get::<_, i32>(0))
+                .unwrap(),
+            1000
+        );
+        assert!(pool.try_pause());
+        assert!(pool
+            .checkpoint_after_turn(&Connection::open_in_memory().unwrap())
+            .is_none());
+    }
 
     #[test]
     fn wal_file_db_reads_concurrently_while_writer_lock_and_tx_are_held() {

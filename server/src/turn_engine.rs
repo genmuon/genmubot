@@ -326,14 +326,8 @@ pub async fn turn_tools(
         }),
         None => a
             .connectors
-            .catalog(a)
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| entry["id"].as_str())
-            .any(|cid| {
-                a.connectors.is_connected(a, cid) && bot_tools::permitted(a, None, cid).is_ok()
-            }),
+            .connected_ids(a)
+            .any(|cid| bot_tools::permitted(a, None, cid).is_ok()),
     };
     let has_provider_connector = a.tool_provider.connector_id().is_some_and(|cid| {
         company_socket.is_some()
@@ -998,7 +992,7 @@ pub fn finish_task(
     id: &str,
     result: Result<(), String>,
 ) -> rusqlite::Result<Option<(&'static str, Option<String>)>> {
-    finish_task_with_fallback(a, c, id, result.map_err(Into::into), true)
+    finish_task_with_fallback(a, c, id, result.map_err(Into::into), true, None)
 }
 
 pub(crate) fn finish_task_with_fallback(
@@ -1007,8 +1001,22 @@ pub(crate) fn finish_task_with_fallback(
     id: &str,
     result: Result<(), AttemptError>,
     allow_compact_fallback: bool,
+    receipt: Option<memory::TurnReceipt<'_>>,
 ) -> rusqlite::Result<Option<(&'static str, Option<String>)>> {
-    let tx = c.unchecked_transaction()?;
+    let mut tx = c.unchecked_transaction()?;
+    // Keep optional bookkeeping independent of the answer, but flush it only once.
+    if let Some(receipt) = receipt {
+        let saved = tx.savepoint().and_then(|sp| {
+            memory::persist_turn_receipt(&sp, receipt)?;
+            sp.commit()
+        });
+        if let Err(error) = saved {
+            if tx.is_autocommit() {
+                return Err(error);
+            }
+            eprintln!("could not save the turn receipt: {error}");
+        }
+    }
     let (mut status, mut data) = match result {
         Ok(()) => (
             "completed",
@@ -1055,6 +1063,8 @@ pub(crate) fn finish_task_with_fallback(
     }
     let changed = tx.execute("UPDATE tasks SET status=?2,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1 AND status IN ('queued','running')",params![id,status])?;
     if changed == 0 {
+        // A concurrent stop may have won. Keep changes observed before it stopped.
+        tx.commit()?;
         return Ok(None);
     }
     routines::finish(&tx, id, status, &mut data)?;
@@ -1078,6 +1088,18 @@ pub(crate) fn finish_task_with_fallback(
     let bot = task_bot(&tx, id)?;
     let room = rooms::room_of(&tx, id);
     let thread = crate::effective_task_thread(a, &tx, id);
+    if status == "completed" {
+        let trimmed = tx.savepoint().and_then(|sp| {
+            bot_workbench::trim_in(&sp, &[id])?;
+            sp.commit()
+        });
+        if let Err(error) = trimmed {
+            if tx.is_autocommit() {
+                return Err(error);
+            }
+            eprintln!("could not trim the finished run: {error}");
+        }
+    }
     tx.commit()?;
     if let Some(bot) = bot {
         sync_hub::bump_chat_for_thread(a, &bot, &thread);
@@ -2157,7 +2179,7 @@ fn refuse_turn(
     error: &rusqlite::Error,
 ) {
     eprintln!("Could not start turn {id}: {error}");
-    let saved = finish_task_with_fallback(a, &c, id, Err(why.into()), false);
+    let saved = finish_task_with_fallback(a, &c, id, Err(why.into()), false, None);
     drop(c);
     match saved {
         // The Bot that handed out this work gets the failure as its report.
@@ -3234,9 +3256,6 @@ async fn execute_prepared_turn(
             .unwrap()
             .extend(bot_tools::deployment::definition(a, bot));
     }
-    // A run on another desktop (or a local warm Codex turn) needs the turn's tool schema list.
-    let remote_tools =
-        (prepared.computer.is_some() || !a.hooks.policy().in_team(a)).then(|| tools.clone());
     // In a team the turn runs in its own sandbox, its tools beside it.
     let node = node::Node::of(
         a,
@@ -3262,19 +3281,30 @@ async fn execute_prepared_turn(
         drop(tx);
         return (Err(reason.into()), slot, false);
     }
+    let mut remote_tools = None;
     let lease = match (sandbox, slot.is_some()) {
         (_, false) => Err(runner::STOPPED.to_owned()),
         // An individual's edited rule does not push a new ceiling to this workbench.
         (_, true) if !actor_file_access(a, bot, id).is_ok_and(|live| live >= prepared.access) => {
             Err("等待期间文件权限变了，请重新发送。".to_owned())
         }
+        // Only the machine starting the CLI needs a listener and a lease file.
+        // The desktop forwards its tool calls to this turn's executor.
+        _ if prepared.computer.is_some() => {
+            remote_tools = Some(tools);
+            Ok(None)
+        }
         #[cfg(unix)]
         (Some(run), _) => sandbox_lease(a, Some(id), run, None, tools, execute.clone())
             .await
             .map(Some),
-        _ => tool_proxy::ToolLease::start(tools, execute.clone(), Some(lease_file(a)))
-            .await
-            .map(Some),
+        _ => {
+            // A local warm Codex turn still needs the tool schema.
+            remote_tools = (!a.hooks.policy().in_team(a)).then(|| tools.clone());
+            tool_proxy::ToolLease::start(tools, execute.clone(), Some(lease_file(a)))
+                .await
+                .map(Some)
+        }
     };
     let lease = match lease {
         Ok(lease) => lease,
@@ -3290,34 +3320,31 @@ async fn execute_prepared_turn(
     if let Some(lease) = &lease {
         lease.revoke_on_stop(stop_rx.clone());
     }
-    let vault_keys = if prepared.in_room || prepared.compact_mode {
-        Default::default()
-    } else {
-        let app_keys = a.clone();
-        let bot_keys_id = bot.to_owned();
-        let task_keys_id = id.to_owned();
-        match tokio::task::spawn_blocking(move || {
-            vault::bot_keys(&app_keys, &bot_keys_id, &task_keys_id)
-        })
-        .await
-        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "保险箱暂不可用".into()))
-        {
-            Ok(Ok(keys)) => keys,
-            Ok(Err(error)) | Err(error) => {
-                drop(tx);
-                drop(lease);
-                #[cfg(unix)]
-                if let Some(run) = sandbox {
-                    end_sandbox(a, Some(id), run).await;
-                }
-                return (Err(error.1.into()), slot, false);
+    // Both file reads belong to this launch. Hand off once and keep the redactions local.
+    let source = (!prepared.in_room && !prepared.compact_mode)
+        .then(|| (a.clone(), bot.to_owned(), id.to_owned()));
+    let project = meta.project.clone();
+    let (vault_keys, kept) = match tokio::task::spawn_blocking(move || {
+        let keys = source
+            .map(|(app, bot, task)| vault::bot_keys(&app, &bot, &task))
+            .transpose()?
+            .unwrap_or_default();
+        Ok((keys, upgrade::kept_values(&project)))
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "保险箱暂不可用".into()))
+    {
+        Ok(Ok(inputs)) => inputs,
+        Ok(Err(error)) | Err(error) => {
+            drop(tx);
+            drop(lease);
+            #[cfg(unix)]
+            if let Some(run) = sandbox {
+                end_sandbox(a, Some(id), run).await;
             }
+            return (Err(error.1.into()), slot, false);
         }
     };
-    let kept_project = meta.project.clone();
-    let kept = tokio::task::spawn_blocking(move || upgrade::kept_values(&kept_project))
-        .await
-        .unwrap_or_default();
     let data = a.data_dir();
     let origins = a.origins();
     let launch = runner::Launch {
@@ -3537,25 +3564,26 @@ async fn settle_attempt(
         }
     }
     let thread = bot_workbench::thread_of(&a.read_db(), id).unwrap_or_default();
-    let _ = memory::record_turn_receipt_async(a, bot, &thread, id).await;
+    let receipt = memory::scan_turn_receipt(a, bot, &thread, id)
+        .await
+        .unwrap_or_default();
     let mut c = a.db();
-    let reported = match finish_task_with_fallback(a, &c, id, result, allow_compact_fallback) {
-        Ok(Some((_, recipient))) => recipient,
-        // Only the call that completed the task can advance the room's queue.
-        Ok(None) => return,
-        Err(error) => {
-            drop(c);
-            pause_for_storage_failure(a, &error);
-            return;
-        }
-    };
+    let reported =
+        match finish_task_with_fallback(a, &c, id, result, allow_compact_fallback, receipt) {
+            Ok(Some((_, recipient))) => recipient,
+            // Only the call that completed the task can advance the room's queue.
+            Ok(None) => return,
+            Err(error) => {
+                drop(c);
+                pause_for_storage_failure(a, &error);
+                return;
+            }
+        };
     if a.hooks.telemetry().enabled(a) {
         record_turn_telemetry(a, &c, id, provider);
     }
-    if let Err(e) = bot_workbench::drop_deltas(&c, Some(id)) {
-        eprintln!("could not trim the finished run: {e}");
-    }
     let next = rooms::pass(a, &mut c, id);
+    a.read_db.checkpoint_after_turn(&c);
     drop(c);
     for member in next {
         bot_workbench::drain(a, &member);
@@ -4542,6 +4570,36 @@ mod tests {
         assert!(slot.is_none());
         assert!(!allow_compact_fallback);
         assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_remote_turn_does_not_need_a_local_tool_lease() {
+        let (mut a, dir) = fixture_bot_with_notes();
+        let data = tempfile::tempdir().unwrap();
+        a.data = Arc::new(data.path().to_path_buf());
+        // Local execution must fail closed. A remote turn should reach the
+        // desktop hook (the test app has no connected desktop).
+        std::fs::write(data.path().join("leases"), "").unwrap();
+        for (id, computer, expected) in [
+            ("local", None, "Cannot create lease directory"),
+            ("remote", Some("studio"), "not available"),
+        ] {
+            a.db()
+                .execute(
+                    "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+                     VALUES(?1,'b','hi','running',?1)",
+                    [id],
+                )
+                .unwrap();
+            let (mut meta, mut prepared) = fixture_prepared(dir.path());
+            prepared.claimed.computer = computer.map(str::to_owned);
+            let (_stop_tx, stop_rx) = watch::channel(false);
+            let (tx, _rx) = tokio::sync::mpsc::channel(16);
+            let (result, ..) =
+                execute_prepared_turn(&a, id, "b", &mut meta, Ok(prepared), &stop_rx, tx).await;
+            let error = result.unwrap_err().message;
+            assert!(error.ends_with(expected), "{id}: {error}");
+        }
     }
 
     #[cfg(unix)]

@@ -135,7 +135,7 @@ pub fn definitions_with_provider(
     widgets: bool,
 ) -> Value {
     let empty = json!({"type":"object","properties":{},"additionalProperties":false});
-    let mut tools = json!([
+    let mut list = vec![
         ask_user_tool(),
         tool("send_file", "将工作目录文件（<=25 MB）发到对话供用户直接预览，交付成果文件时用它而非只报路径。", json!({
             "type":"object",
@@ -264,6 +264,9 @@ pub fn definitions_with_provider(
             "properties":{"id":{"type":"string"}}
         })),
         tool("island_guide", "读取交互回复卡和挂件开发指南（零件、图标、棋类、ctx、数据源、读写接口与规则）；新建或改挂件代码前先调一次。", empty.clone()),
+    ];
+    if widgets {
+        list.extend([
         tool("island_list", "列出本 Bot 的挂件。", empty),
         tool("island_read", "读取挂件代码与已存数据（修改前先读；也可读用户 @ 的其他 Bot 挂件）。", json!({
             "type":"object",
@@ -297,10 +300,7 @@ pub fn definitions_with_provider(
             "additionalProperties":false,
             "properties":{"id":{"type":"string"}}
         }))
-    ]);
-    let list = tools.as_array_mut().expect("A tool list");
-    if !widgets {
-        list.retain(|tool| !tool["name"].as_str().is_some_and(super::widget_tool));
+        ]);
     }
     if team {
         list.extend(space_tools(company));
@@ -357,7 +357,7 @@ pub fn definitions_with_provider(
     if computer_use {
         list.extend(computer::definitions());
     }
-    tools
+    Value::Array(list)
 }
 /// The paths are relative to the selected space. Older workbenches only have personal storage.
 fn space_tools(company: bool) -> [Value; 7] {

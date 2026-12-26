@@ -1,6 +1,17 @@
 use super::*;
 
 #[test]
+fn a_pending_provider_has_no_login_verdict_or_destructive_actions() {
+    let row = json!({"id":"codex","installed":true,"enabled":true,"checking":true});
+    assert!(!can_be_default(&row));
+    assert_eq!(cli_status(&row, None), tr("正在读取…"));
+    let actions = cli_management(&State::default(), &row, None);
+    assert!(!actions.can_logout && !actions.can_uninstall);
+    let job = json!({"stage":"signing_in"});
+    assert_eq!(cli_status(&row, Some(&job)), tr("等你登录"));
+}
+
+#[test]
 fn a_failed_turn_does_not_offer_an_unconfirmed_cli_as_the_default() {
     let row = json!({"id": "antigravity", "installed": true, "enabled": true, "signed_in": null, "login_unconfirmed": true});
     assert!(!can_be_default(&row));
@@ -90,6 +101,35 @@ fn has_text(rt: &rune::Runtime<State>, needle: &str) -> bool {
 }
 
 #[test]
+fn a_login_result_cannot_move_a_cli_under_the_pointer() {
+    for width in [480.0, 1180.0] {
+        let mut s = State {
+            ready: true,
+            fixture: true,
+            panel: Some("providers".into()),
+            ..State::default()
+        };
+        s.panel_cache.insert(
+            "/providers".into(),
+            json!({"providers": [
+                {"id":"codex","name":"Codex","enabled":true,"checking":true},
+                {"id":"claude","name":"Claude Code","enabled":true,"checking":true}
+            ]}),
+        );
+        let mut rt = render_providers_at(s, (width, 800.0));
+        let before = rt.find("provider-toggle-codex").unwrap();
+        update_providers(&mut rt, |s| {
+            s.panel_cache.get_mut("/providers").unwrap()["providers"][1] = json!({
+                "id":"claude","name":"Claude Code","enabled":true,"installed":true,"signed_in":true
+            });
+        });
+        assert_eq!(rt.find("provider-toggle-codex"), Some(before));
+        update_providers(&mut rt, clear_node_edits);
+        assert_eq!(rt.find("provider-toggle-claude"), Some(before));
+    }
+}
+
+#[test]
 fn cards_carry_no_guidance_lines_and_zero_cli_vendors_never_ask_to_install_a_cli() {
     let mut s = State {
         ready: true,
@@ -133,6 +173,13 @@ fn cards_carry_no_guidance_lines_and_zero_cli_vendors_never_ask_to_install_a_cli
             .insert("providers-open".into(), TextEdit::new("opencode-custom"));
     });
     assert!(has_text(&rt, "需要先安装 OpenCode"));
+    update_providers(&mut rt, |s| {
+        let row = &mut s.panel_cache.get_mut("/providers").unwrap()["providers"][2];
+        row["installed"] = Value::Null;
+        row["checking"] = true.into();
+    });
+    assert!(has_text(&rt, "正在读取…"));
+    assert!(!has_text(&rt, "需要先安装"));
 
     // Zero external CLI entries at all (`providers: []`): DeepSeek still asks for no CLI.
     update_providers(&mut rt, |s| {

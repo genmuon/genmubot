@@ -1741,7 +1741,7 @@ fn signal_stopped(a: &App) -> rusqlite::Result<()> {
     if registered.is_empty() {
         return Ok(());
     }
-    let c = a.db();
+    let c = a.read_db();
     let mut stopped = c.prepare_cached(
         "SELECT id FROM tasks WHERE id IN (SELECT value FROM json_each(?1)) AND status='stopped'",
     )?;

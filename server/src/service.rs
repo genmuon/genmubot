@@ -319,6 +319,10 @@ fn finish_terminal_path() {
     }
 }
 
+pub(crate) fn terminal_path_known() -> bool {
+    *terminal_path_ready().borrow()
+}
+
 /// Waits for a background `spawn_terminal_path` refresh to finish; returns immediately when no
 /// refresh is in flight.
 pub async fn wait_terminal_path() {
@@ -828,7 +832,29 @@ pub mod tests {
         let (a, _folder) = crate::tests::with_bot();
         begin_terminal_path();
         crate::providers::warm(&a);
-        let listing = crate::providers::engines_here(axum::extract::State(a.clone()), None);
+        let preview = tokio::time::timeout(
+            Duration::from_millis(500),
+            crate::providers::engines_here(
+                axum::extract::State(a.clone()),
+                Some(axum::Extension(crate::providers::SettingsPreview(0))),
+                None,
+            ),
+        )
+        .await
+        .expect("API settings must not wait for the login shell")
+        .unwrap()
+        .0;
+        let pending = preview["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "claude")
+            .unwrap();
+        assert_eq!(pending["checking"], true);
+        assert!(pending["installed"].is_null());
+        assert!(pending["signed_in"].is_null());
+        assert!(!home().join("wrong-copy").exists());
+        let listing = crate::providers::engines_here(axum::extract::State(a.clone()), None, None);
         tokio::pin!(listing);
         assert!(
             tokio::time::timeout(Duration::from_millis(40), &mut listing)
@@ -848,7 +874,7 @@ pub mod tests {
             .filter(|p| p["id"] == "claude");
         assert_eq!(claude.next().unwrap()["signed_in"], true);
         assert!(claude.next().is_none());
-        let second = crate::providers::engines_here(axum::extract::State(a.clone()), None)
+        let second = crate::providers::engines_here(axum::extract::State(a.clone()), None, None)
             .await
             .unwrap();
         assert_eq!(second.0["providers"], response["providers"]);

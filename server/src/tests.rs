@@ -487,6 +487,71 @@ async fn failed_terminal_save_pauses_work_and_reports_storage_error() {
     assert_eq!(terminal, 0);
     assert!(a.shutting_down.load(Ordering::SeqCst));
 }
+
+#[tokio::test]
+async fn a_failed_terminal_write_cannot_publish_a_memory_receipt() {
+    let (a, _d) = with_bot();
+    a.db().execute_batch(
+        "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','hello','running','t');
+         INSERT INTO turn_memory_baselines(task_id,memory_hash,memory_text,skills_json) VALUES('t','','','{}');
+         CREATE TRIGGER fail_last BEFORE INSERT ON events WHEN NEW.kind='completed'
+         BEGIN SELECT RAISE(ABORT,'terminal write failure'); END;",
+    ).unwrap();
+    settings::set(&a.db(), "memory_shared:t", "changed").unwrap();
+    crate::turn_engine::settle_turn(
+        &a,
+        "t",
+        "b",
+        "codex",
+        Ok(()),
+        true,
+        tokio::spawn(async { Ok(()) }),
+    )
+    .await;
+    let c = a.db();
+    // Shutdown interrupts the turn and deliberately clears all interrupted baselines.
+    // A receipt from the rolled-back reply must not survive that interruption.
+    assert_eq!(task(&c, "t").unwrap()["status"], "interrupted");
+    assert!(!c
+        .prepare("SELECT 1 FROM turn_memory_receipts WHERE task_id='t'")
+        .unwrap()
+        .exists([])
+        .unwrap());
+    assert!(a.shutting_down.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn optional_trim_failure_keeps_both_the_reply_and_the_stream_entry() {
+    let (a, _d) = with_bot();
+    a.db().execute_batch(
+        r#"INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','hello','running','t');
+           INSERT INTO turn_memory_baselines(task_id,memory_hash,memory_text,skills_json) VALUES('t','','','{}');
+           INSERT INTO events(id,task_id,kind,data) VALUES(33,'t','output','{"type":"stream_event","event":{"type":"content_block_delta"}}');
+           INSERT INTO bot_chat_entries(bot_id,task_id,source_key,kind,event_id,created_at)
+           VALUES('b','t','output:33','event',33,'2026-01-01T00:00:00Z');
+           CREATE TRIGGER fail_trim BEFORE DELETE ON events WHEN OLD.id=33
+           BEGIN SELECT RAISE(ABORT,'trim failure'); END;"#,
+    ).unwrap();
+    crate::turn_engine::settle_turn(
+        &a,
+        "t",
+        "b",
+        "codex",
+        Ok(()),
+        true,
+        tokio::spawn(async { Ok(()) }),
+    )
+    .await;
+    let c = a.db();
+    assert_eq!(task(&c, "t").unwrap()["status"], "completed");
+    assert!(!a.shutting_down.load(Ordering::SeqCst));
+    assert!(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_chat_entries JOIN events ON events.id=event_id WHERE event_id=33)
+            AND NOT EXISTS(SELECT 1 FROM turn_memory_baselines WHERE task_id='t')",
+        [], |r| r.get::<_, bool>(0)
+    ).unwrap());
+}
+
 #[tokio::test]
 async fn output_write_failure_rolls_back_the_batch_and_fails_the_task() {
     let (a, _d) = with_bot();
@@ -3198,6 +3263,7 @@ fn finish_task_respects_runner_stopped_and_preflight_errors_for_compact() {
             "cmp-preflight",
             Err("平台下架了这个 Bot。要继续用，到 Bot 详情里点继续运行。".into()),
             false,
+            None,
         )
         .unwrap(),
         Some(("failed", None))
@@ -3234,6 +3300,7 @@ fn finish_task_respects_runner_stopped_and_preflight_errors_for_compact() {
             "cmp-model-err",
             Err("upstream rate limit 429".into()),
             true,
+            None,
         )
         .unwrap(),
         Some(("completed", None))
@@ -3363,6 +3430,14 @@ async fn oss_desktop_service_router_serves_workbench_without_genmu_id() {
         .await
         .unwrap();
     assert_eq!(vault.status(), StatusCode::OK);
+}
+
+#[test]
+fn a_chat_response_keeps_the_same_weak_etag_across_updates() {
+    assert_eq!(
+        crate::compute_weak_etag(b"abc"),
+        r#"W/"ba7816bf8f01cfea414140de5dae2223""#
+    );
 }
 
 #[test]

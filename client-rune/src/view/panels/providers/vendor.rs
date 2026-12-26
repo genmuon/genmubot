@@ -105,6 +105,9 @@ pub(super) fn row(
                 .then(|| cli.filter(|p| p["installed"] != true))
                 .flatten()
                 .map(|p| {
+                    if p["checking"] == true {
+                        return tr("正在读取…");
+                    }
                     let install = format!(
                         "{} {}",
                         tr("需要先安装"),

@@ -944,9 +944,9 @@ async fn send_as(
         let mut c = a.db.lock().unwrap();
         let tx = c.transaction()?;
         check_accepting(&a)?;
-        let bot = bot(&a, &tx, &bot_id)?;
+        let bot = message_target(&a, &tx, &bot_id)?;
         room = bot["provider"] == rooms::PROVIDER;
-        if room && bot["room_mode"] != rooms::MODE_COMMANDER {
+        if room && rooms::mode(&tx, &bot_id)? != rooms::MODE_COMMANDER {
             return Err(conflict("请在协作页面管理成员"));
         }
         if (m.queue && m.supplement.is_some())
@@ -1771,6 +1771,32 @@ pub fn freeze_queued_prompt(tx: &rusqlite::Transaction<'_>, task: &str) -> rusql
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submitting_uses_only_a_live_bots_routing_fields() {
+        let (a, _folder) = crate::tests::with_bot();
+        let c = a.db();
+        let id: String = c
+            .query_row("SELECT id FROM bots LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let details = bot(&a, &c, &id).unwrap();
+        assert_eq!(
+            message_target(&a, &c, &id).unwrap(),
+            json!({"id": id, "project": details["project"], "provider": details["provider"]})
+        );
+        c.execute(
+            "INSERT INTO bot_metadata(bot_id,deleted_at) VALUES(?1,'gone')
+               ON CONFLICT(bot_id) DO UPDATE SET deleted_at=excluded.deleted_at",
+            [&id],
+        )
+        .unwrap();
+        for missing in [id.as_str(), "not-a-bot"] {
+            assert_eq!(
+                message_target(&a, &c, missing).unwrap_err().0,
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
 
     #[tokio::test]
     async fn plan_mode_persists_echoes_in_chat_and_validates() {

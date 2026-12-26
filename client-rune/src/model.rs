@@ -3,7 +3,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{
     borrow::{Borrow, Cow},
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::{HashMap, HashSet},
     hash::Hash,
     ops::{Index, IndexMut},
@@ -1578,6 +1578,7 @@ pub struct State {
     pub panel_cache: PanelCache,
     pub routines: crate::view::panels::routines::RoutinesState,
     pub providers_computer: Option<String>,
+    pub(crate) providers_order: OnceCell<Vec<String>>,
     pub(crate) repair: Option<crate::view::notice::repair::Return>,
     pub(crate) providers_computers_checked: Option<Instant>,
     /// `/settings` is asked for and not answered yet.
@@ -1909,6 +1910,7 @@ impl Default for State {
             message_menu: None,
             panel_cache: PanelCache::new(),
             providers_computer: None,
+            providers_order: OnceCell::new(),
             repair: None,
             providers_computers_checked: None,
             settings_pending: false,
@@ -3342,20 +3344,18 @@ impl State {
     /// The providers page's list. Another desktop's tab shows only that desktop's own: until it has
     /// answered, the primary's list with its live switches would be saved as that desktop's.
     pub fn providers_data(&self) -> &Value {
+        let page = self.providers_page();
         self.panel_cache
-            .get(&self.providers_page())
+            .get(&providers_preview_path(&page, 0))
+            .or_else(|| self.panel_cache.get(&page))
             .unwrap_or(&Value::Null)
     }
 
     /// The CLI sign-ins and upgrades the providers page shows: another desktop's come with its
     /// list, this one's with the bootstrap.
     pub fn cli_source(&self) -> &Value {
-        static NONE: Value = Value::Null;
         match &self.providers_computer {
-            Some(_) => self
-                .panel_cache
-                .get(&self.providers_page())
-                .unwrap_or(&NONE),
+            Some(_) => self.providers_data(),
             None => &self.boot,
         }
     }
@@ -4465,7 +4465,20 @@ pub fn providers_on(computer: Option<&str>) -> String {
     }
 }
 
-/// Whether `path` reads a primary or work-computer CLI providers page.
+pub(crate) fn providers_preview_path(path: &str, pending: usize) -> String {
+    let sep = if path.contains('?') { '&' } else { '?' };
+    format!("{path}{sep}preview={pending}")
+}
+
+pub(crate) fn providers_checking(value: &Value) -> usize {
+    value
+        .list("providers")
+        .iter()
+        .filter(|row| row["checking"] == true)
+        .count()
+}
+
+/// Whether the path reads a primary or work-computer CLI providers page.
 pub(crate) fn is_providers_read(path: &str) -> bool {
     path == "/providers" || path.starts_with("/providers?computer=")
 }

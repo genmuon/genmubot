@@ -781,7 +781,7 @@ pub(super) async fn check_for_message(
     }
     {
         let c = a.read_db();
-        let bot = bot_workbench::bot(a, &c, bot_id)?;
+        let bot = bot_workbench::message_target(a, &c, bot_id)?;
         bot_workbench::validate_thread(&c, bot_id, thread)?;
         if member {
             only_in(&c, ids, thread)?;

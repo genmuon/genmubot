@@ -1230,12 +1230,14 @@ pub(crate) fn compact_cold_resumed_turns(turns: &mut [Turn]) {
 
 pub(crate) fn load_turn_session(dir: Option<&Path>, id: &str) -> Result<Vec<Turn>, String> {
     let dir = dir.ok_or(NO_HISTORY)?;
-    let raw: Value = bridge_extras::read_session(dir, id)?;
-    let mut turns = if let Value::Array(contents) = raw {
-        // Backward-compatible read of legacy raw Gemini `contents` session files on disk.
+    let bytes = bridge_extras::read_session(dir, id)?;
+    // Only legacy Gemini arrays need an intermediate JSON tree. Decode the
+    // versioned history straight into its final representation on every resume.
+    let mut turns = if bytes.trim_ascii_start().starts_with(b"[") {
+        let contents: Vec<Value> = serde_json::from_slice(&bytes).map_err(|_| NO_HISTORY)?;
         close_last_turn(crate::gemini_bridge::legacy_contents_to_turns(&contents)?)?
     } else {
-        let saved: SessionFile = serde_json::from_value(raw).map_err(|_| NO_HISTORY.to_owned())?;
+        let saved: SessionFile = serde_json::from_slice(&bytes).map_err(|_| NO_HISTORY)?;
         if saved.version != 1 {
             return Err(NO_HISTORY.into());
         }
