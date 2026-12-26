@@ -2912,6 +2912,35 @@ mod tests {
     }
 
     #[test]
+    fn review_a_second_question_in_the_same_thread_also_waits_for_confirm() {
+        let mut s = State::default();
+        crate::fixtures::review_queue(&mut s);
+        s.review = None;
+        s.waiting[1]["bot_id"] = s.waiting[0]["bot_id"].clone();
+        s.messages
+            .push(json!({"id":"3","entry":3,"role":"question","text":"","action":s.waiting[1]}));
+        review::start(&mut s, &mut rune::Tx::default(), false);
+        let mut rt = Runtime::new(
+            s,
+            crate::fixtures::window,
+            (390., 844.),
+            Env::new(false, 1.),
+        );
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        tap(&mut rt, "question-option-design-0-0");
+        tap(&mut rt, "question-option-design-0-1");
+        assert!(!rt.state.actions.iter().any(Action::is_mutation));
+        tap(&mut rt, "answer-submit-design");
+        let mut sent = rt.state.actions.iter().filter(|a| a.is_mutation());
+        assert!(
+            matches!(sent.next(), Some(Action::Answer { id, answer, .. }) if id == "design" && answer == "暖砂色")
+        );
+        assert!(sent.next().is_none());
+    }
+
+    #[test]
     fn review_waits_for_confirm_on_a_phone_and_a_desktop() {
         for size in [(390., 844.), (1180., 800.)] {
             let mut s = State::default();

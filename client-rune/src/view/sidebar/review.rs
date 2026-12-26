@@ -382,10 +382,14 @@ pub(in crate::view) fn bar(s: &State, k: &Kit) -> Option<El> {
     Some(card)
 }
 
-pub(in crate::view) fn current(s: &State, id: &str, hash: &str) -> bool {
-    s.review
-        .as_ref()
-        .is_some_and(|r| r.items[0].id == id && r.items[0].hash == hash && r.items[0].shown(s))
+pub(in crate::view) fn includes(s: &State, id: &str, hash: &str) -> bool {
+    // A conversation can show several cards at once. Picking an option on
+    // any queued card is reversible. Only the active receipt advances the queue.
+    s.review.as_ref().is_some_and(|r| {
+        r.items
+            .iter()
+            .any(|item| item.id == id && item.hash == hash && item.shown(s))
+    })
 }
 
 #[cfg(test)]

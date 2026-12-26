@@ -3289,7 +3289,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
             connect_card(s, k, action, service, &mut body, &mut footer);
         } else if pending {
             let questions = questions.cloned().unwrap_or_default();
-            let reviewing = super::sidebar::review::current(s, &id, &payload_hash);
+            let reviewing = super::sidebar::review::includes(s, &id, &payload_hash);
             let instant = !reviewing && questions.len() == 1 && questions[0]["multiple"] != true;
             // Several questions come one at a time, like Codex: answer one, the next takes its place.
             let count = questions.len();
