@@ -542,8 +542,9 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                         link
                     }
                 });
-                let header_row = row()
-                    .w_full()
+                let stamp = row()
+                    .min_w(0.0)
+                    .shrink()
                     .gap(6.0)
                     .center_y()
                     .flex_wrap()
@@ -552,7 +553,13 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                         run_tone(raw_status),
                         k,
                     ))
-                    .children(time_label.map(|label| muted(label, k).grow(1.0).min_w(0.0)))
+                    .children(time_label.map(|label| muted(label, k).shrink().min_w(0.0)));
+                let actions = row()
+                    .center_y()
+                    .flex_wrap()
+                    .min_w(0.0)
+                    .shrink()
+                    .gap(6.0)
                     .children(retry_failed)
                     .child(
                         super::super::link_capsule(
@@ -570,6 +577,14 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                             },
                         ),
                     );
+                let header_row = row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(6.0)
+                    .child(stamp)
+                    .child(actions);
                 let mut record = col()
                     .key(format!("{prefix}-run-{rid}-{index}"))
                     .w_full()

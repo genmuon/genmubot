@@ -258,28 +258,37 @@ fn comparison(
     let (changes, same) = compare(before[field].as_str()?, now[field].as_str()?)?;
     let key = format!("report-{prefix}-{task}-{old}");
     let full = s.edits.contains_key(&key);
+    let items = [
+        ("changes", tr("只看变化"), false, &icons::CHART_COLUMN),
+        ("full", tr("全文"), true, &panels::icons::FILE_TEXT),
+    ];
+    let room = s.widgets.reply_room.get();
+    let narrow = field == "text"
+        && room > 0.0
+        && tabs::text_width(k, items.iter().map(|(_, name, ..)| name.as_str())) > room;
     let mut strip = tabs::choices(k, &key, "本期变化");
-    for (id, name, details) in [("changes", "只看变化", false), ("full", "全文", true)] {
+    for (id, name, details, glyph) in items {
         let toggle = key.clone();
-        strip = strip.child(tabs::choice(
-            k,
-            &format!("{key}-{id}"),
-            &tr(name),
-            details == full,
-            false,
-            move |s| {
-                if s.edits.contains_key(&toggle) != details {
-                    s.toggle_edit_flag(&toggle);
-                }
-            },
-        ));
+        let choose = move |s: &mut State| {
+            if s.edits.contains_key(&toggle) != details {
+                s.toggle_edit_flag(&toggle);
+            }
+        };
+        let id = format!("{key}-{id}");
+        let selected = details == full;
+        strip = strip.child(if narrow && !selected {
+            tabs::compact(k, &key, &id, (&name, glyph), false, false, choose)
+        } else {
+            let tab = tabs::choice(k, &id, &name, selected, false, choose);
+            if narrow { tab.px(6.0) } else { tab }
+        });
     }
     let mut body = col()
         .key(format!("{key}-body"))
         .min_w(0.0)
         .w_full()
         .gap(4.0)
-        .child(strip.self_start());
+        .child(strip.self_start().max_w_full());
     if full {
         return Some((body, false));
     }
@@ -395,6 +404,38 @@ mod tests {
         col()
             .w_full()
             .children(history(s, &kit, "test", &s.messages[0], &s.messages[1..]))
+    }
+
+    #[test]
+    fn chat_comparison_keeps_both_actions_within_the_bubble_and_switches_back() {
+        let s = State::default();
+        let room = 106.;
+        s.widgets.reply_room.set(room);
+        let mut rt = Runtime::new(
+            s,
+            |s, _| {
+                let old = json!({"task_id":"old","text":"Total: 12"});
+                let new = json!({"task_id":"new","text":"Total: 15"});
+                chat(s, &crate::theme::kit(false), &old, &new).unwrap().0
+            },
+            (room, 320.),
+            Env::new(false, 1.),
+        );
+        rt.frame(0.);
+        for (target, full) in [("full", true), ("changes", false)] {
+            rt.settle_all();
+            rt.frame(0.);
+            let key = "report-chat-new-old";
+            for tab in ["changes", "full"] {
+                let [x, _, width, _] = rt.presented(&format!("{key}-{tab}")).unwrap().0;
+                assert!(x >= 0. && width >= 24. && x + width <= room + 1.);
+            }
+            let (x, y) = rt.find(&format!("{key}-{target}")).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+            assert_eq!(rt.state.edits.contains_key(key), full);
+        }
     }
 
     #[test]

@@ -403,6 +403,8 @@ pub(super) fn recovery_button(
                 .flex_wrap()
                 .gap(8.0)
                 .min_w(0.0)
+                .max_w_full()
+                .shrink()
                 .child(choose)
                 .child(usage),
             None => choose,
@@ -447,6 +449,8 @@ pub(super) fn recovery_button(
             .flex_wrap()
             .gap(6.0)
             .min_w(0.0)
+            .max_w_full()
+            .shrink()
             .child(setup)
             .child(
                 text(name.clone())
@@ -454,9 +458,9 @@ pub(super) fn recovery_button(
                     .help(name)
                     .font(font(k, 12.0, 400.0))
                     .color(k.c.text_muted)
-                    .max_w(130.0)
                     .min_w(0.0)
-                    .truncate(),
+                    .shrink()
+                    .wrap_anywhere(),
             )
     } else {
         setup
@@ -861,6 +865,49 @@ mod tests {
                 .is_none()
             );
         }
+    }
+
+    #[test]
+    fn recovery_keeps_the_device_and_action_inside_a_narrow_reply() {
+        let name = "MacStudio-Operations-Second-Floor";
+        let mut s = State {
+            ready: true,
+            bots_loaded: true,
+            selected: Some("helper".into()),
+            bots: vec![json!({"id":"helper","provider":"codex"})],
+            messages: vec![json!({
+                "role":"assistant","task_id":"mobile","failed":true,"retryable":true,
+                "run":{"provider":"codex","execution_node":"studio"},
+                "text":tr("执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态")
+            })],
+            ..Default::default()
+        };
+        s.panel_cache.insert(
+            "/computers".into(),
+            json!({"computers":[{"id":null},{"id":"studio","name":name}]}),
+        );
+        s.widgets.reply_room.set(160.);
+        let mut rt = Runtime::new(s, failed_turn, (218.0, 700.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let [bx, by, bw, bh] = rt.presented("message-bubble").unwrap().0;
+        for key in [
+            "retry-mobile",
+            "open-models-error-mobile",
+            "ask-cat-error-mobile",
+        ] {
+            let [x, y, w, h] = rt.presented(key).unwrap().0;
+            assert!(x >= bx && x + w <= bx + bw + 1., "{key}");
+            assert!(y >= by && y + h <= by + bh + 1., "{key}");
+        }
+        let all = rt.elements();
+        let [left, _, width, height] = all
+            .iter()
+            .find(|e| e.text.as_deref() == Some(name))
+            .unwrap()
+            .rect;
+        assert!(left >= bx && left + width <= bx + bw + 1. && height > 22.0);
     }
 
     #[test]

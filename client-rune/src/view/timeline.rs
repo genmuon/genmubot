@@ -1594,7 +1594,7 @@ pub(super) fn message_row_indexed(
                     .gap(8.0)
                     .center_y()
                     .flex_wrap()
-                    .self_start()
+                    .w_full()
                     .children(retry)
                     .children(setup_models)
                     .children(ask_cat),
@@ -1815,7 +1815,14 @@ pub(super) fn message_row_indexed(
             // Keep an answer's actions visible below the words. A touch can reach them without
             // discovering a hover gesture, and they stay clear of text selection.
             if keyed {
-                bubble = bubble.child(controls.key("reply-actions").self_start().gap(2.0));
+                bubble = bubble.child(
+                    controls
+                        .key("reply-actions")
+                        .self_start()
+                        .max_w_full()
+                        .flex_wrap()
+                        .gap(2.0),
+                );
             }
         } else {
             tools = Some(
@@ -3439,11 +3446,25 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                 let next = step_key.clone();
                 let answer_focused = s.edit(&text_key).focused;
                 let off = !s.ready || s.busy;
+                use super::choice_group::{ANSWER_GAP, ANSWER_SIDE, NUMBER_KEY};
+                let hint = tr("直接回答");
+                let face = font(k, 15.0, 400.0);
+                // The question bubble has 12pt extra inset. Keep the answer hint
+                // ahead of the decorative pen when large text leaves little room.
+                let room = (s.widgets.reply_room.get() - 12.).clamp(0., 320.);
+                let show_pen = has_options
+                    && (room == 0.0
+                        || rune::text::measure(&hint, &[], face, None).0.ceil()
+                            + ANSWER_SIDE
+                            + NUMBER_KEY
+                            + ANSWER_GAP
+                            + 8.0
+                            <= room);
                 let input = TextInput::new(&s.edit(&text_key))
                     .width(None)
-                    .text_style(font(k, 15.0, 400.0))
-                    .label(format!("{prompt}：{}", tr("直接回答")))
-                    .placeholder(tr("直接回答"))
+                    .text_style(face)
+                    .label(format!("{prompt}：{hint}"))
+                    .placeholder(hint)
                     .disabled(off)
                     .on_edit(move |s: &mut State| s.edit_mut(&bind))
                     .on_change(move |s: &mut State, _| {
@@ -3463,8 +3484,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                     .plain()
                     .build(k);
                 let mut line = row().w_full().center_y();
-                if has_options {
-                    use super::choice_group::{ANSWER_GAP, NUMBER_KEY};
+                if show_pen {
                     // Where the numbers stand, a pen: this row is written, not pressed. The
                     // field brings 8 of its own room, so its words start under the answers'.
                     line = line.gap(ANSWER_GAP - 8.0).child(
@@ -3506,8 +3526,8 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                     // A press on its pen or its padding is a press in its field.
                     .role("textbox")
                     .min_h(super::choice_group::ANSWER_ROW);
-                if has_options {
-                    answer_well = answer_well.pl(super::choice_group::ANSWER_SIDE);
+                if show_pen {
+                    answer_well = answer_well.pl(ANSWER_SIDE);
                 }
                 if !answer_focused {
                     answer_well = answer_well.fill(crate::theme::inset_fill(k));
@@ -3516,14 +3536,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                     }
                 }
                 field = field.child(answer_well);
-                body.push(
-                    col()
-                        // Its bubble is this much tighter than a reply's.
-                        .min_w((s.widgets.reply_room.get() - 12.).clamp(0., 320.))
-                        .gap(14.0)
-                        .child(heading)
-                        .child(field),
-                );
+                body.push(col().min_w(room).gap(14.0).child(heading).child(field));
             }
             let toggle = skip_key.clone();
             footer.push(ghost_off(
@@ -4266,6 +4279,8 @@ fn ask_cat_failed_button(k: &Kit, key: String, prompt: String) -> El {
             row()
                 .gap(4.0)
                 .center_y()
+                .min_w(0.0)
+                .shrink()
                 .child(rune::icon(&icons::PAW, 13.0).color(ink).a11y_hidden())
                 .child(
                     text(tr("问小猫"))
@@ -4277,6 +4292,9 @@ fn ask_cat_failed_button(k: &Kit, key: String, prompt: String) -> El {
         })
         .on_press(move |s: &mut State| super::sidebar::ask_cat(s, Some(prompt.clone())))
         .build_keeps_typing(k)
+        .shrink()
+        .max_w_full()
+        .py(2.0)
         .key(key)
 }
 
