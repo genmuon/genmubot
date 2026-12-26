@@ -426,19 +426,12 @@ fn report<H: Host>(
         .map(str::trim)
         .filter(|e| !e.is_empty());
     if !quota_groups.is_empty() || computer.is_some() {
-        body = body.child(
-            col()
-                .key("usage-limits")
-                .w_full()
-                .min_w(0.0)
-                .gap(6.0)
-                .child(super::extras::heading_with(k, "额度", computer))
-                .children(if !quota_groups.is_empty() {
-                    Some(bubble(limit_list(quota_groups, k, width), k))
-                } else {
-                    quota_error.map(|err| bubble(note(err, k).px(10.0).py(8.0), k))
-                }),
-        );
+        let lines = if !quota_groups.is_empty() {
+            Some(limit_list(quota_groups, k, width))
+        } else {
+            quota_error.map(|err| note(err, k).px(10.0).py(8.0))
+        };
+        body = body.child(super::section(k, "额度", computer, lines).key("usage-limits"));
     }
     body = body.children(controls);
     if let Some(error) = &s.usage.error {

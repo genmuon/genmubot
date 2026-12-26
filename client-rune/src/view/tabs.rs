@@ -21,7 +21,7 @@ const GAP: f32 = 2.0;
 const TEXT_PAD: f32 = 12.0;
 
 /// Natural width of a strip of text choices, including the track and key insets.
-pub(super) fn text_width<'a>(k: &Kit, names: impl Iterator<Item = &'a str>) -> f32 {
+pub fn text_width<'a>(k: &Kit, names: impl Iterator<Item = &'a str>) -> f32 {
     let font = crate::theme::font(k, 12.0, 500.0);
     names.fold(2.0 * INSET - GAP, |width, name| {
         width + GAP + 2.0 * TEXT_PAD + rune::text::measure(name, &[], font, None).0.ceil()

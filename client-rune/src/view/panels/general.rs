@@ -240,27 +240,30 @@ pub(super) fn general(s: &State, k: &Kit) -> El {
             s.developer = !s.developer;
         },
     );
-    let basics = group(k)
-        .key("general-preferences")
-        .child(setting_row("语言", languages, k))
-        .child(divider(k))
-        .child(setting_row("货币", currencies, k))
-        .child(divider(k))
-        .child(setting_row("发送消息", send_keys, k));
-    let mut alerts = group(k)
-        .key("general-notifications-group")
-        .child(switch_row(
-            k,
-            "general-notifications",
-            "回复完成或需要你时通知",
-            s.notify,
-            false,
-            |s| {
-                s.notify = !s.notify;
-            },
-        ));
+    let basics = super::section(
+        k,
+        "基本",
+        None,
+        [
+            setting_row("语言", languages, k),
+            setting_row("货币", currencies, k),
+            setting_row("发送消息", send_keys, k),
+            shared_memory(k),
+        ],
+    )
+    .key("general-preferences");
+    let mut alerts = vec![switch_row(
+        k,
+        "general-notifications",
+        "回复完成或需要你时通知",
+        s.notify,
+        false,
+        |s| {
+            s.notify = !s.notify;
+        },
+    )];
     if s.notify {
-        alerts = alerts.child(divider(k)).child(switch_row(
+        alerts.push(switch_row(
             k,
             "general-notification-preview",
             "通知中显示消息预览",
@@ -339,38 +342,14 @@ pub(super) fn general(s: &State, k: &Kit) -> El {
             crate::usage::toggle,
         ));
     }
-    let has_advanced = !advanced_rows.is_empty();
-    let mut advanced = group(k).key("general-advanced");
-    for (at, line) in advanced_rows.into_iter().enumerate() {
-        if at > 0 {
-            advanced = advanced.child(divider(k));
-        }
-        advanced = advanced.child(line);
-    }
-    // A settings section: 5pt under the heading.
-    let section = |title: &str, card: El| {
-        col()
-            .w_full()
-            .gap(5.0)
-            .child(super::extras::heading(k, title, None))
-            .child(card)
-    };
     let mut body = col()
         .w_full()
         .gap(16.0)
         .key("general-settings")
-        // The shared memory hangs just under the basics, as one section.
-        .child(section("基本", basics).child(shared_memory(k)))
-        .child(section("通知", alerts));
+        .child(basics)
+        .child(super::section(k, "通知", None, alerts).key("general-notifications-group"));
     if !computer.is_empty() {
-        let mut card = group(k).key("general-machine");
-        for (at, line) in computer.into_iter().enumerate() {
-            if at > 0 {
-                card = card.child(divider(k));
-            }
-            card = card.child(line);
-        }
-        body = body.child(section("这台电脑", card));
+        body = body.child(super::section(k, "这台电脑", None, computer).key("general-machine"));
     }
     let machine_loaded = s.panel_cache.get("/settings").is_some_and(Value::is_object)
         || machine["os"].as_str().is_some()
@@ -410,20 +389,19 @@ pub(super) fn general(s: &State, k: &Kit) -> El {
     }
     let developer_card = group(k).key("general-developer-group").child(developer_row);
     let body = body.child(developer_card);
-    if !has_advanced {
+    if advanced_rows.is_empty() {
         return body;
     }
-    let advanced_open = is_open(s, "general-advanced-open");
-    let advanced_header = row().w_full().gap(6.0).center_y().flex_wrap().child(
-        super::super::quiet_disclosure(k, "general-advanced-toggle", tr("高级设置"), advanced_open)
-            .on_press(|s: &mut State| toggle_open(s, "general-advanced-open")),
-    );
-    let advanced_section = col()
-        .w_full()
-        .gap(6.0)
-        .child(advanced_header)
-        .children(advanced_open.then_some(advanced));
-    body.child(advanced_section)
+    let open = is_open(s, "general-advanced-open");
+    body.child(crate::view::disclosure(
+        k,
+        "general-advanced-toggle",
+        row().min_h(32.0).center_y().child(label("高级设置", k)),
+        None,
+        open,
+        |s| toggle_open(s, "general-advanced-open"),
+        || super::list_rows(k, col().w_full().key("general-advanced"), advanced_rows),
+    ))
 }
 
 pub(super) fn avatars(s: &State, k: &Kit) -> El {
@@ -451,9 +429,8 @@ pub(super) fn avatars(s: &State, k: &Kit) -> El {
         .child(crate::art::owner_avatar(s, k, 24.0))
         .child(label("我的头像", k).grow(1.0))
         .child(avatar_actions);
-    group(k)
+    super::section(k, "头像", None, [avatar_row])
         .key("appearance-avatars")
-        .child(avatar_row)
         .child(divider(k))
         .child(switch_row(
             k,
@@ -561,13 +538,16 @@ pub(super) fn avatar_editor(s: &State, k: &Kit) -> Option<super::Question> {
 }
 
 fn shared_memory(k: &Kit) -> El {
-    group(k).key("general-shared-memory").child(super::open_row(
-        k,
-        "general-memory-open",
-        "共享记忆",
-        false,
-        |s: &mut State| crate::view::space::reveal(s, "shared"),
-    ))
+    col()
+        .w_full()
+        .key("general-shared-memory")
+        .child(super::open_row(
+            k,
+            "general-memory-open",
+            "共享记忆",
+            false,
+            |s: &mut State| crate::view::space::reveal(s, "shared"),
+        ))
 }
 
 /// Which buttons the selection toolbar over selected words has: its actions, Ask Bot among them,
@@ -597,11 +577,10 @@ pub(super) fn selection_picks(s: &State, k: &Kit) -> El {
                 .key(format!("selection-pick-{id}")),
         );
     }
-    let mut card = group(k).key("general-selection-bar");
-    if let Some(preview) = crate::view::selection_bar::preview(s, k) {
-        card = card.child(preview).child(divider(k));
-    }
-    card = card.child(picks);
+    let rows = crate::view::selection_bar::preview(s, k)
+        .into_iter()
+        .chain([picks]);
+    let mut card = super::section(k, "功能条", None, rows).key("general-selection-bar");
     if s.selection_bar.iter().any(|pick| asks(pick)) {
         card = card
             .child(divider(k))
@@ -929,6 +908,44 @@ mod tests {
         assert!(!s.edits.contains_key("general-avatar"));
         s.owner_avatar_saved(String::new());
         assert!(s.boot["owner_avatar"].is_null());
+    }
+
+    #[test]
+    fn headings_and_memory_belong_to_their_divided_settings_card() {
+        for width in [312.0, 540.0] {
+            let mut rt = Runtime::new(
+                State::default(),
+                |s, _| general(s, &crate::theme::kit(false)),
+                (width, 820.0),
+                Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            let tree = rt.elements();
+            let index = |key: &str| {
+                tree.iter()
+                    .position(|e| e.key.as_deref() == Some(key))
+                    .unwrap()
+            };
+            let card = index("general-preferences");
+            let rows: Vec<_> = tree
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.parent == Some(card))
+                .collect();
+            assert!(
+                tree.iter()
+                    .any(|e| e.parent == Some(rows[0].0) && e.role == "heading")
+            );
+            assert_eq!(rows.last().unwrap().0, index("general-shared-memory"));
+            for (i, (_, e)) in rows.iter().enumerate() {
+                if i % 2 == 1 {
+                    assert_eq!(e.rect[3], 1.0);
+                } else {
+                    assert!(e.rect[3] >= 32.0);
+                }
+            }
+            assert!(rt.find("general-memory-open").is_some());
+        }
     }
 
     #[test]

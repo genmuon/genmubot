@@ -6,7 +6,7 @@ use rune::TextEdit;
 
 /// The label column, the same in every form so the controls start on one line. It widens with
 /// the text, so a word that fits it does at every size.
-pub(super) fn label_width(k: &Kit) -> f32 {
+pub fn label_width(k: &Kit) -> f32 {
     // Words written with letters run longer than the same words in characters.
     let wide = !matches!(
         genmubot_client_core::i18n::current(),
@@ -15,15 +15,15 @@ pub(super) fn label_width(k: &Kit) -> f32 {
     crate::theme::line(k, if wide { 116.0 } else { 88.0 })
 }
 /// The least a control is squeezed to before its label moves above it.
-pub(super) const CONTROL: f32 = 180.0;
+pub const CONTROL: f32 = 180.0;
 /// Between the two.
-pub(super) const BETWEEN: f32 = 12.0;
+pub const BETWEEN: f32 = 12.0;
 /// Which field the last press on a form's main key stopped at.
 const MISSING: &str = "missing-field";
 
 /// A form's main key stays lit while something is still to fill in: pressing it goes to that
 /// field and marks it, rather than leaving the reader to guess why a grey key does nothing.
-pub(crate) fn ask_for(s: &mut State, key: &str, edit: impl FnOnce(&mut State) -> &mut TextEdit) {
+pub fn ask_for(s: &mut State, key: &str, edit: impl FnOnce(&mut State) -> &mut TextEdit) {
     let field = edit(s);
     field.focused = true;
     let at = asked(key, field);
@@ -39,7 +39,7 @@ fn asked(key: &str, edit: &TextEdit) -> String {
 }
 
 /// Whether [`ask_for`] stopped at `key` and its text has not changed yet.
-pub(crate) fn marked(s: &State, key: &str, edit: &TextEdit) -> bool {
+pub fn marked(s: &State, key: &str, edit: &TextEdit) -> bool {
     edit.focused
         && s.edits
             .get(MISSING)
@@ -51,7 +51,7 @@ pub(crate) fn state(s: &State, key: &str, edit: &TextEdit) -> crate::theme::Fiel
     crate::theme::Field::new(edit.focused).invalid(marked(s, key, edit))
 }
 
-pub(crate) fn field(k: &Kit, label: impl Into<String>, optional: bool, control: El) -> El {
+pub fn field(k: &Kit, label: impl Into<String>, optional: bool, control: El) -> El {
     row()
         .w_full()
         .flex_wrap()

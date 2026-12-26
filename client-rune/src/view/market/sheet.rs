@@ -320,6 +320,9 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> El {
     }
     let heading = text(tr(title))
         .key("market-title")
+        .min_w(0.0)
+        .shrink()
+        .truncate()
         // The window is dragged by its title.
         .unselectable()
         .role("heading")
@@ -355,6 +358,7 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> El {
                 .child(
                     text(crumb)
                         .key("market-crumb")
+                        .truncate()
                         .font(crate::theme::title_font(s, k))
                         .color(k.c.text_base)
                         .max_lines(1)

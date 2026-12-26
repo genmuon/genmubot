@@ -212,7 +212,28 @@ pub(in crate::view) fn inset_list(k: &Kit, rows: Vec<El>) -> El {
     list_rows(k, crate::theme::inset(k), rows)
 }
 
-pub(in crate::view) fn list_rows(k: &Kit, mut card: El, rows: Vec<El>) -> El {
+/// A heading and its optional action share the surface and dividers of the rows they name.
+pub fn section(k: &Kit, title: &str, action: Option<El>, rows: impl IntoIterator<Item = El>) -> El {
+    let head = settings_line()
+        .py(3.0)
+        .gaps(4.0, 8.0)
+        .flex_wrap()
+        .justify_end()
+        .child(
+            text(tr(title))
+                .role("heading")
+                .font(crate::theme::font(k, 13.0, 600.0))
+                .color(k.c.text_base)
+                .min_w(0.0)
+                .grow(1.0)
+                .wrap_anywhere(),
+        )
+        .children(action.map(El::shrink));
+    list_rows(k, crate::theme::card(k), std::iter::once(head).chain(rows))
+}
+
+/// Separate rows inside the supplied surface, including a flat inset in a larger form.
+pub fn list_rows(k: &Kit, mut card: El, rows: impl IntoIterator<Item = El>) -> El {
     for (index, line) in rows.into_iter().enumerate() {
         if index > 0 {
             card = card.child(crate::theme::hairline(k));

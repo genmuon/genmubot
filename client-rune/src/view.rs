@@ -41,7 +41,7 @@ pub(crate) mod coordination;
 pub mod copy_field;
 pub(crate) mod diff;
 pub(crate) mod emoji_picker;
-pub(crate) mod field;
+pub mod field;
 pub mod icon_key;
 pub mod icons;
 pub mod island_dock;
@@ -2005,7 +2005,7 @@ pub fn select_sm(
 }
 
 /// TextLink with words only.
-fn text_link(k: &Kit, key: &str, label: &str, press: impl Fn(&mut State) + 'static) -> El {
+pub fn text_link(k: &Kit, key: &str, label: &str, press: impl Fn(&mut State) + 'static) -> El {
     tinted_link(k, key, label, k.c.text_accent, press)
 }
 
@@ -2299,14 +2299,7 @@ fn row_lines(
 
 /// List divided: rows with a hairline between them, on no surface of their own.
 pub(crate) fn divided(k: &Kit, rows: Vec<El>) -> El {
-    let mut list = col().w_full().role("list");
-    for (index, line) in rows.into_iter().enumerate() {
-        if index > 0 {
-            list = list.child(crate::theme::hairline(k));
-        }
-        list = list.child(line);
-    }
-    list
+    panels::list_rows(k, col().w_full().role("list"), rows)
 }
 
 /// A single card for a set of fields or records, with dividers only between rows.

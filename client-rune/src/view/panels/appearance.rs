@@ -12,9 +12,6 @@ use crate::{
 use rune::{Align, Color, Drag, El, GridTrack, Phase, Side, TextEdit, col, el, row, text};
 use rune_kit::{ControlSize, Kit, TextInput};
 
-fn group(k: &Kit) -> El {
-    crate::theme::card(k)
-}
 const ROW_INSET: f32 = 10.0;
 const ROW_GAP: f32 = 12.0;
 
@@ -69,7 +66,7 @@ fn bar_buttons(s: &State, k: &Kit) -> El {
                 .key(format!("bar-button-{id}")),
         );
     }
-    group(k).key("appearance-bar-buttons").child(picks)
+    super::section(k, "快捷入口", None, [picks]).key("appearance-bar-buttons")
 }
 
 fn choose_theme(s: &mut State, id: &str) {
@@ -302,13 +299,17 @@ fn mode_row(s: &State, k: &Kit, width: f32, material: bool) -> El {
 
 /// The theme cards, light or dark, the texture and the glass opacity, `width` across.
 pub(crate) fn colour_controls(s: &State, k: &Kit, width: f32) -> El {
+    colour_rows(s, k, width, crate::theme::card(k))
+}
+
+fn colour_rows(s: &State, k: &Kit, width: f32, card: El) -> El {
     let hidden = (s.glass_mode == "flow" && crate::theme::system_opaque(s)).then(|| {
         note("受系统的对比度或透明度设置影响，不显示玻璃和聊天背景", k)
             .px(10.0)
             .pb(6.0)
             .key("appearance-glass-note")
     });
-    let colours = group(k)
+    let colours = card
         .child(theme_grid(s, k, width))
         .child(divider(k).key("appearance-theme-div"))
         .child(mode_row(s, k, width, false).key("appearance-theme-row"))
@@ -335,25 +336,20 @@ pub(crate) fn colour_controls(s: &State, k: &Kit, width: f32) -> El {
 
 /// `bar`: the window has desktop shortcuts (a phone has tabs instead).
 pub(super) fn appearance(s: &State, k: &Kit, width: f32, bar: bool) -> El {
-    let colours = colour_controls(s, k, width);
-    let section = |title: &str, card: El| {
-        col()
-            .w_full()
-            .gap(5.0)
-            .child(super::extras::heading(k, title, None))
-            .child(card)
-    };
+    let colours = super::section(k, "颜色", None, []).child(divider(k));
     col()
         .w_full()
         .gap(16.0)
-        .child(section("颜色", colours))
-        .child(section("头像", super::general::avatars(s, k)))
-        .children(bar.then(|| section("快捷入口", bar_buttons(s, k))))
-        .child(section("功能条", super::general::selection_picks(s, k)))
-        .child(section(
+        .child(colour_rows(s, k, width, colours))
+        .child(super::general::avatars(s, k))
+        .children(bar.then(|| bar_buttons(s, k)))
+        .child(super::general::selection_picks(s, k))
+        .child(super::section(
+            k,
             "文字和界面",
-            group(k)
-                .child(slider(
+            None,
+            [
+                slider(
                     k,
                     "font-size",
                     "字体大小",
@@ -362,9 +358,8 @@ pub(super) fn appearance(s: &State, k: &Kit, width: f32, bar: bool) -> El {
                     1.0,
                     width,
                     |s| &mut s.font_size,
-                ))
-                .child(divider(k))
-                .child(slider(
+                ),
+                slider(
                     k,
                     "ui-size",
                     "界面大小",
@@ -373,7 +368,8 @@ pub(super) fn appearance(s: &State, k: &Kit, width: f32, bar: bool) -> El {
                     crate::model::UI_SIZE_STEP,
                     width,
                     |s| &mut s.ui_size,
-                )),
+                ),
+            ],
         ))
 }
 

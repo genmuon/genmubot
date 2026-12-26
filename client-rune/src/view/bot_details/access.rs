@@ -1323,24 +1323,18 @@ fn grants_card(s: &State, k: &Kit, bot: &Value) -> Option<El> {
             )
             .expanded(!collapsed),
         );
-    let mut section = col()
-        .key("bot-grants-card")
-        .w_full()
-        .gap(8.0)
-        .child(panels::heading_with(k, "已授权记录", Some(header_controls)));
+    let head = panels::section(k, "已授权记录", Some(header_controls), []).key("bot-grants-card");
     if collapsed {
-        return Some(section);
+        return Some(head);
     }
+    let mut section = col().w_full().gap(8.0).child(head);
     if let Some(grants) = comp_grants {
-        section = section.child(heading("已允许的应用", k)).child(
-            crate::theme::card(k).min_w(0.0).child(computer_grants(
-                s,
-                k,
-                &id,
-                grants.iter(),
-                disabled,
-            )),
-        );
+        section = section.child(panels::section(
+            k,
+            "已允许的应用",
+            None,
+            [computer_grants(s, k, &id, grants.iter(), disabled)],
+        ));
     }
     let render_grant_row =
         |index: usize, grant: &Value, prefix: &str, max_chars: usize, tag: El| -> El {
@@ -1426,14 +1420,17 @@ fn grants_card(s: &State, k: &Kit, bot: &Value) -> Option<El> {
                 .key(format!("bot-tool-app-{index}"));
             render_grant_row(index, grant, "bot-tool", 24, tag)
         });
-        section = section
-            .child(heading("已允许的工具", k))
-            .child(crate::view::parts::list_box(
+        section = section.child(panels::section(
+            k,
+            "已允许的工具",
+            None,
+            [crate::view::parts::list_body(
                 k,
                 "bot-tool-grants",
                 5.5,
                 lines,
-            ));
+            )],
+        ));
     }
     if let Some(grants) = thread_grants {
         let current_bot = s.selected.as_deref() == Some(id.as_str());
@@ -1466,14 +1463,17 @@ fn grants_card(s: &State, k: &Kit, bot: &Value) -> Option<El> {
             let tag = muted(thread_label, k).key(format!("bot-thread-grant-thread-{index}"));
             render_grant_row(index, grant, "bot-thread-grant", 15, tag)
         });
-        section = section
-            .child(heading("仅单次对话允许", k))
-            .child(crate::view::parts::list_box(
+        section = section.child(panels::section(
+            k,
+            "仅单次对话允许",
+            None,
+            [crate::view::parts::list_body(
                 k,
                 "bot-thread-grants",
                 5.5,
                 lines,
-            ));
+            )],
+        ));
     }
     Some(section)
 }
@@ -1492,13 +1492,7 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
 
     let approvals = approval_rows(s, k, bot, select_w, None);
     if !approvals.is_empty() {
-        page = page.child(
-            col()
-                .w_full()
-                .gap(5.0)
-                .child(heading("批准方式", k))
-                .child(rows(k, approvals)),
-        );
+        page = page.child(panels::section(k, "批准方式", None, approvals));
     }
 
     let mut capabilities = Vec::new();
@@ -1581,13 +1575,7 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
     }
 
     if !room && let Some(running) = processes(s, k, &id) {
-        page = page.child(
-            col()
-                .w_full()
-                .gap(5.0)
-                .child(heading("还在后台运行", k))
-                .child(running),
-        );
+        page = page.child(running);
     }
 
     page.instant_changes()
@@ -1776,41 +1764,36 @@ fn computers(s: &State, k: &Kit, bot: &str) -> El {
     let err = error(s, "/computers", k);
     let Some(found) = s.panel_cache.get("/computers") else {
         let target = bot.to_owned();
-        return col()
-            .w_full()
-            .gap(5.0)
-            .child(heading("电脑", k))
-            .children(err)
-            .child(rows(
-                k,
-                vec![
-                    row()
-                        .w_full()
-                        .min_h(32.0)
-                        .px(10.0)
-                        .py(6.0)
-                        .gap(8.0)
-                        .center_y()
-                        .child(muted(tr("正在读取电脑状态…"), k).grow(1.0).min_w(0.0))
-                        .child(super::super::icon_button_off(
-                            "bot-computers-reload",
-                            tr("重新读取"),
-                            &super::super::icons::REFRESH,
-                            super::super::panels::HEADING_KEY,
-                            k,
-                            !s.ready,
-                            move |s| {
-                                request(
-                                    s,
-                                    BotAction::ReadComputers {
-                                        bot: target.clone(),
-                                    },
-                                    Resource::Computers,
-                                )
+        return panels::section(
+            k,
+            "电脑",
+            None,
+            err.into_iter().chain([row()
+                .w_full()
+                .min_h(32.0)
+                .px(10.0)
+                .py(6.0)
+                .gap(8.0)
+                .center_y()
+                .child(muted(tr("正在读取电脑状态…"), k).grow(1.0).min_w(0.0))
+                .child(super::super::icon_button_off(
+                    "bot-computers-reload",
+                    tr("重新读取"),
+                    &super::super::icons::REFRESH,
+                    super::super::panels::HEADING_KEY,
+                    k,
+                    !s.ready,
+                    move |s| {
+                        request(
+                            s,
+                            BotAction::ReadComputers {
+                                bot: target.clone(),
                             },
-                        )),
-                ],
-            ));
+                            Resource::Computers,
+                        )
+                    },
+                ))]),
+        );
     };
     // A Linux computer gives the owner its shell (Remote screen); no bot works there. The owner's
     // other Macs and Windows PCs take bots' calls, as this Mac does.
@@ -1911,12 +1894,7 @@ fn computers(s: &State, k: &Kit, bot: &str) -> El {
     if err.is_none() && items.is_empty() {
         return el();
     }
-    col()
-        .w_full()
-        .gap(5.0)
-        .child(heading("电脑", k))
-        .children(err)
-        .children((!items.is_empty()).then(|| rows(k, items)))
+    panels::section(k, "电脑", None, err.into_iter().chain(items))
 }
 fn connector_catalog<'a>(s: &'a State, bot: &Value) -> Option<&'a Vec<Value>> {
     if let Some(path) = crate::model::team_connectors_for(bot) {
@@ -2102,18 +2080,18 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
             },
         ));
     }
-    let mut section =
-        col()
-            .key("bot-connectors-card")
-            .w_full()
-            .gap(5.0)
-            .child(panels::heading_with(
-                k,
-                "应用连接",
-                (show_count || can_connect || can_store).then_some(header_end),
-            ));
+    let mut items = Vec::new();
+    let section = |items| {
+        panels::section(
+            k,
+            "应用连接",
+            (show_count || can_connect || can_store).then_some(header_end),
+            items,
+        )
+        .key("bot-connectors-card")
+    };
     if bot["project_tools_unavailable"] == true {
-        section = section.child(
+        items.push(
             crate::view::notice::caution(
                 k,
                 tr("这个 Bot 使用你已有的文件夹，当前引擎无法弹出密钥的安全输入框。请勿把密钥发到聊天里。要填写第三方 API 密钥，请新建一个 Bot，让 Genmubot 为它创建工作目录。"),
@@ -2123,7 +2101,8 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
     }
     if let Some(error) = error(s, &mailbox_path, k) {
         let bot = id.clone();
-        section = section.child(error).child(
+        items.push(error);
+        items.push(
             super::super::compact_off(
                 "bot-mailboxes-retry",
                 tr("重试"),
@@ -2143,7 +2122,8 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
     if let Some(path) = crate::model::team_connectors_for(bot)
         && let Some(error) = error(s, &path, k)
     {
-        section = section.child(error).child(
+        items.push(error);
+        items.push(
             super::super::compact_off(
                 "bot-connectors-retry",
                 tr("重试"),
@@ -2158,13 +2138,14 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
         );
     }
     if total_count == 0 {
-        return if loading && !failed {
-            section.child(super::super::loading(k))
-        } else if failed {
-            section
-        } else {
-            section.child(super::super::empty_note(k, "还没有连接器"))
-        };
+        if !failed {
+            items.push(if loading {
+                super::super::loading(k)
+            } else {
+                line("", k).child(muted(tr("还没有连接器"), k))
+            });
+        }
+        return section(items);
     }
     let overflow = disabled_connectors
         .len()
@@ -2175,7 +2156,6 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
     } else {
         &disabled_connectors[..]
     };
-    let mut items = Vec::new();
     for connector in enabled_connectors
         .into_iter()
         .chain(shown_disabled.iter().copied())
@@ -2307,7 +2287,7 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
             ));
         }
     }
-    section.child(rows(k, items))
+    section(items)
 }
 fn is_uuid_like(id: &str) -> bool {
     let bytes = id.as_bytes();
@@ -2525,12 +2505,7 @@ fn processes(s: &State, k: &Kit, bot: &str) -> Option<El> {
     if err.is_none() && items.is_none_or(Vec::is_empty) {
         return None;
     }
-    let has_err = err.is_some();
-    let section = col().w_full().gap(10.0).children(err);
-    if items.is_none_or(Vec::is_empty) {
-        return Some(section);
-    }
-    let mut entries = Vec::new();
+    let mut entries: Vec<_> = err.into_iter().collect();
     for process in items.into_iter().flatten() {
         let Some(pid) = process["pid"]
             .as_u64()
@@ -2570,10 +2545,7 @@ fn processes(s: &State, k: &Kit, bot: &str) -> Option<El> {
                 )),
         );
     }
-    if entries.is_empty() {
-        return has_err.then_some(section);
-    }
-    Some(section.child(rows(k, entries)))
+    (!entries.is_empty()).then(|| panels::section(k, "还在后台运行", None, entries))
 }
 
 fn daily_cap_options(set: Option<u64>) -> Vec<Option<u64>> {

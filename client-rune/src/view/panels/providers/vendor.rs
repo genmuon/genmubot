@@ -558,13 +558,7 @@ pub(super) fn row(
         vendor
             .map(|v| choices::choices(s, k, v, true, !is_preset, wide))
             .filter(|rows| !rows.is_empty())
-            .map(|rows| {
-                col()
-                    .w_full()
-                    .gap(6.0)
-                    .child(section_heading(k, "模型", None))
-                    .child(group(k, rows))
-            }),
+            .map(|rows| section(k, "模型", None, rows)),
     )
 }
 

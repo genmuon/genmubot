@@ -1855,10 +1855,15 @@ fn decline(s: &mut State, id: &str) {
 
 /// What went wrong and the keys for it, on one line. They go below it where it is too narrow.
 fn trouble(line: El, key: &str, keys: impl IntoIterator<Item = El>) -> El {
-    line.key(key)
-        .role("alert")
-        .flex_wrap()
-        .child(row().gap(6.0).children(keys))
+    line.key(key).role("alert").flex_wrap().child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .justify_end()
+            .children(keys),
+    )
 }
 
 /// The reason is a line of the widget's code: it goes to the Bot, not on the page.

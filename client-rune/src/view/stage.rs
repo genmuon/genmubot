@@ -209,14 +209,12 @@ pub fn close_key(k: &Kit) -> El {
 }
 
 /// Header of a page on the card. Its one line is as tall as the close key (44 less 8 above
-/// and below), so the title, tabs and keys centred on it share the close key's centre; the
-/// close key itself is pinned to the top for when the tools wrap onto a second line.
+/// and below). Titles and breadcrumbs yield to Back and Close. Extra tools use a separate row.
 pub fn header(key: &str) -> El {
     row()
         .key(key)
         .w_full()
         .min_h(44.0)
-        .flex_wrap()
         .center_y()
         .gap(6.0)
         .pl(16.0)
@@ -224,9 +222,7 @@ pub fn header(key: &str) -> El {
         .py(8.0)
 }
 
-/// The rest of a title row, a page's tools at its right at their own width and wrapping onto a
-/// second line when they don't fit on one. Grown themselves, a tab strip's track filled the row
-/// (the Team vault's dark bar).
+/// Right-align the tools at their own width, without stretching a tab strip across the header.
 pub fn header_tools(tools: Option<El>) -> El {
     let rest = row().grow(1.0).w(0.0).min_w(0.0).justify_end().center_y();
     rest.children(tools.map(|tools| tools.shrink().min_w(0.0)))

@@ -1,5 +1,5 @@
 //! The model providers settings page. The worker owns every side effect.
-use super::{note, on_submit, tr};
+use super::{list as group, note, on_submit, section, tr};
 use crate::model::{
     Action, State, cli_job_active, machine_cli_subscriptions, valid_cli_code,
     waiting_for_cli_login, work_computer_online,
@@ -595,13 +595,7 @@ fn listing(s: &State, k: &Kit, mobile: bool) -> El {
                 }),
             ));
         }
-        sections = sections.child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(section_heading(k, "订阅登录", refresh_key(s, k)))
-                .child(group(k, cli_rows)),
-        );
+        sections = sections.child(section(k, "订阅登录", refresh_key(s, k), cli_rows));
     }
     if !apis.is_empty() || unlisted > 0 || custom_vendors {
         let add = (unlisted > 0 || custom_vendors).then(|| {
@@ -657,14 +651,7 @@ fn listing(s: &State, k: &Kit, mobile: bool) -> El {
                 }),
             ));
         }
-        let mut api_section = col()
-            .w_full()
-            .gap(6.0)
-            .child(section_heading(k, "API Key", add));
-        if !api_rows.is_empty() {
-            api_section = api_section.child(group(k, api_rows));
-        }
-        sections = sections.child(api_section);
+        sections = sections.child(section(k, "API Key", add, api_rows));
     }
     sections
 }
@@ -692,10 +679,6 @@ fn can_be_default(provider: &Value) -> bool {
 
 fn default_badge(k: &Kit) -> El {
     note("默认", k)
-}
-
-pub(super) fn section_heading(k: &Kit, title: &str, action: Option<El>) -> El {
-    super::heading_with(k, title, action)
 }
 
 /// Only shared API catalogues have a team revision. CLI preferences and node-local
@@ -1140,16 +1123,6 @@ fn label(line: impl rune::el::IntoTextStr, k: &Kit) -> El {
         .font(crate::theme::font(k, 13.0, 400.0))
         .color(k.c.text_base)
         .wrap_anywhere()
-}
-fn group(k: &Kit, rows: impl IntoIterator<Item = El>) -> El {
-    let mut card = crate::theme::card(k);
-    for (at, line) in rows.into_iter().enumerate() {
-        if at > 0 {
-            card = card.child(crate::theme::hairline(k));
-        }
-        card = card.child(line);
-    }
-    card
 }
 
 fn can_edit_api(s: &State) -> bool {
@@ -1706,13 +1679,7 @@ fn cli_row(
     let choices = choosing
         .then(|| choices::choices(s, k, provider, false, false, wide))
         .filter(|rows| !rows.is_empty());
-    content.children(choices.map(|rows| {
-        col()
-            .w_full()
-            .gap(6.0)
-            .child(section_heading(k, "模型", None))
-            .child(group(k, rows))
-    }))
+    content.children(choices.map(|rows| section(k, "模型", None, rows)))
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1809,11 +1776,7 @@ fn edge_usage_section(s: &State, k: &Kit, id: &str) -> El {
             ));
         }
     }
-    col()
-        .w_full()
-        .gap(6.0)
-        .child(section_heading(k, "侧边用量栏", enable_edge))
-        .child(group(k, rows))
+    section(k, "侧边用量栏", enable_edge, rows)
 }
 
 fn cancel_cli_confirm(s: &mut State) {

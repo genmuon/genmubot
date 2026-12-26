@@ -567,14 +567,7 @@ fn line(title: &str, k: &Kit) -> El {
 }
 /// A card of rows with hairlines between them.
 fn rows(k: &Kit, items: Vec<El>) -> El {
-    let mut card = crate::theme::card(k).min_w(0.0);
-    for (index, item) in items.into_iter().enumerate() {
-        if index > 0 {
-            card = card.child(crate::theme::hairline(k));
-        }
-        card = card.child(item);
-    }
-    card
+    super::panels::list(k, items).min_w(0.0)
 }
 /// SectionHeading: 12/500 ink-2 with a hairline running to the edge.
 fn heading(value: &str, k: &Kit) -> El {

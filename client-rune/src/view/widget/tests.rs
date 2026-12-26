@@ -563,7 +563,7 @@ fn press(rt: &mut rune::Runtime<State>, key: &str) {
 
 /// Its code stays off the page, and a sentence for the reader is shown.
 #[test]
-fn a_widget_that_cannot_be_drawn_says_so_on_one_line() {
+fn a_widget_that_cannot_be_drawn_keeps_both_recovery_keys_inside() {
     fn scene(s: &State, _: &mut rune::Cx<State>) -> El {
         body(s, &crate::theme::kit(false), "w")
     }
@@ -572,16 +572,18 @@ fn a_widget_that_cannot_be_drawn_says_so_on_one_line() {
         ("widget.js:3 TypeError: x is null", "挂件出错了"),
         (long.as_str(), long.as_str()),
     ] {
-        let mut s = state("widget({ view: () => text('ok') })");
-        s.widgets.live.get_mut("w").unwrap().error = Some(error.into());
-        let mut rt = rune::Runtime::new(s, scene, (480.0, 640.0), rune::Env::new(false, 1.0));
-        rt.frame(0.0);
-        assert!(rt.find("widget-retry").is_some() && rt.find("widget-fix").is_some());
-        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
-        assert!(texts.contains(&crate::theme::tr(shown)), "{texts:?}");
-        assert!(!texts.iter().any(|t| t.contains("TypeError")), "{texts:?}");
-        for e in rt.elements() {
-            assert!(e.rect[0] + e.rect[2] <= 480.5, "past the edge: {e:?}");
+        for width in [140.0, 240.0, 480.0] {
+            let mut s = state("widget({ view: () => text('ok') })");
+            s.widgets.live.get_mut("w").unwrap().error = Some(error.into());
+            let mut rt = rune::Runtime::new(s, scene, (width, 960.0), rune::Env::new(false, 1.0));
+            rt.frame(0.0);
+            assert!(rt.find("widget-retry").is_some() && rt.find("widget-fix").is_some());
+            let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+            assert!(texts.contains(&crate::theme::tr(shown)), "{texts:?}");
+            assert!(!texts.iter().any(|t| t.contains("TypeError")), "{texts:?}");
+            for e in rt.elements() {
+                assert!(e.rect[0] + e.rect[2] <= width + 0.5, "past the edge: {e:?}");
+            }
         }
     }
 }
