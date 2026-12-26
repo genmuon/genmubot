@@ -18,6 +18,7 @@ pub(crate) enum TurnFailure {
     Other,
 }
 
+pub(crate) const MODEL_GONE: &str = "模型已不可用，请重新选择。";
 pub(crate) const MODEL_ACCESS_DENIED: &str =
     "模型供应商拒绝了访问，请确认账号有权使用这个模型，或切换模型";
 pub const KEY_REFUSED: &str = "模型供应商拒绝了这次请求，可能是 API Key 失效，或不能用这个模型";
@@ -85,6 +86,7 @@ impl TurnFailure {
                 ModelUnavailable,
                 &[
                     MODEL_ACCESS_DENIED,
+                    MODEL_GONE,
                     "请在「模型供应商」开启「用于团队」并至少开放一个模型",
                     "请先在设置中配置至少一个模型或 CLI",
                     "本机 Claude Code 版本过旧，不支持当前模型。请到「设置 › 模型供应商」升级 Claude Code，或在终端运行 claude update 后重试。",
@@ -98,6 +100,7 @@ impl TurnFailure {
                     "这台电脑已不在团队执行节点中",
                     "执行节点发生变化，请重新检查。",
                     "选的电脑不在线，这段运行没有开始。",
+                    "「{0}」不在线，这段运行没有开始。",
                     "没有找到这台电脑。请先在那台电脑上打开 Genmubot 并登录同一个账号。",
                 ],
             ),
@@ -106,6 +109,8 @@ impl TurnFailure {
                 &[
                     "文件权限超出当前团队 Bot 的可用范围，请查看权限上限",
                     "等待期间文件权限变了，请重新发送。",
+                    "命令尝试写入只读位置，写入已被拒绝。",
+                    "执行节点的网络规则拒绝了此连接。",
                     "Grok Build 只能用「完全」文件权限运行，所以这次没有启动。",
                     "主人没让这个 Bot 用这个邮箱。要用的话，请主人到这个 Bot 的设置、权限和连接里打开",
                     "这个 bot 是只读权限，只能看应用窗口，不能操作。告诉用户需要做什么，由用户调高权限。",

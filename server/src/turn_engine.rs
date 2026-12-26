@@ -1534,7 +1534,7 @@ impl TurnFailure {
                 return Upstream;
             }
         }
-        if http("403") {
+        if runner::stream::model_rejection(&lower).is_some() {
             ModelUnavailable
         } else if any(&["invalid_api_key", "api key", "模型供应商拒绝了这次请求"]) {
             ApiKeyRefused
@@ -1554,12 +1554,6 @@ impl TurnFailure {
             ])
         {
             CliAuthExpired
-        } else if any(&[
-            "model_not_found",
-            "model access denied",
-            "model is not available",
-        ]) {
-            ModelUnavailable
         } else if any(&[
             "rate_limit",
             "rate limit",
@@ -3852,6 +3846,14 @@ mod tests {
             "cli_auth_expired"
         );
         assert_eq!(failover_reason(runner::KEY_REFUSED), None);
+        assert_eq!(
+            TurnFailure::classify("「Studio」不在线，这段运行没有开始。"),
+            TurnFailure::NodeOffline
+        );
+        assert_ne!(
+            TurnFailure::classify("API Error: 404 no endpoint"),
+            TurnFailure::ModelUnavailable
+        );
         assert_eq!(
             TurnFailure::classify("HTTP 403: this API key has no permission to use that model"),
             TurnFailure::ModelUnavailable

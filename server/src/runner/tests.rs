@@ -2293,6 +2293,8 @@ async fn a_key_the_vendor_refuses_is_told_apart_from_other_failures() {
     let turned_away =
         r#"{"type":"error","message":"unexpected status 401 Unauthorized: key-fixture"}"#;
     assert_eq!(ended(true, turned_away).await, KEY_REFUSED);
+    let status_only = r#"{"type":"error","message":"HTTP 401"}"#;
+    assert_eq!(ended(true, status_only).await, KEY_REFUSED);
     assert!(ended(false, turned_away).await.starts_with("CLI exited"));
     let forbidden =
         r#"{"type":"error","message":"unexpected status 403 Forbidden: model not allowed"}"#;
@@ -2305,6 +2307,18 @@ async fn a_key_the_vendor_refuses_is_told_apart_from_other_failures() {
         ended(true, forbidden_key).await,
         crate::turn_failure::MODEL_ACCESS_DENIED
     );
+    for event in [
+        r#"{"type":"error","message":"API Error: 400 invalid_model"}"#,
+        r#"{"type":"error","message":"API Error: 404 model_not_found"}"#,
+        r#"{"type":"error","message":"model not found"}"#,
+    ] {
+        assert_eq!(ended(true, event).await, crate::turn_failure::MODEL_GONE);
+    }
+    let bad_request = r#"{"type":"error","message":"API Error: 400 invalid_request_error"}"#;
+    assert!(ended(true, bad_request).await.starts_with("CLI exited"));
+    let parameter = r#"{"type":"error","message":"HTTP 400: invalid_model_parameter"}"#;
+    assert!(ended(true, parameter).await.starts_with("CLI exited"));
+
     let spent =
         r#"{"type":"error","message":"unexpected status 401 Unauthorized: quota exceeded"}"#;
     assert_eq!(ended(true, spent).await, LIMITED);

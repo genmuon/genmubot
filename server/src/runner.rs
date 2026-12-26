@@ -2908,14 +2908,13 @@ async fn finish_streams(
         }
     };
     let (mut limited, mut refused, mut upstream_error) = (false, false, false);
-    let (mut login_issue, mut forbidden, mut ended_signed_out) = (false, false, false);
+    let (mut login_issue, mut ended_signed_out) = (false, false);
     let mut restriction = None;
     for stream in [&streams.0, &streams.1] {
         if let Ok(Ok(summary)) = stream {
             limited |= summary.limited;
             refused |= summary.refused;
             login_issue |= summary.login_issue;
-            forbidden |= summary.forbidden;
             ended_signed_out |= summary.signed_out;
             upstream_error |= summary.upstream_error;
             restriction = restriction.or(summary.restriction);
@@ -2935,31 +2934,30 @@ async fn finish_streams(
     match finished {
         Err(e) if e == STOPPED || e == crate::hooks::TEAM_POLICY_CHANGED => Err(e),
         Err(_) if limited => Err(LIMITED.into()),
-        // The account may have access to other models. A 403 must never
-        // invalidate the whole subscription or the vendor's saved key.
-        Err(_) if forbidden && restriction.is_none() => {
-            Err(crate::turn_failure::MODEL_ACCESS_DENIED.into())
-        }
-        Err(_) if matches!(auth, TurnAuth::Vendor) && refused => Err(KEY_REFUSED.into()),
         Err(e) => {
-            let signed_out = (refused || login_issue) && !forbidden && restriction.is_none();
+            // A model or local policy denial does not revoke a key or subscription.
+            if let Some(reason) = restriction {
+                return Err(reason.into());
+            }
+            if matches!(auth, TurnAuth::Vendor) && refused {
+                return Err(KEY_REFUSED.into());
+            }
+            let signed_out = refused || login_issue;
             if signed_out {
                 auth.report(true);
             }
-            Err(match restriction {
-                Some(reason) => reason.into(),
-                None if upstream_error => UPSTREAM_ERROR.into(),
-                // Only in place of a line that says nothing by itself. Not `Untracked`: a run taken
-                // back after a restart may have been on a key.
-                None if signed_out
-                    && ended_signed_out
-                    && e.starts_with("CLI ")
-                    && matches!(auth, TurnAuth::Cli { .. }) =>
-                {
-                    NOT_SIGNED_IN.into()
-                }
-                None => e,
-            })
+            // An untracked run after a restart may have used an API key.
+            if upstream_error {
+                Err(UPSTREAM_ERROR.into())
+            } else if signed_out
+                && ended_signed_out
+                && e.starts_with("CLI ")
+                && matches!(auth, TurnAuth::Cli { .. })
+            {
+                Err(NOT_SIGNED_IN.into())
+            } else {
+                Err(e)
+            }
         }
         Ok(reusable) => {
             auth.report(false);
