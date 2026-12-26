@@ -540,6 +540,9 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
             if let Err(e) = bot_workbench::sweep_deltas(&sweep_app) {
                 eprintln!("Could not sweep old stream deltas: {e}");
             }
+            if let Err(e) = search::backfill(&sweep_app) {
+                eprintln!("Could not finish indexing chat history: {e}");
+            }
         });
     }
     let result = axum::serve(listener, http)

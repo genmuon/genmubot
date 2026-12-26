@@ -44,7 +44,6 @@ const UNINDEXED_TAIL: &str = "genmubotindexlimit";
 const ASCII_WORD_CAP: usize = 256;
 const QUERY_TOKEN_CAP: usize = 32;
 const SYNC_BATCH_SIZE: usize = 500;
-const SYNC_MAX_BATCHES_PER_CALL: usize = 4;
 
 const SPACE_HITS: usize = 15;
 const SPACE_DEPTH: usize = 32;
@@ -395,31 +394,31 @@ fn bigram_literal(q: &str) -> Option<&str> {
         .max_by_key(|part| part.len())
 }
 
-/// Catch up `chat_search_fts` in bounded lock/yield chunks so cold-start backfill on a large DB
-/// never holds `a.db.lock()` across the whole table. Returns `true` when caught up.
-fn sync_index_chunked(a: &App, q: &str) -> rusqlite::Result<bool> {
+/// Resume a rebuild on the startup worker. Commit the cursor with each batch,
+/// then let a foreground turn use the writer. No search is needed to make progress.
+pub(super) fn backfill(a: &App) -> rusqlite::Result<()> {
+    while !a.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+        if sync_index_step(&a.db(), SYNC_BATCH_SIZE)? {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    Ok(())
+}
+
+fn index_ready(a: &App, q: &str) -> rusqlite::Result<bool> {
     if bigram_literal(q).is_none() {
         return Ok(false);
     }
     if is_index_caught_up(&a.read_db())? {
         return Ok(true);
     }
-    for batch in 0..SYNC_MAX_BATCHES_PER_CALL {
-        let done = {
-            // A reader can still search committed text while a reply is being written.
-            let Ok(c) = a.db.try_lock() else {
-                return Ok(false);
-            };
-            sync_index_step(&c, SYNC_BATCH_SIZE)?
-        };
-        if done {
-            return Ok(true);
-        }
-        if batch + 1 < SYNC_MAX_BATCHES_PER_CALL {
-            std::thread::yield_now();
-        }
+    // Late display overrides may arrive after startup. Fix at most one batch
+    // on demand and scan committed text if a reply already owns the writer.
+    match a.db.try_lock() {
+        Ok(c) => sync_index_step(&c, SYNC_BATCH_SIZE),
+        Err(_) => Ok(false),
     }
-    Ok(false)
 }
 
 fn pattern(text: &str) -> String {
@@ -589,7 +588,7 @@ pub fn recall(a: &crate::App, bot: &str, task: &str, q: &str) -> Result<Value, S
         return Err("Give one word or short phrase to search for".into());
     }
     let failed = |_| "Could not search chats".to_string();
-    let fts_ready = sync_index_chunked(a, q).map_err(failed)?;
+    let fts_ready = index_ready(a, q).map_err(failed)?;
     let c = &a.read_db();
     // The team Bots' workbench holds Bots shared with different scopes and members' private chats.
     let shared = a.hooks.policy().shared(a);
@@ -1212,7 +1211,7 @@ pub async fn search(
     let app_bg = a.clone();
     let (hits, space_hits, memory_hits, widgets) =
         tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
-            let fts_ready = want_chat && sync_index_chunked(&app_bg, &q)?;
+            let fts_ready = want_chat && index_ready(&app_bg, &q)?;
             let (hits, widgets, memory_targets, bot_outputs_dir) = {
                 let c = app_bg.read_db();
                 let hits = if want_chat {
@@ -1321,6 +1320,32 @@ mod tests {
         .unwrap();
         bot_workbench::record(&c, "g", 4).unwrap();
         c
+    }
+
+    #[test]
+    fn startup_resumes_a_partial_index_without_waiting_for_searches() {
+        let c = fixture();
+        let last = (SYNC_BATCH_SIZE * 3) as i64;
+        c.execute(
+            "WITH RECURSIVE pages(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM pages WHERE n<?1)
+             INSERT INTO bot_chat_entries(bot_id,task_id,source_key,kind,content,created_at)
+             SELECT 'b','t','old-'||n,'user_message','历史消息'||n,'2026-01-01' FROM pages",
+            [last],
+        )
+        .unwrap();
+        assert!(!sync_index_step(&c, SYNC_BATCH_SIZE).unwrap());
+        let cursor = index_range(&c).unwrap();
+        let a = crate::app(c);
+        a.shutting_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        backfill(&a).unwrap();
+        assert_eq!(index_range(&a.read_db()).unwrap(), cursor);
+        a.shutting_down
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        backfill(&a).unwrap();
+        let c = a.read_db();
+        assert!(is_index_caught_up(&c).unwrap());
+        assert_eq!(find(&c, &format!("历史消息{last}")).unwrap().len(), 1);
     }
 
     #[test]
