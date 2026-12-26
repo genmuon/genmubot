@@ -23,6 +23,8 @@ pub struct Stage {
     /// The card as last drawn, left, top, width and height in layout points; zero while closed.
     /// A drop over it is not one over the chat it covers.
     pub card: Cell<[f32; 4]>,
+    /// Width available to the current detail page after laying out its navigation.
+    pub pane_width: Cell<f32>,
     /// The company card's page: `company::OVERVIEW` and the rest.
     pub page: &'static str,
     /// The market card's page: `market::sheet::APPS` and the rest.
@@ -38,6 +40,7 @@ impl Default for Stage {
         Self {
             open: None,
             card: Cell::new([0.0; 4]),
+            pane_width: Cell::new(0.0),
             page: "overview",
             market: super::market::sheet::APPS,
             reading: false,
@@ -90,6 +93,7 @@ pub fn close(s: &mut State) {
     s.stage.open = None;
     s.stage.reading = false;
     s.stage.card.set([0.0; 4]);
+    s.stage.pane_width.set(0.0);
 }
 
 /// Whether a window point (in layout points) is on the card.

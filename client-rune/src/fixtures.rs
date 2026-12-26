@@ -4430,6 +4430,47 @@ mod localization_tests {
 
     #[test]
     #[ignore = "changes the process language; run localization_tests serially"]
+    fn desktop_navigation_fits_translated_settings_and_bot_labels() {
+        let _guard = LanguageGuard;
+        for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
+            genmubot_client_core::i18n::set_language(lang);
+            for bot in [false, true] {
+                let mut state = State {
+                    language: lang.into(),
+                    ..State::default()
+                };
+                let root = if bot {
+                    chat_side(&mut state, Tab::Access);
+                    "bot-details-nav"
+                } else {
+                    settings(&mut state);
+                    state.panel = Some("settings".into());
+                    "settings-navigation"
+                };
+                let mut rt = Runtime::new(state, window, (1180.0, 800.0), Env::new(false, 1.0));
+                rt.frame(0.0);
+                rt.settle_all();
+                rt.frame(0.0);
+                let [_, _, width, _] = rt.presented(root).expect(root).0;
+                assert!(width <= 220.0);
+                if lang == "zh" {
+                    assert_eq!(width, if bot { 196.0 } else { 176.0 });
+                }
+                let elements = rt.elements();
+                for el in elements.iter().filter(|e| e.text_cut) {
+                    let mut parents = std::iter::successors(el.parent, |&i| elements[i].parent);
+                    assert!(
+                        !parents.any(|i| elements[i].key.as_deref() == Some(root)),
+                        "{lang} {root} {:?}",
+                        el.text,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "changes the process language; run localization_tests serially"]
     fn mailbox_actions_fit_the_dialog_at_maximum_text_size() {
         use crate::mail_operations::Confirmation;
         let _guard = LanguageGuard;

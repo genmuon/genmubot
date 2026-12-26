@@ -914,7 +914,11 @@ pub(super) fn panel_with_width(s: &State, k: &Kit, width: f32) -> El {
         .key("bot-details-nav")
         .role("navigation")
         .label(tr("Bot 设置"))
-        .w(196.0)
+        .w(super::nav_width(
+            k,
+            196.0,
+            settings_pages().into_iter().map(|(tab, _, _)| label(tab)),
+        ))
         .h_full()
         .gap(2.0)
         .padding(8.0)

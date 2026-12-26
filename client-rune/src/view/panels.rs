@@ -1321,10 +1321,20 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
     let settings = is_settings_page(page)
         && !desktop_teams
         && (mobile || !matches!(page, "account" | OWNED_TEAMS_PAGE));
+    let entries = if settings && !mobile {
+        settings_entries(s, false)
+    } else {
+        Vec::new()
+    };
+    let nav_width = if entries.is_empty() {
+        0.0
+    } else {
+        super::nav_width(k, 176.0, entries.iter().map(|entry| entry.1))
+    };
     let pane_width = if mobile {
         viewport
     } else {
-        760.0_f32.min(viewport - 40.0) - if settings { 176.5 } else { 0.0 }
+        760.0_f32.min(viewport - 40.0) - if settings { nav_width + 0.5 } else { 0.0 }
     };
     let mut header = row()
         .key("settings-page-header")
@@ -1544,7 +1554,12 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
         {
             super::motion::settings_page(s, page, page_content, 14.0)
         } else {
-            super::motion::settings_page(s, "index", settings_nav(s, page, k, true), -14.0)
+            super::motion::settings_page(
+                s,
+                "index",
+                settings_nav(s, page, k, true, settings_entries(s, true)),
+                -14.0,
+            )
         };
         col().key("settings-sheet").w_full().h_full().child(pane)
     } else {
@@ -1552,7 +1567,7 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
         row()
             .key("settings-sheet")
             .min_h(0.0)
-            .child(settings_nav(s, page, k, false))
+            .child(settings_nav(s, page, k, false, entries).w(nav_width))
             // .settings-nav's border-right.
             .child(el().w(0.5).h_full().fill(crate::theme::separator(k)))
             .child(page_content)
@@ -1616,22 +1631,21 @@ fn settings_entries(s: &State, mobile: bool) -> Vec<NavEntry> {
     personal
 }
 
-fn settings_nav(s: &State, current: &str, k: &Kit, mobile: bool) -> El {
-    let mut nav = if mobile {
-        col().w_full().h_full().gap(1.0)
-    } else {
-        col().w(176.0).h_full().gap(1.0)
-    }
-    .key("settings-navigation")
-    .role("navigation")
-    .label(tr("设置页面"))
-    .padding(if mobile { 12.0 } else { 8.0 })
-    .pt(if mobile { 8.0 } else { 10.0 })
-    .fill(if mobile {
-        rune::Color::TRANSPARENT
-    } else {
-        crate::theme::tint(k)
-    });
+fn settings_nav(s: &State, current: &str, k: &Kit, mobile: bool, entries: Vec<NavEntry>) -> El {
+    let mut nav = col()
+        .w_full()
+        .h_full()
+        .gap(1.0)
+        .key("settings-navigation")
+        .role("navigation")
+        .label(tr("设置页面"))
+        .padding(if mobile { 12.0 } else { 8.0 })
+        .pt(if mobile { 8.0 } else { 10.0 })
+        .fill(if mobile {
+            rune::Color::TRANSPARENT
+        } else {
+            crate::theme::tint(k)
+        });
     let heading = text(tr("设置"))
         .font(crate::theme::title_font(s, k).lh(crate::theme::line(k, 23.8)))
         .color(k.c.text_base)
@@ -1660,7 +1674,7 @@ fn settings_nav(s: &State, current: &str, k: &Kit, mobile: bool) -> El {
     });
 
     let mut deferred_about = None;
-    for (page, name, path, glyph) in settings_entries(s, mobile) {
+    for (page, name, path, glyph) in entries {
         if mobile && page == "about" {
             deferred_about = Some((page, name, path, glyph));
             continue;
