@@ -491,6 +491,7 @@ export async function readSheets(data: ArrayBuffer): Promise<Sheet[]> {
     let left = MAX_CELLS;
     for (const row of rows.slice(0, MAX_ROWS)) {
       const cells: string[] = [];
+      let next = 0;
       for (const cell of kids(row, "c")) {
         const kind = attr(cell, "t");
         const value = kid(cell, "v")?.textContent ?? "";
@@ -506,7 +507,10 @@ export async function readSheets(data: ArrayBuffer): Promise<Sheet[]> {
                 : (!kind || kind === "n") && value
                   ? shownNumber(Number(value), formats[Number(attr(cell, "s") ?? 0)] ?? "", from1904)
                   : value;
-        const at = column(attr(cell, "r") ?? "A");
+        // A cell that does not say where it is follows the one before.
+        const ref = attr(cell, "r");
+        const at = ref ? column(ref) : next;
+        next = at + 1;
         if (at < MAX_COLUMNS) cells[at] = text;
       }
       left -= cells.length;

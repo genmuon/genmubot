@@ -320,6 +320,23 @@ test("a workbook shows percentages and money as the sheet does", async () => {
   assert.deepEqual(sheet.rows, [["0.3", "25.60%", "12,345.60"]]);
 });
 
+test("cells that do not say where they are follow one another", async () => {
+  const [sheet] = await readSheets(
+    zip({
+      "xl/workbook.xml": `<workbook ${NS}><sheets><sheet name="s" r:id="r1"/></sheets></workbook>`,
+      "xl/_rels/workbook.xml.rels": rels({ r1: "worksheets/sheet1.xml" }),
+      "xl/worksheets/sheet1.xml": `<worksheet><sheetData>
+        <row><c t="str"><v>name</v></c><c><v>5</v></c></row>
+        <row><c><v>1</v></c><c r="C2"><v>3</v></c><c><v>4</v></c></row>
+      </sheetData></worksheet>`,
+    }),
+  );
+  assert.deepEqual(sheet.rows, [
+    ["name", "5"],
+    ["1", "", "3", "4"],
+  ]);
+});
+
 test("the older Office files read back whole", async () => {
   const check = (blocks) => {
     assert.ok(words(blocks[0].runs).includes("计划 Plan"));
