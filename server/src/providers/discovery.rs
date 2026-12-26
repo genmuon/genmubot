@@ -657,7 +657,7 @@ pub(super) async fn remembered(
 }
 fn fresh_models(heard: &Heard, provider: &str) -> Option<Vec<Value>> {
     // With IDE-only sign-in there is no CLI file to signal logout.
-    let ttl = if provider == "antigravity" && heard.antigravity_login.is_none() {
+    let ttl = if provider == "antigravity" && heard.antigravity_login.iter().all(Option::is_none) {
         RECHECK
     } else {
         FRESH
@@ -864,7 +864,7 @@ async fn antigravity_turn_signed_out_with(
     make_cli: impl FnOnce() -> Command,
 ) -> bool {
     let p = &*a.probes;
-    let modified = crate::cli_setup::antigravity_login_time(a);
+    let modified = crate::cli_setup::antigravity_login_times(a);
     let already_ready = {
         let mut heard = p.heard.lock().unwrap();
         heard.check_antigravity(modified);
@@ -917,7 +917,7 @@ async fn antigravity_turn_signed_out_with(
 
 pub(crate) async fn cached_antigravity_models(a: &crate::App) -> Vec<Value> {
     let p = &*a.probes;
-    let modified = crate::cli_setup::antigravity_login_time(a);
+    let modified = crate::cli_setup::antigravity_login_times(a);
     p.heard.lock().unwrap().check_antigravity(modified);
     let _one = p.antigravity.lock().await;
     remembered(p, "antigravity", antigravity_models(a)).await
@@ -1464,6 +1464,12 @@ mod login_confirmation_tests {
         // Successful models check warms the cache so back-to-back turns spawn zero extra probes.
         let unified = cli_dir.join("antigravity-oauth-token-unified");
         std::fs::write(&unified, "signed-in").unwrap();
+        // A leftover legacy file with the same timestamp must not hide a later sign-out.
+        let legacy = cli_dir.join("antigravity-oauth-token");
+        std::fs::File::create(legacy)
+            .unwrap()
+            .set_modified(unified.metadata().unwrap().modified().unwrap())
+            .unwrap();
         std::fs::write(&calls, "").unwrap();
         assert!(
             !antigravity_turn_signed_out_with(

@@ -2048,7 +2048,7 @@ async fn antigravity_login_cannot_outlive_its_models_probe() {
         assert_eq!(models.is_empty(), provider == "antigravity");
     }
     assert!(!cache.lock().unwrap().models.contains_key("antigravity"));
-    let login = Some(std::time::SystemTime::now());
+    let login = [Some(std::time::SystemTime::now()), None];
     {
         let mut heard = cache.lock().unwrap();
         heard.check_antigravity(login);
@@ -2061,7 +2061,7 @@ async fn antigravity_login_cannot_outlive_its_models_probe() {
         old
     );
     let mut heard = cache.lock().unwrap();
-    heard.check_antigravity(None);
+    heard.check_antigravity([None, None]);
     assert!(!heard.models.contains_key("antigravity"));
     assert!(!heard.found.contains_key("antigravity"));
     assert!(heard.models.contains_key("claude"));

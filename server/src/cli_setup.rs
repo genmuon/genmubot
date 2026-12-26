@@ -1359,19 +1359,18 @@ async fn perform_logout(
 const ANTIGRAVITY_TOKENS: [&str; 2] =
     ["antigravity-oauth-token", "antigravity-oauth-token-unified"];
 
-fn antigravity_tokens(home: &std::path::Path) -> Vec<std::path::PathBuf> {
+fn antigravity_tokens(home: &std::path::Path) -> [Option<std::path::PathBuf>; 2] {
     ANTIGRAVITY_TOKENS
-        .into_iter()
-        .filter_map(|name| updates::safe_target_under(home, &[".gemini", "antigravity-cli", name]))
-        .collect()
+        .map(|name| updates::safe_target_under(home, &[".gemini", "antigravity-cli", name]))
 }
 
-/// A change invalidates cached discovery. Only the CLI determines whether the login works.
-pub(crate) fn antigravity_login_time(a: &App) -> Option<std::time::SystemTime> {
+pub(crate) type AntigravityLogin = [Option<std::time::SystemTime>; 2];
+
+/// Track each file separately: removing the older one does not change the newest timestamp.
+/// Only the CLI determines whether the login works.
+pub(crate) fn antigravity_login_times(a: &App) -> AntigravityLogin {
     antigravity_tokens(&cli_home_of_app(a))
-        .into_iter()
-        .filter_map(|token| token.symlink_metadata().ok()?.modified().ok())
-        .max()
+        .map(|token| token?.symlink_metadata().ok()?.modified().ok())
 }
 
 /// Standalone CLI sign-in keeps its credentials under `~/.gemini/antigravity-cli`.
@@ -1383,7 +1382,7 @@ async fn antigravity_logout_in(
     home: &std::path::Path,
     still_signed_in: impl std::future::Future<Output = Vec<Value>>,
 ) -> Result<(), ApiError> {
-    let tokens = antigravity_tokens(home);
+    let tokens: Vec<_> = antigravity_tokens(home).into_iter().flatten().collect();
     if !tokens.is_empty() && !remove_paths(a, &tokens).await {
         return Err(conflict("退出登录没有完成，请重试。"));
     }

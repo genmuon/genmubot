@@ -127,7 +127,7 @@ struct Heard {
     at: Option<Instant>,
     found: BTreeMap<String, Found>,
     models: BTreeMap<&'static str, (Instant, Vec<Value>)>,
-    antigravity_login: Option<std::time::SystemTime>,
+    antigravity_login: cli_setup::AntigravityLogin,
     logins: BTreeMap<String, CliLogin>,
 }
 
@@ -139,7 +139,7 @@ struct CliLogin {
 }
 
 impl Heard {
-    fn check_antigravity(&mut self, modified: Option<std::time::SystemTime>) {
+    fn check_antigravity(&mut self, modified: cli_setup::AntigravityLogin) {
         if self.antigravity_login != modified {
             self.antigravity_login = modified;
             self.invalidate_cli("antigravity");
@@ -367,7 +367,7 @@ fn reuse(heard: &Heard, ids: &[String], now: Instant) -> Option<BTreeMap<String,
 async fn answers(a: &App, ids: &[String]) -> BTreeMap<String, Found> {
     let p = &a.probes;
     if ids.iter().any(|id| id == "antigravity") {
-        let modified = cli_setup::antigravity_login_time(a);
+        let modified = cli_setup::antigravity_login_times(a);
         p.heard.lock().unwrap().check_antigravity(modified);
     }
     let fresh = || reuse(&p.heard.lock().unwrap(), ids, Instant::now());
@@ -2498,7 +2498,7 @@ pub async fn validate_choice(
             "codex" => codex_models_now(a).await,
             "cursor" => remembered(p, "cursor", cursor_models(a)).await,
             "antigravity" => {
-                let modified = cli_setup::antigravity_login_time(a);
+                let modified = cli_setup::antigravity_login_times(a);
                 p.heard.lock().unwrap().check_antigravity(modified);
                 remembered(p, "antigravity", antigravity_models(a)).await
             }
