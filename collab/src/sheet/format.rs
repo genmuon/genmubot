@@ -114,7 +114,7 @@ pub fn show(value: f64, code: &str) -> String {
             date(value, code)
         };
     }
-    // A slash with a unit after it, as in 0"元"/"件", makes no fraction.
+    // A slash with a unit after it, as in 0" km"/"h", makes no fraction.
     let fraction = bare(code).split_once('/').is_some_and(|(_, below)| {
         below
             .trim_start()
