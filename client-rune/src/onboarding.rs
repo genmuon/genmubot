@@ -17,8 +17,6 @@ use crate::model::State;
 #[cfg(test)]
 use crate::theme::tr;
 #[cfg(test)]
-use crate::view::quota::PHONE;
-#[cfg(test)]
 use rune::TextEdit;
 #[cfg(test)]
 use serde_json::{Value, json};

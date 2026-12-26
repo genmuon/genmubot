@@ -30,13 +30,6 @@ pub(crate) fn ready_backend(
     }
 }
 
-pub(crate) fn answer_panel(state: &mut State, tx: &mut Tx, path: &str, value: Value) {
-    assert!(
-        apply(state, panel_ev(path, Ok(value)), tx),
-        "panel reply for {path} was rejected",
-    );
-}
-
 fn poll_once(state: &mut State) {
     poll(state, 0.0, &mut Tx::default());
 }
@@ -4138,28 +4131,6 @@ fn the_open_providers_page_reads_its_list_again_every_few_seconds() {
     poll_providers(&mut state, now + Duration::from_secs(9), &mut tx);
     assert_eq!(state.providers_due, None);
     assert_eq!(count_reads(&state, "/providers"), 1);
-}
-
-#[test]
-fn an_old_primary_import_is_asked_after_while_it_runs() {
-    use crate::view::old_data::PATH;
-    let mut state = State::default();
-    answer_panel(
-        &mut state,
-        &mut Tx::default(),
-        PATH,
-        json!({"state":"working"}),
-    );
-    assert!(state.old_data_due.is_some());
-    answer_panel(
-        &mut state,
-        &mut Tx::default(),
-        PATH,
-        json!({"state":"done","bots":1,"conversations":1}),
-    );
-    assert!(state.old_data_due.is_none());
-    assert!(apply_ev(&mut state, panel_ev(PATH, Err("offline"))));
-    assert!(!state.panel_cache.contains_key(PATH));
 }
 
 #[test]

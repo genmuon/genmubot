@@ -79,8 +79,6 @@ pub struct Onboarding {
     pub(super) offline_team_deletion: Option<String>,
     pub(super) team_reconnect_failed: bool,
     pub(super) primary: Option<String>,
-    /// The relay lets this computer replace a primary that is gone.
-    pub(super) supports_offline_replace: bool,
     pub(super) host: Option<String>,
     pub(super) restore: bool,
     /// Pure local open-source build without GenmuID sign-in or server picker.
@@ -93,10 +91,6 @@ pub struct Onboarding {
     pub(super) first_server: bool,
     /// Only advance after the refreshed catalogue confirms the selected CLI is ready.
     pub(super) setup_finished: bool,
-    /// A move of the primary to this computer: what the backend last said.
-    pub(super) moving: Value,
-    /// The owner chose to replace the offline primary: the ways to do it are open.
-    pub(super) recovering: Option<String>,
     /// The page is asking about an offline primary on its own: it looks idle meanwhile.
     pub(super) polling: bool,
     /// What the owner pressed while it asked: sent in place of its answer.
@@ -299,7 +293,6 @@ impl Onboarding {
             o.hosts = vec![
                 json!({"id":"home","name":loc("摸鱼王", "Home Mac", "自宅 Mac"),"online":false}),
             ];
-            o.supports_offline_replace = true;
             o.owned_teams = json!({"teams":[
                 {"id":"game","name":loc("株式会社幻夢ゲーム", "Genmu Game Inc.", "株式会社幻夢ゲーム"),"host":{"online":true}},
                 {"id":"tech","name":loc("株式会社幻夢テクノロジー", "Genmu Tech Inc.", "株式会社幻夢テクノロジー")}
@@ -381,16 +374,9 @@ impl Onboarding {
                 self.call(Call::Job(job.clone()));
             } else if self.phase == Phase::Team && self.team.pending.is_some() {
                 self.team_submit();
-            } else if self.moving["state"] == "working" {
-                self.call(Call::Move(None));
             } else if self.phase == Phase::Servers && self.primary_offline() {
-                if self.recovering.is_some() {
-                    // Not while the owner is choosing how to replace it: asked again after.
-                    self.poll_at = Some(Instant::now() + OFFLINE_POLL);
-                } else {
-                    self.call(Call::Hosts);
-                    self.polling = true;
-                }
+                self.call(Call::Hosts);
+                self.polling = true;
             }
         }
         self.queued.take()
@@ -473,27 +459,6 @@ impl Onboarding {
                 .iter()
                 .any(|host| host["id"] == primary.as_str() && host["online"] != true)
         })
-    }
-
-    /// Replacing is offered only for a primary that is gone, never next to one that answers.
-    pub(super) fn can_take_over(&self) -> bool {
-        self.supports_offline_replace && !self.workbenches() && self.primary_offline()
-    }
-
-    pub(super) fn take_over(&mut self, mut body: Value) {
-        if !self.can_take_over() {
-            return;
-        }
-        let Some(expected) = self
-            .recovering
-            .take()
-            .filter(|id| self.primary.as_ref() == Some(id))
-        else {
-            return;
-        };
-        body["offline_from"] = expected.into();
-        self.error = None;
-        self.call(Call::Move(Some(body)));
     }
 
     pub(super) fn select(&mut self, host: Option<String>) {
@@ -1173,18 +1138,11 @@ impl Onboarding {
                 } else if matches!(kind, Kind::Session) && !self.server_lookup_failed {
                     self.show_servers();
                 }
-                if matches!(kind, Kind::Job { .. })
-                    || (matches!(kind, Kind::Move) && self.moving["state"] == "working")
-                {
+                if matches!(kind, Kind::Job { .. }) {
                     self.later();
                 }
                 if matches!(kind, Kind::Hosts) && std::mem::take(&mut self.first_server) {
                     self.show_servers_page();
-                }
-                if matches!(kind, Kind::Hosts | Kind::Move) {
-                    // Unconfirmed by the relay: no replacing until it answers again.
-                    self.supports_offline_replace = false;
-                    self.recovering = None;
                 }
                 if matches!(kind, Kind::Hosts) && self.primary_offline() {
                     self.poll_at = Some(Instant::now() + OFFLINE_POLL);
@@ -1303,19 +1261,6 @@ impl Onboarding {
                 };
                 self.enter_login(None);
             }
-            Kind::Move => {
-                if value["state"] == "failed" {
-                    self.supports_offline_replace = false;
-                    self.poll_at = Some(Instant::now());
-                    self.error = value["error"]
-                        .as_str()
-                        .map(genmubot_client_core::i18n::t_server);
-                }
-                self.moving = value;
-                if self.moving["state"] == "working" {
-                    self.later();
-                }
-            }
             Kind::Hosts => {
                 let was_offline = self.primary_offline();
                 self.hosts = value["hosts"].as_array().cloned().unwrap_or_default();
@@ -1326,7 +1271,6 @@ impl Onboarding {
                 // Going back and choosing the same new primary must resume setup.
                 self.local_setup &= primary == self.primary;
                 self.primary = primary;
-                self.supports_offline_replace = value["supports_offline_replace"] == true;
                 if std::mem::take(&mut self.first_server) {
                     let teams = self.owned_teams["teams"]
                         .as_array()
@@ -1336,9 +1280,6 @@ impl Onboarding {
                         return;
                     }
                     self.show_servers_page();
-                }
-                if !self.can_take_over() || self.recovering != self.primary {
-                    self.recovering = None;
                 }
                 // Back online after it was seen offline: join it as at launch.
                 let back = was_offline

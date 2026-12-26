@@ -1178,13 +1178,15 @@ fn singular_one_inflects_english_and_german_counts_and_reads_back_cleanly() {
     );
     assert_eq!(t("确认全部批准 {0} 项？", &["1"]), "Approve 1 item?");
     assert_eq!(t("展开全部 {0} 行", &["1"]), "Show 1 line");
+    assert_eq!(t("{0} 个 Bot 在工作", &["1"]), "1 Bot working");
+    let skipped = "部分内容已跳过（{0} 段对话、{1} 个文件），请确认后再点创建";
     assert_eq!(
-        t("已导入 {0} 个 Bot、{1} 段对话", &["1", "2"]),
-        "Imported 1 Bot and 2 conversations"
+        t(skipped, &["1", "2"]),
+        "Some content was skipped (1 conversation, 2 files). Review and click Create to continue"
     );
     assert_eq!(
-        t("已导入 {0} 个 Bot、{1} 段对话", &["2", "1"]),
-        "Imported 2 Bots and 1 conversation"
+        t(skipped, &["2", "1"]),
+        "Some content was skipped (2 conversations, 1 file). Review and click Create to continue"
     );
     // Placeholder pass-through and user-provided values are never altered.
     assert_eq!(t("只显示前 {0} 行", &["{0}"]), "Showing the first {0} rows");

@@ -1564,8 +1564,7 @@ impl<'a> MutationContext<'a> {
         path: &'static str,
         result: &Result<Value, String>,
     ) -> bool {
-        if (path == crate::view::panels::storage::PATH
-            || Some(path) == self.hooks.policy().primary_server_path)
+        if path == crate::view::panels::storage::PATH
             && result
                 .as_ref()
                 .is_ok_and(|value| value["restart_required"] == true)
@@ -3050,9 +3049,6 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 self.next_lists = Instant::now();
                 self.next_chat = Instant::now();
             }
-            crate::hooks::WorkerMutationEffect::RestartSession => {
-                self.restart_session();
-            }
             crate::hooks::WorkerMutationEffect::SwitchWorkbench {
                 restart_backend,
                 warning,
@@ -3410,15 +3406,6 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         } else {
             Err("这个页面尚未接通。".into())
         };
-        // Its data is in place: the backend starts again as the primary.
-        if self.hooks.policy().primary_server_path == Some(path.as_str())
-            && value
-                .as_ref()
-                .is_ok_and(|value| value["restart_required"] == true)
-        {
-            self.restart_session();
-            return LoopStep::SkipPoll;
-        }
         let path = if crate::view::panels::routines::reads_runs(&path) {
             crate::view::panels::routines::runs_cache_path(&path).to_owned()
         } else {
@@ -5536,7 +5523,6 @@ fn mutate(
             api.post(&path, json!({"connector": connector}))
         }
         Action::SaveSettings(body) => api.patch("/settings", body),
-        Action::OldData(import) => api.post(crate::view::old_data::PATH, json!({"import": import})),
         Action::MoveSpace(folder) => {
             api.post(crate::view::panels::storage::PATH, json!({"path": folder}))
         }
@@ -5940,7 +5926,6 @@ fn plain_read(path: &str) -> bool {
     crate::hooks::default_hooks().runtime().panel_route(path).plain_read
         || [
             "/genmu",
-            crate::view::old_data::PATH,
             crate::view::panels::storage::PATH,
             crate::view::panels::storage::BACKUPS,
             crate::model::USAGE_BUDGET,
@@ -5972,7 +5957,7 @@ fn plain_read(path: &str) -> bool {
         || usage_read(path)
 }
 
-/// Billing also needs a failure to release its button; a failed move drops its cached capability.
+/// Billing also needs a failure to release its button.
 fn panel_reply(path: &str, result: &Result<Value, String>) -> Option<Result<Value, String>> {
     match result {
         Ok(value) => Some(Ok(value.clone())),

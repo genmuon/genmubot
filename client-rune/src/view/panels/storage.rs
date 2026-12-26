@@ -187,12 +187,6 @@ pub(super) fn page(s: &State, k: &Kit) -> El {
     if !advanced_rows.is_empty() {
         page = page.child(super::section(k, "高级存储", None, advanced_rows));
     }
-    if personal_desktop(s)
-        && let Some((line, below)) = s.hooks.navigation().primary_server_section(s, k, None)
-    {
-        let server_rows: Vec<El> = [line].into_iter().chain(below).collect();
-        page = page.child(super::section(k, "主服务器迁移", None, server_rows));
-    }
     page
 }
 

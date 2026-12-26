@@ -147,12 +147,10 @@ pub struct EditionPolicy {
     pub shows_account_entry: bool,
     pub shows_company_stage: bool,
     pub shows_multi_account_switcher: bool,
-    pub primary_server_always_local: bool,
     pub includes_feishu_channel: bool,
     pub team_vault_available: bool,
     pub account_status_path: Option<&'static str>,
     pub company_me_path: Option<&'static str>,
-    pub primary_server_path: Option<&'static str>,
     pub team_org_path: Option<&'static str>,
     pub team_status_path: Option<&'static str>,
 }
@@ -165,12 +163,10 @@ impl EditionPolicy {
         shows_account_entry: false,
         shows_company_stage: false,
         shows_multi_account_switcher: false,
-        primary_server_always_local: true,
         includes_feishu_channel: false,
         team_vault_available: false,
         account_status_path: None,
         company_me_path: None,
-        primary_server_path: None,
         team_org_path: None,
         team_status_path: None,
     };
@@ -275,11 +271,6 @@ pub enum HookEvent {
 
 impl HookEvent {
     #[allow(dead_code)]
-    pub fn ui(f: impl FnOnce(&mut State, &mut rune::Tx) -> bool + Send + 'static) -> Self {
-        Self::Ui(Box::new(f))
-    }
-
-    #[allow(dead_code)]
     pub fn state(f: impl FnOnce(&mut State) -> bool + Send + 'static) -> Self {
         Self::Ui(Box::new(move |state, _| f(state)))
     }
@@ -291,7 +282,6 @@ pub(crate) enum WorkerMutationEffect {
     #[default]
     None,
     InvalidateLists,
-    RestartSession,
     SwitchWorkbench {
         restart_backend: bool,
         warning: Option<String>,
@@ -357,10 +347,6 @@ impl<'a> WorkerMutationContext<'a> {
         if matches!(self.effect, WorkerMutationEffect::None) {
             self.effect = WorkerMutationEffect::InvalidateLists;
         }
-    }
-
-    pub fn request_session_restart(&mut self) {
-        self.effect = WorkerMutationEffect::RestartSession;
     }
 
     pub fn request_workbench_switch(&mut self, restart_backend: bool, warning: Option<String>) {
@@ -502,13 +488,7 @@ pub trait SessionHooks: Send + Sync {
     /// True when the active workbench runs on a remote server (Cloud Workbench, remote PC/NAS, or Team)
     /// rather than this device's own local backend.
     fn is_remote_workbench(&self, s: &State) -> bool {
-        let policy = s.hooks.policy();
         !crate::view::panels::storage::personal_desktop(s)
-            || (!policy.primary_server_always_local
-                && policy
-                    .primary_server_path
-                    .and_then(|path| s.panel_cache.get(path))
-                    .is_none_or(|progress| progress["here"] != true))
     }
 
     /// True when the active workbench is a headless Personal Cloud Workbench VM.
@@ -550,27 +530,6 @@ pub trait NavigationHooks: Send + Sync {
     }
 
     fn company_stage(&self) -> Option<&dyn CompanyStageHooks> {
-        None
-    }
-
-    // ---- Primary server migration ----
-
-    fn primary_server_step_back(&self, _s: &mut State) -> bool {
-        false
-    }
-
-    fn primary_server_clear(&self, _s: &mut State) {}
-
-    fn primary_server_section(
-        &self,
-        _s: &State,
-        _k: &Kit,
-        _server: Option<El>,
-    ) -> Option<(El, Option<El>)> {
-        None
-    }
-
-    fn primary_server_words(&self, _progress: &Value) -> Option<String> {
         None
     }
 
@@ -942,7 +901,6 @@ mod tests {
         assert!(!policy.shows_account_entry);
         assert!(!policy.shows_company_stage);
         assert!(!policy.shows_multi_account_switcher);
-        assert!(policy.primary_server_always_local);
         assert!(!policy.includes_feishu_channel);
         assert!(!policy.team_vault_available);
         assert!(hooks.navigation().company_stage().is_none());
@@ -962,55 +920,22 @@ mod tests {
     }
 
     #[test]
-    fn only_a_confirmed_local_primary_can_read_personal_folders() {
+    fn only_a_personal_desktop_reads_personal_folders() {
         use crate::view::panels::storage;
-        const ROUTE: &str = "/test/primary";
-        struct Routed;
-        impl ClientHooks for Routed {
-            fn policy(&self) -> &'static EditionPolicy {
-                &EditionPolicy {
-                    primary_server_always_local: false,
-                    primary_server_path: Some(ROUTE),
-                    ..EditionPolicy::OSS
-                }
-            }
-            fn session(&self) -> &dyn SessionHooks {
-                &NoopClientHooks
-            }
-            fn navigation(&self) -> &dyn NavigationHooks {
-                &NoopClientHooks
-            }
-            fn decorators(&self) -> &dyn DecoratorHooks {
-                &NoopClientHooks
-            }
-            fn runtime(&self) -> &dyn RuntimeHooks {
-                &NoopClientHooks
-            }
-        }
-
         for team in [false, true] {
-            for here in [None, Some(false), Some(true)] {
-                let mut s = State {
-                    hooks: Arc::new(Routed),
-                    ..State::default()
-                };
-                if team {
-                    s.boot["team"] = serde_json::json!({"user":"owner"});
-                }
-                if let Some(local) = here {
-                    s.panel_cache
-                        .insert(ROUTE.into(), serde_json::json!({"here":local}));
-                }
-                s.with_hooks(|h, s| h.navigation().on_surface_opened(s, storage::PAGE));
-                let local = !team && !crate::view::quota::PHONE && here == Some(true);
-                assert_eq!(!s.hooks.session().is_remote_workbench(&s), local);
-                assert_eq!(
-                    s.actions
-                        .iter()
-                        .any(|a| matches!(a, Action::ReadPanel(p) if p == storage::PATH)),
-                    local
-                );
+            let mut s = State::default();
+            if team {
+                s.boot["team"] = serde_json::json!({"user":"owner"});
             }
+            s.with_hooks(|h, s| h.navigation().on_surface_opened(s, storage::PAGE));
+            let local = !team && !crate::view::quota::PHONE;
+            assert_eq!(!s.hooks.session().is_remote_workbench(&s), local);
+            assert_eq!(
+                s.actions
+                    .iter()
+                    .any(|a| matches!(a, Action::ReadPanel(p) if p == storage::PATH)),
+                local
+            );
         }
     }
 
