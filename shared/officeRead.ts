@@ -434,12 +434,12 @@ export const formatOf = (id: number, custom: Map<number, string>) =>
 /** A stored number as its cell shows it: dates, percent, separators and decimals. */
 export function shownNumber(value: number, format: string, from1904 = false) {
   const code = format.split(";")[0].replace(/"[^"]*"|\[[^\]]*\]|\\./g, "");
-  if (/[ymdhs]/i.test(code) && !/general/i.test(code) && value >= 0 && value < 2958466)
+  if (/[ymdhs]|aaa|gg/i.test(code) && !/general/i.test(code) && value >= 0 && value < 2958466)
     return excelDate(value + (from1904 ? 1462 : 0));
   // Fifteen digits is all Excel keeps, so 0.1 + 0.2 is 0.3 and 28.499999999999996% is 28.5%.
   const kept = (number: number) => Number(number.toPrecision(15));
-  // Fractions (`# ?/?`) come as the plain number.
-  if (!/[0#]/.test(code) || /e[+-]|[0#?] *\/ *[\d#?]/i.test(code)) return String(kept(value));
+  // Fractions (`# ?/?`) and sections under a condition (`[>100]`) come as the plain number.
+  if (!/[0#]/.test(code) || /e[+-]|[0#?] *\/ *[\d#?]/i.test(code) || /\[[<>=]/.test(format)) return String(kept(value));
   const percent = code.includes("%");
   const places = /\.([0#?]+)/.exec(code)?.[1] ?? "";
   // Each comma after the last digit before the point, or at the end, is a thousand.
@@ -491,6 +491,7 @@ export async function readSheets(data: ArrayBuffer): Promise<Sheet[]> {
     let left = MAX_CELLS;
     for (const row of rows.slice(0, MAX_ROWS)) {
       const cells: string[] = [];
+      let next = 0;
       for (const cell of kids(row, "c")) {
         const kind = attr(cell, "t");
         const value = kid(cell, "v")?.textContent ?? "";
@@ -506,7 +507,10 @@ export async function readSheets(data: ArrayBuffer): Promise<Sheet[]> {
                 : (!kind || kind === "n") && value
                   ? shownNumber(Number(value), formats[Number(attr(cell, "s") ?? 0)] ?? "", from1904)
                   : value;
-        const at = column(attr(cell, "r") ?? "A");
+        // A cell that does not say where it is follows the one before.
+        const ref = attr(cell, "r");
+        const at = ref ? column(ref) : next;
+        next = at + 1;
         if (at < MAX_COLUMNS) cells[at] = text;
       }
       left -= cells.length;
@@ -700,7 +704,7 @@ export function readDelimited(text: string, comma: string): Sheet[] {
       if (char !== '"') cell += char;
       else if (text[at + 1] === '"') cell += text[++at];
       else quoted = false;
-    } else if (char === '"') quoted = true;
+    } else if (char === '"' && !cell) quoted = true;
     else if (char === comma) {
       row.push(cell);
       cell = "";

@@ -96,6 +96,9 @@ export async function readOldWord(data: ArrayBuffer): Promise<Block[] | null> {
   const wide = new TextDecoder("utf-16le");
   const text: string[] = [];
   const places: { from: number; file: number; step: number }[] = [];
+  // Pieces may share text that was copied, so a document may have a few times more of it than its file,
+  // but a small file does not grow huge.
+  let room = main.length * 4 + (1 << 20);
   let count = 0;
   for (let piece = 0; piece < pieces && count < length; piece++) {
     const from = table.getUint32(at + piece * 4, true);
@@ -103,7 +106,9 @@ export async function readOldWord(data: ArrayBuffer): Promise<Block[] | null> {
     const where = table.getUint32(at + (pieces + 1) * 4 + piece * 8 + 2, true);
     const narrow = (where & 0x40000000) !== 0;
     const file = narrow ? (where & 0x3fffffff) >> 1 : where;
-    text.push((narrow ? latin : wide).decode(main.subarray(file, file + letters * (narrow ? 1 : 2))));
+    const held = main.subarray(file, file + letters * (narrow ? 1 : 2));
+    if ((room -= held.length) < 0) throw new Error("Not a Word document");
+    text.push((narrow ? latin : wide).decode(held));
     places.push({ from, file, step: narrow ? 1 : 2 });
     count += letters;
   }
@@ -113,6 +118,7 @@ export async function readOldWord(data: ArrayBuffer): Promise<Block[] | null> {
   const pages = <T>(plc: number, width: number, parse: (at: number) => T) => {
     const [from, size] = [doc.getUint32(plc, true), doc.getUint32(plc + 4, true)];
     const total = (size - 4) / 8;
+    if (total * 512 > main.length) throw new Error("Not a Word document");
     const found: { start: number; end: number; is: T | undefined }[] = [];
     for (let page = 0; page < total; page++) {
       const start = (table.getUint32(from + (total + 1) * 4 + page * 4, true) & 0x3fffff) * 512;
@@ -454,9 +460,14 @@ export async function readOldSlides(data: ArrayBuffer): Promise<Block[][]> {
     }
     edit = view.getUint32(edit + 8 + 8, true);
   }
+  // Parts lie apart, so that all of them together are no longer than the deck.
+  let room = deck.length;
   const part = (id: number) => {
     const at = where.get(id);
-    return at === undefined ? [] : [...inside(at, at + 8 + view.getUint32(at + 4, true))];
+    if (at === undefined) return [];
+    const end = Math.min(deck.length, at + 8 + view.getUint32(at + 4, true));
+    if ((room -= end - at) < 0) throw new Error("Not a PowerPoint 97 file");
+    return [...inside(at, end)];
   };
   const wide = new TextDecoder("utf-16le");
   const latin = new TextDecoder("latin1");

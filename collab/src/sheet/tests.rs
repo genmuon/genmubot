@@ -1337,8 +1337,18 @@ fn a_result_is_excels_or_there_is_none() {
         ("\"abc\"+1", Some(("e", "#VALUE!"))),
         ("MONTH(D9)", Some(("n", "1"))),
         ("YEAR(D9)", Some(("n", "1900"))),
+        ("DAY(D9)", Some(("n", "0"))),
+        ("DAY(59)", Some(("n", "28"))),
+        ("MONTH(60)", Some(("n", "2"))),
+        ("DAY(61)", Some(("n", "1"))),
+        ("DATE(1900,1,100)", Some(("n", "100"))),
+        ("DATE(1900,1,1)", Some(("n", "1"))),
+        ("DATE(1900,2,30)", Some(("n", "61"))),
+        ("DATE(1900,0,1)", Some(("e", "#NUM!"))),
         ("TEXT(A8,\"yyyy-mm-dd\")", Some(("str", "TBD"))),
         ("TEXT(A2,\"yyyy-mm-dd\")", Some(("str", "2024-01-01"))),
+        ("TEXT(59,\"yyyy-mm-dd\")", Some(("str", "1900-02-28"))),
+        ("TEXT(0.75,\"d h:mm\")", Some(("str", "0 18:00"))),
         ("AND(A5:A6)", Some(("b", "1"))),
         ("OR(A5:A6)", Some(("b", "1"))),
         ("VLOOKUP(D9,A4:B5,2,FALSE)", Some(("e", "#N/A"))),
@@ -1739,6 +1749,24 @@ fn rules_and_page_breaks_follow_the_rows_and_what_cannot_is_refused() {
         change("x.xlsx", &book, &moving("S", true, 8, 1, true)).unwrap();
         change("x.xlsx", &book, &moving("T", true, 1, 1, true)).unwrap();
     }
+}
+
+#[test]
+fn a_link_to_a_web_page_about_comments_is_no_comment() {
+    let cells = data(&[("A2", "<v>1</v>")]);
+    let sheet = format!("{cells}<hyperlinks><hyperlink ref=\"A2\" r:id=\"rId1\"/></hyperlinks>");
+    let book = |target: &str| {
+        let rels = format!("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"x\" Target={target}/></Relationships>");
+        let more = [("xl/worksheets/_rels/sheet1.xml.rels", &rels[..])];
+        sheets(&[("S", &sheet)], "", &more)
+    };
+    let row = moving("S", true, 0, 1, true);
+    let web = book("\"https://example.com/r/excel/comments/1\" TargetMode=\"External\"");
+    let saved = change("x.xlsx", &web, &row).unwrap();
+    let text = part(&saved, "xl/worksheets/sheet1.xml");
+    assert!(text.contains("<hyperlink ref=\"A3\""), "{text}");
+    let own = book("\"../comments1.xml\"");
+    assert!(change("x.xlsx", &own, &row).is_err());
 }
 
 #[test]

@@ -178,6 +178,11 @@ test("a CSV survives quotes, line ends and Excel's Chinese encoding", () => {
     ["a", 'b,"c"\nd'],
     ["1", "2"],
   ]);
+  // A quote inside a cell is an inch mark; only one at its start wraps it.
+  assert.deepEqual(readDelimited('Monitor 24",199\n"TV 55""",499', ",")[0].rows, [
+    ['Monitor 24"', "199"],
+    ['TV 55"', "499"],
+  ]);
   const gbk = new Uint8Array([0xd6, 0xd0, 0xce, 0xc4]);
   assert.equal(readText(gbk.buffer), "中文");
 });
@@ -315,6 +320,23 @@ test("a workbook shows percentages and money as the sheet does", async () => {
   assert.deepEqual(sheet.rows, [["0.3", "25.60%", "12,345.60"]]);
 });
 
+test("cells that do not say where they are follow one another", async () => {
+  const [sheet] = await readSheets(
+    zip({
+      "xl/workbook.xml": `<workbook ${NS}><sheets><sheet name="s" r:id="r1"/></sheets></workbook>`,
+      "xl/_rels/workbook.xml.rels": rels({ r1: "worksheets/sheet1.xml" }),
+      "xl/worksheets/sheet1.xml": `<worksheet><sheetData>
+        <row><c t="str"><v>name</v></c><c><v>5</v></c></row>
+        <row><c><v>1</v></c><c r="C2"><v>3</v></c><c><v>4</v></c></row>
+      </sheetData></worksheet>`,
+    }),
+  );
+  assert.deepEqual(sheet.rows, [
+    ["name", "5"],
+    ["1", "", "3", "4"],
+  ]);
+});
+
 test("the older Office files read back whole", async () => {
   const check = (blocks) => {
     assert.ok(words(blocks[0].runs).includes("计划 Plan"));
@@ -450,6 +472,10 @@ test("a number shows as Excel rounds, scales and splits it", () => {
     ["0%", 0.285, "29%"],
     ["0.00", 1.005, "1.01"],
     ["0", -2.5, "-3"],
+    // Which section a condition picks is not worked out.
+    ['[>=1000000]0.0,,"M";[>=1000]0.0,"K";0', 1500, "1500"],
+    ["aaa", 45992, "2025-12-01"],
+    ['[$-411]ggge"年"', 45992, "2025-12-01"],
   ];
   assert.deepEqual(
     cases.map(([format, value]) => [format, value, shownNumber(value, format)]),
@@ -532,32 +558,34 @@ async function within(limit, run) {
     globalThis.Uint8Array = Real;
   }
 }
-/** A compound file with one stream, kept among the short ones, behind any number of root entries. */
-function shortStream(name, content, { roots = 1, length = content.length } = {}) {
-  const size = 512;
+/** A compound file whose streams, all of one content, are short ones, behind any number of root entries.
+ * `long` ones may hold a few megabytes. */
+function shortStream(names, content, { roots = 1, length = content.length, long = false } = {}) {
+  const size = long ? 4096 : 512;
   const pool = Math.ceil(content.length / size);
-  const directory = Math.ceil((roots + 1) / 4);
+  names = [names].flat();
+  const directory = Math.ceil((roots + names.length) / 4);
   const file = Buffer.alloc((3 + pool + directory) * size);
   const chain = (at, first, count) => {
     for (let index = 0; index < count; index++) file.writeUInt32LE(index + 1 < count ? first + index + 1 : 0xfffffffe, at + index * 4);
   };
   Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]).copy(file);
-  file.writeUInt16LE(9, 30);
+  file.writeUInt16LE(Math.log2(size), 30);
   file.writeUInt16LE(6, 32);
   // The directory lies behind the pool; streams below the last number are short.
-  for (const [at, value] of [[44, 1], [48, 2 + pool], [56, 0xffffffff], [60, 1], [64, 1], [68, 0xfffffffe]]) file.writeUInt32LE(value, at);
+  for (const [at, value] of [[44, 1], [48, 2 + pool], [56, long ? 0 : 0xffffffff], [60, 1], [64, 1], [68, 0xfffffffe]]) file.writeUInt32LE(value, at);
   file.fill(0xff, 80, size);
   chain(size + 8, 2, pool);
   chain(size + 8 + pool * 4, 2 + pool, directory);
   chain(size * 2, 0, Math.ceil(content.length / 64));
   Buffer.from(content).copy(file, size * 3);
-  for (let index = 0; index <= roots; index++) {
+  for (let index = 0; index < roots + names.length; index++) {
     const at = (3 + pool) * size + index * 128;
-    const [title, kind, bytes] = index < roots ? ["Root Entry", 5, content.length] : [name, 2, length];
+    const [title, kind, bytes] = index < roots ? ["Root Entry", 5, content.length] : [names[index - roots], 2, length];
     file.write(title, at, "utf16le");
     file.writeUInt16LE(title.length * 2 + 2, at + 64);
     file[at + 66] = kind;
-    file.writeUInt32LE(index < roots ? 2 : 0, at + 116);
+    file.writeUInt32LE(index < roots || long ? 2 : 0, at + 116);
     file.writeUInt32LE(bytes, at + 120);
   }
   return Uint8Array.from(file).buffer;
@@ -579,6 +607,51 @@ test("an old workbook takes no more room than its file holds", async () => {
   const [first, second] = await readOldSheets(shortStream("Workbook", book));
   assert.deepEqual([first.name, second.name], ["数据", "Two"]);
   assert.equal(second.rows, first.rows);
+});
+
+test("an old document or deck that names the same bytes over and over is refused", async () => {
+  const word = (pieces, letters, { looks = 0, held = 8192 } = {}) => {
+    const file = Buffer.alloc(held);
+    file.write("again\r", 0);
+    file.writeUInt32LE(pieces * letters, 0x4c);
+    // Where the looks are filed: every entry names the file's first page.
+    file.writeUInt32LE(looks && 0x1800, 0xfa);
+    file.writeUInt32LE(looks && looks * 8 + 4, 0xfe);
+    // Every piece is the file's first letters, a byte each.
+    const list = 0x200;
+    file.writeUInt32LE(list, 0x1a2);
+    file[list] = 2;
+    file.writeUInt32LE(pieces * 12 + 4, list + 1);
+    for (let piece = 0; piece <= pieces; piece++) file.writeUInt32LE(piece * letters, list + 5 + piece * 4);
+    for (let piece = 0; piece < pieces; piece++) file.writeUInt32LE(0x40000000, list + 5 + (pieces + 1) * 4 + piece * 8 + 2);
+    return readOldWord(shortStream(["WordDocument", "0Table"], file, { long: held > 8192 }));
+  };
+  // Word keeps copied text once, so a few pieces may share it, in a long document as in a short one.
+  assert.deepEqual((await word(3, 6)).map((block) => words(block.runs)), ["again", "again", "again"]);
+  assert.equal((await word(3, 600_000, { held: 600_000 })).filter((block) => words(block.runs).endsWith("again")).length, 3);
+  await assert.rejects(word(400, 8192), /Not a Word document/);
+  await assert.rejects(word(1, 6, { looks: 200 }), /Not a Word document/);
+
+  const deck = (times) => {
+    const text = "word ".repeat(800);
+    const file = Buffer.alloc(8192);
+    const record = (at, head, kind, length) => {
+      file.writeUInt16LE(head, at);
+      file.writeUInt16LE(kind, at + 2);
+      file.writeUInt32LE(length, at + 4);
+      return at + 8;
+    };
+    // The last save, and where it says the document (1) and its slide (2) lie.
+    const slide = 0x70 + times * 12;
+    for (const [at, value] of [[16, 0x20], [0x34, 0x40], [0x38, 1], [0x48, (2 << 20) | 1], [0x4c, 0x60], [0x50, slide]]) file.writeUInt32LE(value, at);
+    record(0x40, 0, 0x1772, 12);
+    record(record(0x60, 15, 0x3e8, 8 + times * 12), 15, 0xff0, times * 12);
+    for (let index = 0; index < times; index++) file.writeUInt32LE(2, record(0x70 + index * 12, 0, 0x3f3, 4));
+    file.write(text, record(record(slide, 15, 0x3ee, 8 + text.length), 0, 0xfa8, text.length));
+    return readOldSlides(shortStream(["PowerPoint Document", "Current User"], file));
+  };
+  assert.equal(words((await deck(1))[0][0].runs), "word ".repeat(800));
+  await assert.rejects(deck(300), /Not a PowerPoint 97 file/);
 });
 
 test("a zip unpacks to a limit, and a picture only once", async () => {

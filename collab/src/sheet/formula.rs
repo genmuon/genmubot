@@ -1143,11 +1143,10 @@ fn written(n: f64, code: &str, date1904: bool) -> Known<String> {
             return Err(Unknown);
         }
     }
-    // Before March 1900 Excel's days are one off the calendar's.
     if quoted
         || (time && code.contains('"'))
         || date1904
-        || !(61.0..2_958_466.0).contains(&n)
+        || !(0.0..2_958_466.0).contains(&n)
         || !format::is_date(code)
     {
         return Err(Unknown);
@@ -2188,9 +2187,7 @@ impl Work<'_> {
                 let first =
                     format::serial(months.div_euclid(12), months.rem_euclid(12) as u32 + 1, 1);
                 match first + day - 1.0 {
-                    // Before March 1900 Excel's days are one off the calendar's.
-                    n if n < 61.0 => return Err(Unknown),
-                    n if n > 2_958_465.0 => error("#NUM!"),
+                    n if !(0.0..=2_958_465.0).contains(&n) => error("#NUM!"),
                     n => close(n),
                 }
             }
@@ -2199,16 +2196,7 @@ impl Work<'_> {
                 if !(0.0..=2_958_465.0).contains(&n) {
                     return Ok(error("#NUM!"));
                 }
-                // Excel's calendar has a day 0 and a 29 February 1900.
-                let (year, month, day) = match n as u32 {
-                    0 => (1900, 1, 0),
-                    60 => (1900, 2, 29),
-                    n => {
-                        let (year, month, day, ..) =
-                            format::civil(f64::from(n + u32::from(n < 60)));
-                        (year, month, day)
-                    }
-                };
+                let (year, month, day, ..) = format::civil(n);
                 close(match name {
                     "YEAR" => year as f64,
                     "MONTH" => f64::from(month),

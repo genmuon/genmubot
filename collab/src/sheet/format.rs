@@ -1,6 +1,7 @@
 //! How Excel shows a number under a format code, and the colours it names.
 // Known limit: the common codes only (decimals, thousands, %, scientific, dates and times, quoted
-// text, a negative section); conditional sections like [>100] and fractions show as General.
+// text, a negative section); fractions and conditional sections like [>100] show as General, a date
+// under conditions as it is typed, and an era's years as the calendar's.
 
 /// The format a built-in id stands for.
 pub(crate) fn builtin(id: u32) -> Option<&'static str> {
@@ -80,6 +81,8 @@ fn elapsed(inside: &str) -> Option<i64> {
 pub(super) fn is_date(code: &str) -> bool {
     let bare = bare(code.split(';').next().unwrap_or_default()).to_lowercase();
     bare.contains(['y', 'd', 'h', 's'])
+        || bare.contains("aaa")
+        || bare.contains("gg")
         || (bare.contains('m') && !bare.contains('0') && !bare.contains('#'))
 }
 
@@ -88,6 +91,7 @@ pub fn show(value: f64, code: &str) -> String {
     if !value.is_finite() {
         return "#NUM!".into();
     }
+    let conditional = ["[<", "[>", "[="].iter().any(|start| code.contains(start));
     let sections: Vec<&str> = code.split(';').collect();
     let (code, negative) = if value < 0.0 && sections.len() > 1 {
         (sections[1], true)
@@ -104,7 +108,20 @@ pub fn show(value: f64, code: &str) -> String {
     }
     // `[h]` alone is no date, and edits as its number, but shows a count of hours.
     if is_date(code) || bare(code).contains('[') {
-        return date(value, code);
+        return if conditional {
+            editable(value, code)
+        } else {
+            date(value, code)
+        };
+    }
+    // A slash with a unit after it, as in 0" km"/"h", makes no fraction.
+    let fraction = bare(code).split_once('/').is_some_and(|(_, below)| {
+        below
+            .trim_start()
+            .starts_with(|c: char| c.is_ascii_digit() || matches!(c, '#' | '?'))
+    });
+    if conditional || fraction {
+        return general(value);
     }
     let shown = number(if negative { -value } else { value }, code);
     shown.unwrap_or_else(|| general(value))
@@ -214,6 +231,16 @@ fn number(value: f64, code: &str) -> Option<String> {
                     .strip_prefix('$')
                     .map(|sign| sign.split('-').next().unwrap_or_default().to_owned())
             }
+            'G' | 'g'
+                if chars
+                    .clone()
+                    .take(6)
+                    .collect::<String>()
+                    .eq_ignore_ascii_case("eneral") =>
+            {
+                chars.nth(5);
+                Some(general(value))
+            }
             c => Some(c.to_string()),
         };
         if let Some(text) = literal {
@@ -285,7 +312,7 @@ fn number(value: f64, code: &str) -> Option<String> {
     Some(out)
 }
 
-/// Days since 1899-12-30 (Excel's day 0, with its 1900 leap-year slip) as a calendar date.
+/// A serial as the date and time Excel shows: its 1900 begins with a day 0 and has a 29 February.
 pub fn civil(serial: f64) -> (i64, u32, u32, u32, u32, u32) {
     let mut days = serial.floor() as i64;
     let mut seconds = ((serial - serial.floor()) * 86400.0).round() as i64;
@@ -293,8 +320,9 @@ pub fn civil(serial: f64) -> (i64, u32, u32, u32, u32, u32) {
         days += 1;
         seconds -= 86400;
     }
-    // From 1970-01-01, then Howard Hinnant's days-to-civil.
-    let z = days - 25569 + 719468;
+    // From 1970-01-01, then Howard Hinnant's days-to-civil. The days before that 29 February are
+    // one off the calendar's.
+    let z = days + i64::from(days < 60) - 25569 + 719468;
     let era = z.div_euclid(146097);
     let doe = z - era * 146097;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
@@ -303,6 +331,11 @@ pub fn civil(serial: f64) -> (i64, u32, u32, u32, u32, u32) {
     let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     let year = yoe + era * 400 + i64::from(month <= 2);
+    let (year, month, day) = match days {
+        0 => (1900, 1, 0),
+        60 => (1900, 2, 29),
+        _ => (year, month, day),
+    };
     (
         year,
         month,
@@ -353,14 +386,15 @@ pub fn typed(value: &str) -> Option<f64> {
         let year: i64 = parts.next()?.parse().ok()?;
         let month: u32 = parts.next()?.parse().ok()?;
         let day: u32 = parts.next()?.parse().ok()?;
-        if parts.next().is_some()
-            || !(1900..=9999).contains(&year)
-            || !(1..=12).contains(&month)
-            || !(1..=31).contains(&day)
-        {
+        if parts.next().is_some() || !(1900..=9999).contains(&year) {
             return None;
         }
         serial = self::serial(year, month, day);
+        // 31 June would count on into July.
+        let (y, m, d, ..) = civil(serial);
+        if (y, m, d) != (year, month, day) {
+            return None;
+        }
     }
     if let Some(clock) = clock {
         let mut parts = clock.split(':');
@@ -383,7 +417,8 @@ pub fn serial(year: i64, month: u32, day: u32) -> f64 {
     let mp = (i64::from(month) + 9) % 12;
     let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    (era * 146097 + doe - 719468 + 25569) as f64
+    let days = era * 146097 + doe - 719468 + 25569;
+    (days - i64::from((year, month) < (1900, 3))) as f64
 }
 
 const MONTHS: [&str; 12] = [
@@ -427,8 +462,9 @@ fn date(value: f64, code: &str) -> String {
             .take_while(|&&x| x.eq_ignore_ascii_case(&c))
             .count();
         match c.to_ascii_lowercase() {
-            'y' => {
-                out.push_str(&if run <= 2 {
+            'g' => {}
+            letter @ ('y' | 'e') => {
+                out.push_str(&if letter == 'y' && run <= 2 {
                     format!("{:02}", year % 100)
                 } else {
                     year.to_string()
@@ -459,7 +495,8 @@ fn date(value: f64, code: &str) -> String {
                 }
                 last_was_hour = false;
             }
-            'd' => {
+            // `aaa` is the weekday in East Asian Excel.
+            letter @ ('d' | 'a') if letter == 'd' || run >= 3 => {
                 out.push_str(&match run {
                     1 => day.to_string(),
                     2 => format!("{day:02}"),
@@ -640,6 +677,17 @@ mod tests {
         assert_eq!(show(-5.0, "0;(0)"), "(5)");
         assert_eq!(show(12345.0, "0.00E+00"), "1.23E+04");
         assert_eq!(show(3.0, "0\"件\""), "3件");
+        assert_eq!(show(3.0, "General\"件\""), "3件");
+        assert_eq!(show(-2.5, "General\"件\""), "-2.5件");
+        assert_eq!(show(-5.0, "General;[Red](General)"), "(5)");
+        // As General: a section under a condition, and a fraction.
+        let thousands = "[>=1000000]0.0,,\"M\";[>=1000]0.0,\"K\";0";
+        assert_eq!(show(1500.0, thousands), "1500");
+        assert_eq!(show(500.0, thousands), "500");
+        assert_eq!(show(0.0, "[=1]\"有\";[=0]\"无\""), "0");
+        assert_eq!(show(2.25, "# ?/4"), "2.25");
+        assert_eq!(show(0.5, "# ??/??"), "0.5");
+        assert_eq!(show(5.0, "0\"元\"/\"件\""), "5元/件");
         // Halves that binary has a little below.
         assert_eq!(show(1.005, "0.00"), "1.01");
         assert_eq!(show(-1.015, "#,##0.00"), "-1.02");
@@ -668,6 +716,26 @@ mod tests {
             // A unit in brackets, as words, is no count.
             (5.0, "0.00\" [m]\"", "5.00 [m]"),
             (5.0, "0.0\\ \\[m]", "5.0 [m]"),
+            // The years of an era as the calendar's, and the weekday East Asian Excel writes.
+            (45000.0, "[$-411]ge.m.d", "2023.3.15"),
+            (45000.0, "[$-411]ggge\"年\"m\"月\"d\"日\"", "2023年3月15日"),
+            (45000.0, "[$-411]ggge\"年\"", "2023年"),
+            (
+                45000.0,
+                "[<43831]\"令和元年\"m\"月\";ggge\"年\"m\"月\"",
+                "2023/3/15",
+            ),
+            (0.5, "[<0.0416667]m\"分\";h\"小时\"", "12:00"),
+            (45000.0, "aaa", "Wed"),
+            (45000.0, "yyyy/m/d(aaaa)", "2023/3/15(Wednesday)"),
+            // Excel's 1900 begins with a day 0 and has a 29 February.
+            (0.75, "d h:mm", "0 18:00"),
+            (1.5, "d\"天\"h\"小时\"", "1天12小时"),
+            (2.25, "d h:mm", "2 6:00"),
+            (0.999_999_9, "d h:mm", "1 0:00"),
+            (59.0, "yyyy/m/d", "1900/2/28"),
+            (60.0, "yyyy/m/d", "1900/2/29"),
+            (61.0, "yyyy/m/d", "1900/3/1"),
         ] {
             assert_eq!(show(value, code), shown, "{code}");
         }
@@ -682,15 +750,34 @@ mod tests {
                 "yyyy/m/d h:mm:ss",
                 "2023/3/15 0:00:30",
             ),
+            (1.5, "[h]:mm", "1900/1/1 12:00"),
+            (0.0, "yyyy/m/d", "1900/1/0"),
+            (59.0, "yyyy/m/d", "1900/2/28"),
+            (60.0, "yyyy/m/d", "1900/2/29"),
+            (61.0, "yyyy/m/d", "1900/3/1"),
         ] {
             assert_eq!(editable(value, code), shown);
             assert!((typed(shown).unwrap() - value).abs() < 1e-9, "{shown}");
         }
         assert_eq!(typed("2023年3月16日"), Some(45001.0));
         assert_eq!(typed("2023-3-16 25:00"), None);
+        assert_eq!(typed("2024/2/29"), Some(45351.0));
+        // No such day: words, as in Excel.
+        for day in [
+            "2023/2/29",
+            "2023/2/30",
+            "2023/6/31",
+            "2023/1/32",
+            "2023/1/0",
+            "2023/13/1",
+            "2023/0/1",
+        ] {
+            assert_eq!(typed(day), None, "{day}");
+        }
         assert!(is_date("yyyy/m/d"));
         assert!(is_date("[$-411]ge.m.d"));
         assert!(!is_date("#,##0"));
         assert!(!is_date("0.00\"m\""));
+        assert!(!is_date("General"));
     }
 }

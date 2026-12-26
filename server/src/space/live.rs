@@ -172,9 +172,9 @@ struct State {
     dirty_since: Option<Instant>,
     changed_at: Instant,
     alone_since: Option<Instant>,
-    /// When saving last failed. It is tried again now and then, and its error shown once until
-    /// the text changes again, so a page over its limit doesn't nag each tick.
-    failed: Option<Instant>,
+    /// When saving last failed, and why. Every reply to a poll says so until a save goes through:
+    /// a viewer takes a reply without it to mean that all is saved.
+    failed: Option<(Instant, String)>,
     peers: BTreeMap<String, Peer>,
     /// Viewers that closed the document: a poll or caret still on its way doesn't bring them back.
     left: HashSet<String>,
@@ -188,6 +188,17 @@ struct State {
     editors: BTreeSet<keep::Author>,
     /// Who changed it since the last save, for the routines watching it (`Sessions::changed`).
     changed_by: BTreeSet<ChangeAuthor>,
+}
+
+impl State {
+    /// Moves `seq` on when there is a failure to tell or one to take back, so the polls answer.
+    fn saved(&mut self, result: Result<(), String>) {
+        let failed = result.err().map(|error| (Instant::now(), error));
+        if failed.is_some() || self.failed.is_some() {
+            self.seq += 1;
+        }
+        self.failed = failed;
+    }
 }
 
 /// Who changed a file, for watching routines (`routines::scheduler::notice`): Bots are matched by
@@ -618,7 +629,7 @@ impl Sessions {
             state.saved_state = collab::state(&state.doc);
             state.stamp = session.store.lock().unwrap().stamp();
             state.dirty_since = None;
-            state.failed = None;
+            state.saved(Ok(()));
             state.changed_by.clear();
             state.editors.clear();
             if !update.is_empty() {
@@ -758,7 +769,9 @@ impl Session {
         if !now && state.changed_at.elapsed() < QUIET && since.elapsed() < LONGEST {
             return;
         }
-        if !now && state.failed.is_some_and(|at| at.elapsed() < RETRY) {
+        // A change since then is worth a try at once.
+        let failed = state.failed.as_ref().map(|(at, _)| *at);
+        if !now && failed.is_some_and(|at| at > state.changed_at && at.elapsed() < RETRY) {
             return;
         }
         let text = collab::text(&state.doc, self.kind);
@@ -766,7 +779,7 @@ impl Session {
             // Nothing new for the file: a change that came twice, or one taken back, by no one.
             state.changed_by.clear();
             state.dirty_since = None;
-            state.failed = None;
+            state.saved(Ok(()));
             return;
         }
         let store = self.store.lock().unwrap().clone();
@@ -793,16 +806,12 @@ impl Session {
                 state.saved_text = text;
                 state.stamp = store.stamp();
                 state.dirty_since = None;
-                state.failed = None;
+                state.saved(Ok(()));
             }
-            Err(error) => {
-                let first = state.failed.replace(Instant::now()).is_none();
-                drop(state);
-                if first {
-                    send(self, None, json!({"error": error}));
-                }
-            }
+            Err(error) => state.saved(Err(error)),
         }
+        drop(state);
+        self.news.notify_waiters();
     }
 
     /// The text as it is now, typed but maybe not saved yet.
@@ -850,7 +859,6 @@ impl Session {
             state.peers.insert(client.clone(), peer);
             state.changed_at = Instant::now();
             state.dirty_since.get_or_insert_with(Instant::now);
-            state.failed = None;
             put(&mut state, None, json!({"update": B64.encode(&update)}));
             put(&mut state, Some(&client), here);
         }
@@ -861,14 +869,8 @@ impl Session {
         }
         let mut state = self.state.lock().unwrap();
         let after = collab::text(&state.doc, self.kind);
-        if state.failed.is_some() {
-            drop(state);
-            let limit = self.store.lock().unwrap().limit();
-            return Err(if after.len() > limit {
-                format!("太长了，最多 {} KB", limit / 1024)
-            } else {
-                "没能保存".into()
-            });
+        if let Some((_, error)) = &state.failed {
+            return Err(error.clone());
         }
         self.keep_version(&mut state, &after, true);
         Ok(())
@@ -958,7 +960,6 @@ impl Session {
                 }
                 state.changed_at = Instant::now();
                 state.dirty_since.get_or_insert_with(Instant::now);
-                state.failed = None;
                 put(&mut state, Some(client), json!({"update": update}));
             }
             self.news.notify_waiters();
@@ -1077,6 +1078,7 @@ impl Session {
                         .iter()
                         .filter(|(seq, line)| *seq > after && line.from.as_deref() != Some(client))
                         .map(|(_, line)| line.value.clone())
+                        .chain(state.failed.iter().map(|(_, e)| json!({"error": e})))
                         .collect();
                     Some(json!({"lines": lines, "seq": state.seq}))
                 } else {
