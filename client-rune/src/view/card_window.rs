@@ -4,8 +4,8 @@
 //! 480 × 360 and 16pt from every edge. Its edges and corners resize it, settings can be dragged
 //! by any bare part, and what was set holds for that card until the app quits. On a phone it is
 //! a sheet risen from the bottom instead.
-use super::connector_widget::{notion, pull};
-use super::{mail, panels, space};
+use super::connector_widget::{calendar, notion, pull};
+use super::{bot_exchange, content, mail, panels, space, stage};
 use crate::model::State;
 use crate::theme::{FocusHalo as _, tr};
 use rune::{Cursor, El, Key, Phase, el};
@@ -23,64 +23,156 @@ pub(super) const OUT: f32 = 6.0;
 const IN: f32 = 2.0;
 const CORNER: f32 = 10.0;
 
-/// Which card a panel opens, and that card's size in the reference window; `None` for dialogs.
-pub(super) fn base(s: &State, panel: &str) -> Option<(&'static str, [f32; 2])> {
-    Some(if panels::is_settings_page(panel) {
-        ("settings", [760.0, 560.0])
-    } else if panel == "bot-settings" {
-        ("bot-settings", [760.0, 560.0])
-    } else if panel == mail::CARD {
-        (mail::CARD, [720.0, 760.0])
-    } else if panel == pull::CARD {
-        (pull::CARD, [720.0, 760.0])
-    } else if panel == super::bot_exchange::CARD {
-        (super::bot_exchange::CARD, [720.0, 760.0])
-    } else if panel == notion::CARD {
-        (notion::CARD, [720.0, 760.0])
-    } else if panel == super::connector_widget::calendar::CARD {
-        (
-            super::connector_widget::calendar::CARD,
-            super::connector_widget::calendar::preferred_size(s),
-        )
-    } else if panel == space::CARD {
-        let width = space::card_width(s);
-        // A table and a page keep their own sizes: one is wide, the other reads in a column.
-        (
-            if width > 720.0 {
-                "space-wide"
-            } else {
-                space::CARD
-            },
-            [width, 760.0],
-        )
-    } else if matches!(panel, "content" | panels::screen::PAGE) {
-        ("content", [980.0, 760.0])
-    } else if panel == super::stage::CARD {
-        // The dashboard's four figures side by side, its chart beside a breakdown; the chat's
-        // words still show under it, for a record dragged off it.
-        (super::stage::CARD, super::stage::DEFAULT_SIZE)
-    } else if panel == super::stage::MARKET_CARD {
-        (super::stage::MARKET_CARD, super::stage::DEFAULT_SIZE)
-    } else {
-        return None;
-    })
+/// One description for the inline sheet, native host and phone. A reader gets
+/// selection and its optional external link without a separate menu registry.
+type Reader = fn(&State, &Kit, f32) -> El;
+type External = (&'static str, fn(&State) -> Option<String>);
+
+#[derive(Clone, Copy)]
+pub(super) struct Card {
+    key: &'static str,
+    pub title: &'static str,
+    size: fn(&State) -> [f32; 2],
+    pub min: [f32; 2],
+    pub reader: Option<Reader>,
+    pub close: Option<fn(&mut State)>,
+    pub link: Option<External>,
+    pub pinned: bool,
+    pub fullscreen: bool,
+    bare_drag: bool,
 }
 
-/// The least a card can be, when the window has the room.
-pub(super) fn floor(panel: &str) -> [f32; 2] {
-    if panel == super::connector_widget::calendar::CARD {
-        return [MIN[0], 180.0];
+impl Card {
+    pub fn geometry(self, s: &State) -> (&'static str, [f32; 2]) {
+        let size = (self.size)(s);
+        // Keep a separate placement for a table and a page in the same reader.
+        let key = if self.key == space::CARD && size[0] > 720.0 {
+            "space-wide"
+        } else {
+            self.key
+        };
+        (key, size)
     }
-    if panels::is_settings_page(panel)
-        || matches!(
-            panel,
-            "bot-settings" | super::stage::CARD | super::stage::MARKET_CARD
-        )
-    {
-        SETTINGS_MIN
-    } else {
-        MIN
-    }
+}
+
+/// Non-card dialogs keep their existing intrinsic sizing and navigation.
+pub(super) fn get(panel: &str) -> Option<Card> {
+    let reader = |key, title, render: Reader, close: Option<fn(&mut State)>| Card {
+        key,
+        title,
+        size: |_| [720.0, 760.0],
+        min: MIN,
+        reader: Some(render),
+        close,
+        link: None,
+        pinned: false,
+        fullscreen: false,
+        bare_drag: false,
+    };
+    let settings = Card {
+        key: "settings",
+        title: "设置",
+        size: |_| [760.0, 560.0],
+        min: SETTINGS_MIN,
+        reader: None,
+        close: None,
+        link: None,
+        pinned: false,
+        fullscreen: false,
+        bare_drag: true,
+    };
+    Some(match panel {
+        "bot-settings" => Card {
+            key: "bot-settings",
+            title: "Bot 设置",
+            ..settings
+        },
+        stage::CARD => Card {
+            key: stage::CARD,
+            title: "公司",
+            size: |_| stage::DEFAULT_SIZE,
+            ..settings
+        },
+        stage::MARKET_CARD => Card {
+            key: stage::MARKET_CARD,
+            title: "市场",
+            size: |_| stage::DEFAULT_SIZE,
+            ..settings
+        },
+        mail::CARD => Card {
+            pinned: true,
+            ..reader(mail::CARD, "邮件", mail::card, Some(mail::close_card))
+        },
+        pull::CARD => Card {
+            link: Some(("在 GitHub 打开", pull::link)),
+            ..reader(
+                pull::CARD,
+                "PR",
+                |s, k, _| pull::card(s, k),
+                Some(pull::close),
+            )
+        },
+        notion::CARD => Card {
+            link: Some(("在 Notion 打开", notion::link)),
+            ..reader(
+                notion::CARD,
+                "Notion",
+                |s, k, _| notion::card(s, k),
+                Some(notion::close),
+            )
+        },
+        calendar::CARD => Card {
+            link: Some(("在 Google 日历打开", calendar::link)),
+            size: calendar::preferred_size,
+            min: [MIN[0], 180.0],
+            ..reader(
+                calendar::CARD,
+                "Google 日历",
+                |s, k, _| calendar::card(s, k),
+                Some(calendar::close),
+            )
+        },
+        bot_exchange::CARD => reader(
+            bot_exchange::CARD,
+            "对话",
+            |s, k, _| bot_exchange::card(s, k),
+            None,
+        ),
+        space::CARD => Card {
+            size: |s| [space::card_width(s), 760.0],
+            pinned: true,
+            fullscreen: true,
+            ..reader(
+                space::CARD,
+                "资料空间",
+                |s, k, _| space::card(s, k),
+                Some(space::close_card),
+            )
+        },
+        "content" => Card {
+            size: |_| [980.0, 760.0],
+            pinned: true,
+            fullscreen: true,
+            ..reader(
+                "content",
+                "附件预览",
+                |s, k, _| content::panel(s, k),
+                Some(content::close),
+            )
+        },
+        panels::screen::PAGE => Card {
+            key: panels::screen::PAGE,
+            title: "远程屏幕",
+            size: |_| [980.0, 760.0],
+            min: MIN,
+            pinned: true,
+            fullscreen: true,
+            bare_drag: false,
+            ..settings
+        },
+        _ if panels::is_settings_page(panel) => settings,
+        _ => return None,
+    })
 }
 
 /// A length between the floor and the room there is; the room wins when the window is small.
@@ -95,12 +187,13 @@ pub(super) fn frame(
     [width, height]: [f32; 2],
     zoom: f32,
 ) -> Option<[f32; 4]> {
-    let (name, [w, h]) = base(s, panel)?;
+    let spec = get(panel)?;
+    let (name, [w, h]) = spec.geometry(s);
     let room = [
         (width - 2.0 * MARGIN).max(0.0),
         (height - 2.0 * MARGIN).max(0.0),
     ];
-    if s.card_full && matches!(panel, "content" | space::CARD | panels::screen::PAGE) {
+    if s.card_full && spec.fullscreen {
         return Some([MARGIN, MARGIN, room[0], room[1]]);
     }
     let [cx, cy, fw, fh] =
@@ -108,7 +201,7 @@ pub(super) fn frame(
             .get(name)
             .copied()
             .unwrap_or([0.5, 0.5, w / REFERENCE[0], h / REFERENCE[1]]);
-    let floor = floor(panel);
+    let floor = spec.min;
     let w = fit(fw * width * zoom, floor[0], room[0]);
     let mut h = fit(fh * height * zoom, floor[1], room[1]);
     if s.hooks.navigation().account_pay_open(s) {
@@ -129,7 +222,8 @@ fn keep(
     [width, height]: [f32; 2],
     zoom: f32,
 ) {
-    if let Some((name, _)) = base(s, panel) {
+    if let Some(spec) = get(panel) {
+        let (name, _) = spec.geometry(s);
         let share = [
             (left + w / 2.0) / width,
             (top + h / 2.0) / height,
@@ -144,12 +238,7 @@ fn keep(
 /// goes to that one, and dragging on its words selects them. The other cards stay put: dragging in
 /// a letter or a page selects its words.
 pub(super) fn drag(card: El, panel: &str, rect: [f32; 4], window: [f32; 2], zoom: f32) -> El {
-    if !panels::is_settings_page(panel)
-        && !matches!(
-            panel,
-            "bot-settings" | super::stage::CARD | super::stage::MARKET_CARD
-        )
-    {
+    if !get(panel).is_some_and(|spec| spec.bare_drag) {
         return card;
     }
     let panel = panel.to_owned();
@@ -237,36 +326,15 @@ pub(super) fn hold(
 /// edge is a ResizeHandle: a 4 × 40 bar lit under the pointer or focus, named and moved by the
 /// arrow keys (Shift for 40pt); a corner pulls two edges.
 fn grips(s: &State, k: &Kit, panel: &str, rect: [f32; 4], window: [f32; 2], zoom: f32) -> Vec<El> {
-    if s.card_full && matches!(panel, "content" | space::CARD | panels::screen::PAGE) {
+    let Some(spec) = get(panel) else {
+        return Vec::new();
+    };
+    if s.card_full && spec.fullscreen {
         return Vec::new();
     }
     let [_, _, w, h] = rect;
-    let least = floor(panel);
-    let name = if panels::is_settings_page(panel) {
-        "设置"
-    } else if panel == "bot-settings" {
-        "Bot 设置"
-    } else if panel == mail::CARD {
-        "邮件"
-    } else if panel == space::CARD {
-        "资料空间"
-    } else if panel == "content" {
-        "附件预览"
-    } else if panel == pull::CARD {
-        "PR"
-    } else if panel == super::bot_exchange::CARD {
-        "对话"
-    } else if panel == notion::CARD {
-        "Notion"
-    } else if panel == super::connector_widget::calendar::CARD {
-        "日历"
-    } else if panel == super::stage::CARD {
-        "公司"
-    } else if panel == super::stage::MARKET_CARD {
-        "市场"
-    } else {
-        "远程屏幕"
-    };
+    let least = spec.min;
+    let name = spec.title;
     GRIPS
         .into_iter()
         .map(|([x, y], edge)| {
@@ -427,6 +495,51 @@ mod tests {
             pulled(card, [1, 1], [900.0, 900.0], window, MIN),
             [210.0, 120.0, 954.0, 664.0]
         );
+    }
+
+    #[test]
+    fn all_readers_share_window_and_menu_rules_at_every_size() {
+        let s = State::default();
+        for panel in [
+            mail::CARD,
+            pull::CARD,
+            notion::CARD,
+            calendar::CARD,
+            space::CARD,
+            bot_exchange::CARD,
+            "content",
+        ] {
+            let card = get(panel).unwrap();
+            assert!(card.reader.is_some() && !card.bare_drag);
+            assert_eq!(
+                card.link.is_some(),
+                matches!(panel, pull::CARD | notion::CARD | calendar::CARD)
+            );
+            assert_eq!(card.close.is_some(), panel != bot_exchange::CARD);
+            assert!(!card.title.is_empty());
+            for size in [[360., 640.], [1180., 800.], [2280., 1440.]] {
+                let [x, y, w, h] = frame(&s, panel, size, 1.25).unwrap();
+                assert!(
+                    w > 0.0
+                        && h > 0.0
+                        && x >= MARGIN
+                        && y >= MARGIN
+                        && x + w <= size[0]
+                        && y + h <= size[1],
+                    "{panel}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resizing_a_preview_never_repositions_the_remote_screen() {
+        let mut s = State::default();
+        let window = [1180.0, 800.0];
+        let screen = frame(&s, panels::screen::PAGE, window, 1.0);
+        keep(&mut s, "content", [30.0, 50.0, 500.0, 480.0], window, 1.0);
+        assert_eq!(frame(&s, panels::screen::PAGE, window, 1.0), screen);
+        assert_ne!(frame(&s, "content", window, 1.0), screen);
     }
 
     #[test]
