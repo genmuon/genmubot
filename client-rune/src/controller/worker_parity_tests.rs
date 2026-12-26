@@ -2083,6 +2083,58 @@ fn complete_ui_snapshot_saves_scoped_navigation_and_only_patches_the_primary_del
     }
 }
 
+/// The primary's own test takes exactly this file, so neither side can rename a setting or change
+/// its values alone.
+#[test]
+fn every_setting_reaches_the_primary_as_its_own_test_takes_it() {
+    let owner = Owner::new();
+    let session = owner.api.session().unwrap();
+    let scope = pref_scope("owner", "mac");
+    let sent: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/workbench-preferences.json"
+    ))
+    .unwrap();
+    let mut state = crate::model::State::default();
+    super::super::apply_shared_preferences(&mut state, &sent);
+    let mut ctx = PrefsCtx::new(owner.api.clone(), json!({"colourTheme":"teal"}));
+    ctx.baseline = Some(json!({}));
+    let script = scripted(
+        &owner,
+        vec![
+            (200, json!({"preferences":{}})),
+            (200, json!({"preferences":{}})),
+        ],
+    );
+    ctx.save(session, &scope, super::super::saved(&state))
+        .unwrap();
+    // As `bottom`, 72 would come back as the room of the bar that used to sit there.
+    state.island_dock.panel.bottom = 72.0;
+    ctx.save(session, &scope, super::super::saved(&state))
+        .unwrap();
+    let requests = script.join().unwrap();
+    assert!(
+        genmubot_client_core::workbench_preference_equal(&requests[0].body, &sent),
+        "{}",
+        requests[0].body
+    );
+    assert_eq!(
+        requests[1].body,
+        json!({"dockPanel":{"left":10.0,"right":300.0,"top":12.0,"bottomGap":72.0}})
+    );
+}
+
+#[test]
+fn a_panel_saved_under_the_old_name_is_not_news_on_every_poll() {
+    for (stored, gap) in [(40.0, 40.0), (72.0, 10.0)] {
+        let remote = json!({"dockPanel":{"left":10,"right":300,"top":12,"bottom":stored}});
+        let mut state = crate::model::State::default();
+        super::super::apply_shared_preferences(&mut state, &remote);
+        assert_eq!(state.island_dock.panel.bottom, gap);
+        let shown = genmubot_client_core::workbench_preferences(&super::super::saved(&state));
+        assert!(sync_preferences(1, remote, &mut json!({}), Some(&shown)).is_none());
+    }
+}
+
 #[test]
 fn first_frame_theme_edits_reach_the_primary_but_legacy_servers_keep_their_keys() {
     for supported in [true, false] {

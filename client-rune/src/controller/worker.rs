@@ -4986,10 +4986,14 @@ fn preference_failure_shown(failures: &mut u32) -> bool {
 
 fn sync_preferences(
     session: u32,
-    remote: Value,
+    mut remote: Value,
     shared: &mut Value,
     baseline: Option<&Value>,
 ) -> Option<Event> {
+    // The gap below the panel has two names; the same panel under the other one is not news.
+    if let Some(panel) = remote.get_mut("dockPanel") {
+        *panel = json!(crate::view::island_dock::PanelBox::restore(panel));
+    }
     let event = baseline
         .filter(|expected| {
             remote.as_object().is_some_and(|values| {
@@ -5081,6 +5085,14 @@ fn save_preferences(
         });
         if shared.get("colourTheme").is_none() {
             changes.remove("colourTheme");
+        }
+        // Primaries up to 1.0.22 refuse `bottomGap`, and the whole save with it. As `bottom`, 72
+        // is read as the room of the former bar, so only that gap keeps its own name.
+        if let Some(panel) = changes.get_mut("dockPanel").and_then(Value::as_object_mut)
+            && panel.get("bottomGap").is_some_and(|gap| gap != 72.0)
+            && let Some(gap) = panel.remove("bottomGap")
+        {
+            panel.insert("bottom".into(), gap);
         }
     }
     if delta.as_object().is_some_and(|delta| !delta.is_empty()) {

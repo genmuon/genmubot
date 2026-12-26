@@ -133,10 +133,11 @@ fn valid(key: &str, value: &Value) -> bool {
             ids(&Value::Array(all), 25)
         }
         "dockPanel" => value.as_object().is_some_and(|panel| {
+            let side = |key: &&str| number(&value[*key], 0.0, 1_000_000.0);
             panel.len() == 4
-                && ["left", "right", "top", "bottom"]
-                    .iter()
-                    .all(|key| number(&value[key], 0.0, 1_000_000.0))
+                && ["left", "right", "top"].iter().all(side)
+                // Apps since 1.0.13 may name the gap below the panel `bottomGap`.
+                && ["bottom", "bottomGap"].iter().any(side)
                 && value["right"].as_f64() > value["left"].as_f64()
         }),
         "dockSecondWidth" => value.is_null() || number(value, 230.0, 440.0),
@@ -514,6 +515,37 @@ mod tests {
         assert!(!repository_selection(&json!([
             "o/r1", "o/r2", "o/r3", "o/r4", "o/r5", "o/r6", "o/r7", "o/r8", "o/r9"
         ])));
+    }
+
+    #[test]
+    fn a_docked_panel_gives_the_gap_below_it_once_by_either_name() {
+        for gap in ["bottom", "bottomGap"] {
+            validate(&json!({"dockPanel":{"left":10,"right":286,"top":10,gap:72}})).unwrap();
+        }
+        for panel in [
+            json!({"left":10,"right":286,"top":10}),
+            json!({"left":10,"right":286,"top":10,"bottomGap":-1}),
+            json!({"left":10,"right":286,"bottom":10,"bottomGap":10}),
+            json!({"left":10,"right":286,"top":10,"bottom":10,"bottomGap":10}),
+        ] {
+            assert!(validate(&json!({"dockPanel":panel})).is_err(), "{panel}");
+        }
+    }
+
+    /// The app's own test sends exactly this file, so neither side can rename a setting or change
+    /// its values alone.
+    #[tokio::test]
+    async fn every_setting_the_app_sends_is_accepted_and_returned() {
+        let mut sent: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/workbench-preferences.json"
+        ))
+        .unwrap();
+        let reply = patch(State(fixture()), Json(sent.clone())).await.unwrap().0;
+        let theme = sent.as_object_mut().unwrap().remove("colourTheme");
+        assert_eq!(
+            reply,
+            json!({"preferences":sent,"flowPalette":"auto","colourTheme":theme})
+        );
     }
 
     #[tokio::test]
