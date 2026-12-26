@@ -374,6 +374,14 @@ fn system_note(s: &State, message: &Value, k: &Kit) -> El {
 const MESSAGE_LINE: &str = "message-line";
 const MESSAGE_BUBBLE: &str = "message-bubble";
 
+fn message_bubble() -> El {
+    col()
+        .key(MESSAGE_BUBBLE)
+        .gap(6.0)
+        .min_w(0.0)
+        .radius(crate::theme::radius::MD)
+}
+
 fn tools_entry(s: &State, message: &Value) -> Option<i64> {
     if !s.ready
         || !matches!(
@@ -1290,25 +1298,7 @@ pub(super) fn message_row_indexed(
             && m["attachments"].as_array().is_some_and(|files| {
                 !files.is_empty() && files.iter().all(|f| shows_picture(s, f))
             });
-    let mut content = col()
-        .key(MESSAGE_BUBBLE)
-        .gap(6.0)
-        .min_w(0.0)
-        .corners(if user {
-            [
-                crate::theme::radius::MD,
-                crate::theme::radius::MD,
-                crate::theme::radius::XS,
-                crate::theme::radius::MD,
-            ]
-        } else {
-            [
-                crate::theme::radius::MD,
-                crate::theme::radius::MD,
-                crate::theme::radius::MD,
-                crate::theme::radius::XS,
-            ]
-        });
+    let mut content = message_bubble();
     // A Bot's reply keeps its actions in a row below its bubble; other messages float them.
     let bot_reply = matches!(role, "assistant" | "file" | "changes");
     let prose = bot_reply && !big;
@@ -2022,12 +2012,7 @@ pub(super) fn optimistic_user_row(s: &State, m: &Value, k: &Kit, first_visible: 
             && m["attachments"].as_array().is_some_and(|files| {
                 !files.is_empty() && files.iter().all(|f| shows_picture(s, f))
             }));
-    let mut content = col().key(MESSAGE_BUBBLE).gap(6.0).min_w(0.0).corners([
-        crate::theme::radius::MD,
-        crate::theme::radius::MD,
-        crate::theme::radius::XS,
-        crate::theme::radius::MD,
-    ]);
+    let mut content = message_bubble();
     if !bare {
         content = crate::theme::raised_on(k, content.px(10.0).py(6.0), owner_fill(k));
     }
