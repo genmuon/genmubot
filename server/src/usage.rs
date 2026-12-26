@@ -806,7 +806,7 @@ impl Usage {
     #[cfg(test)]
     fn report(&self, days: u32, after: i64) -> rusqlite::Result<Value> {
         self.report_with_prices(days, after)
-            .map(|(report, _)| report)
+            .map(|(report, ..)| report)
     }
     /// Estimate a single reported model call with the same catalog and token
     /// accounting as the usage report. Traces never add rows to that ledger.
@@ -887,35 +887,17 @@ impl Usage {
         &self,
         days: u32,
         after: i64,
-    ) -> rusqlite::Result<(Value, HashMap<String, Price>)> {
+    ) -> rusqlite::Result<(Value, HashMap<String, Price>, i64)> {
         let c = self.open()?;
         let prices = load_prices(&c);
         let since = since(&c, days)?.max(after);
-        let mut rows = c.prepare(
-            "SELECT date(at/1000,'unixepoch','localtime'),provider,model,speed,COUNT(*),SUM(input),SUM(cached),SUM(cache_write),SUM(output),api,vendor FROM calls WHERE at>=?1 GROUP BY 1,2,3,4,10,11",
-        )?;
-        let rows = rows.query_map([since], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                Tally {
-                    requests: r.get(4)?,
-                    input: r.get(5)?,
-                    cached: r.get(6)?,
-                    write: r.get(7)?,
-                    output: r.get(8)?,
-                    cost: None,
-                },
-                r.get::<_, bool>(9)?.then_some(r.get::<_, String>(10)?),
-            ))
-        })?;
+        let mut query = c.prepare(CALL_ROWS)?;
+        let rows = query.query_map([since, i64::MAX], call_row)?;
         let mut report = aggregate(days, &prices, rows, false)?;
         report["scanning"] = json!(self.scanning.load(Ordering::SeqCst));
         report["done"] = json!(self.done.load(Ordering::SeqCst));
         report["total"] = json!(self.total.load(Ordering::SeqCst));
-        Ok((report, prices))
+        Ok((report, prices, since))
     }
 
     fn save_budget_config(&self, config: BudgetConfig) -> rusqlite::Result<()> {
@@ -934,6 +916,7 @@ impl Usage {
     fn local_budget_parts(
         &self,
         workbench: &App,
+        report: Option<(&Value, i64)>,
     ) -> rusqlite::Result<(BudgetConfig, String, String, f64, f64)> {
         let c = self.open()?;
         let config = load_budget_config(&c);
@@ -942,106 +925,56 @@ impl Usage {
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
+        // Reuse the local portion of the report, then price only the missing
+        // interval [month start, report start). Never count the boundary twice.
+        let before = report.map(|(_, from)| from);
+        let (mut daily, mut monthly) = report.map_or((0.0, 0.0), |(report, _)| {
+            sum_daily_spend(std::slice::from_ref(report), &today, &this_month)
+        });
+        if before.is_some_and(|at| at <= start) {
+            return Ok((config, today, this_month, daily, monthly));
+        }
         let prices = load_prices(&c);
-        let mut stmt = c.prepare(
-            "SELECT date(at/1000,'unixepoch','localtime'),model,speed,vendor,COUNT(*),SUM(input),SUM(cached),SUM(cache_write),SUM(output) FROM calls WHERE at>=?1 GROUP BY 1,2,3,4",
-        )?;
-        let mut daily_spent_usd = 0.0;
-        let mut monthly_spent_usd = 0.0;
-        let rows = stmt.query_map([start], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                Tally {
-                    requests: r.get(4)?,
-                    input: r.get(5)?,
-                    cached: r.get(6)?,
-                    write: r.get(7)?,
-                    output: r.get(8)?,
-                    cost: None,
-                },
-            ))
-        })?;
-        let mut add_cost =
-            |day: &str, model: &str, speed: &str, vendor: Option<&str>, tally: &Tally| {
-                let Some(c) = cost_for_vendor(&prices, tally, model, speed, vendor) else {
-                    return;
-                };
-                if day == today {
-                    daily_spent_usd += c.total();
+        let mut add = |row: UsageRow| {
+            if let Some(cost) = row_cost(&prices, &row) {
+                if row.0 == today {
+                    daily += cost.total();
                 }
-                if day.starts_with(&this_month) {
-                    monthly_spent_usd += c.total();
+                if row.0.starts_with(&this_month) {
+                    monthly += cost.total();
                 }
-            };
-        for row in rows {
-            let (day, model, speed, vendor, tally) = row?;
-            add_cost(
-                &day,
-                &model,
-                &speed,
-                (!vendor.is_empty()).then_some(vendor.as_str()),
-                &tally,
-            );
-        }
-        // Built-in Gemini and API bridge runs have no CLI transcript.
-        if let Ok((runs, _)) =
-            workbench_run_rows(&workbench.read_db(), 0, start, RunFilter::Budget, None)
-        {
-            for (day, _, model, speed, tally, paid) in runs {
-                add_cost(&day, &model, &speed, paid.as_deref(), &tally);
             }
+        };
+        for row in c
+            .prepare(CALL_ROWS)?
+            .query_map([start, before.unwrap_or(i64::MAX)], call_row)?
+        {
+            add(row?);
         }
-        Ok((
-            config,
-            today,
-            this_month,
-            daily_spent_usd,
-            monthly_spent_usd,
-        ))
+        if let Ok((runs, _)) = workbench_run_rows(
+            &workbench.read_db(),
+            start,
+            before,
+            RunFilter::WithoutTranscript,
+            None,
+        ) {
+            runs.into_iter().for_each(add);
+        }
+        Ok((config, today, this_month, daily, monthly))
     }
 
-    fn csv_rows(
-        &self,
-        days: u32,
-        after: i64,
-    ) -> rusqlite::Result<(CsvRows, i64, HashMap<String, Price>)> {
+    fn csv_rows(&self, start: i64) -> rusqlite::Result<(CsvRows, i64, HashMap<String, Price>)> {
         let c = self.open()?;
         let prices = load_prices(&c);
-        let start = since(&c, days)?.max(after);
-        let mut stmt = c.prepare(
-            "SELECT date(at/1000,'unixepoch','localtime'),provider,model,speed,vendor,COUNT(*),SUM(input),SUM(cached),SUM(cache_write),SUM(output) FROM calls WHERE at>=?1 GROUP BY 1,2,3,4,5",
-        )?;
-        let rows = stmt.query_map([start], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                Tally {
-                    requests: r.get(5)?,
-                    input: r.get(6)?,
-                    cached: r.get(7)?,
-                    write: r.get(8)?,
-                    output: r.get(9)?,
-                    cost: None,
-                },
-            ))
-        })?;
-        let mut grouped: BTreeMap<(String, String, String), Tally> = BTreeMap::new();
+        let mut grouped = CsvRows::new();
         let mut total_requests: i64 = 0;
-        for row in rows {
-            let (day, provider, model, speed, vendor, mut tally) = row?;
-            let vendor = (!vendor.is_empty()).then_some(vendor.as_str());
-            tally.cost = cost_for_vendor(&prices, &tally, &model, &speed, vendor);
-            total_requests = total_requests.saturating_add(tally.requests);
-            grouped
-                .entry((day, provider, model))
-                .or_default()
-                .add(&tally);
+        for row in c
+            .prepare(CALL_ROWS)?
+            .query_map([start, i64::MAX], call_row)?
+        {
+            let row = row?;
+            total_requests = total_requests.saturating_add(row.4.requests);
+            add_csv_row(&mut grouped, &prices, row);
         }
         Ok((grouped, total_requests, prices))
     }
@@ -1163,7 +1096,7 @@ fn budget_status_json(config: BudgetConfig, daily_spent_usd: f64, monthly_spent_
     })
 }
 
-fn sum_elsewhere_daily_spend(reports: &[Value], today: &str, this_month: &str) -> (f64, f64) {
+fn sum_daily_spend(reports: &[Value], today: &str, this_month: &str) -> (f64, f64) {
     let mut daily = 0.0;
     let mut monthly = 0.0;
     for report in reports {
@@ -1199,6 +1132,39 @@ fn since(c: &Connection, days: u32) -> rusqlite::Result<i64> {
 /// Day, engine, model, speed, what was used, and for calls paid on a key the vendor it was:
 /// empty when nothing says which.
 type UsageRow = (String, String, String, String, Tally, Option<String>);
+
+// Reports, exports and reminders must agree on paid vs subscription usage.
+const CALL_ROWS: &str = "SELECT date(at/1000,'unixepoch','localtime'),provider,model,speed,
+            COUNT(*),SUM(input),SUM(cached),SUM(cache_write),SUM(output),
+            CASE WHEN api THEN vendor END
+     FROM calls WHERE at>=?1 AND at<?2 GROUP BY 1,2,3,4,10";
+
+fn call_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<UsageRow> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        Tally {
+            requests: r.get(4)?,
+            input: r.get(5)?,
+            cached: r.get(6)?,
+            write: r.get(7)?,
+            output: r.get(8)?,
+            cost: None,
+        },
+        r.get(9)?,
+    ))
+}
+
+fn add_csv_row(grouped: &mut CsvRows, prices: &HashMap<String, Price>, mut row: UsageRow) {
+    row.4.cost = row_cost(prices, &row);
+    let (day, provider, model, _, tally, _) = row;
+    grouped
+        .entry((day, provider, model))
+        .or_default()
+        .add(&tally);
+}
 
 /// Dearest first, then the most tokens: how models and vendors are listed.
 fn dearest(a: &Tally, b: &Tally) -> std::cmp::Ordering {
@@ -1307,7 +1273,6 @@ fn aggregate(
 enum RunFilter {
     All,
     WithoutTranscript,
-    Budget,
 }
 
 impl RunFilter {
@@ -1320,13 +1285,7 @@ impl RunFilter {
     }
 
     fn includes(self, provider: &str, api_bridge: bool) -> bool {
-        api_bridge
-            || provider == "gemini"
-            || match self {
-                Self::All => true,
-                Self::WithoutTranscript => provider == "antigravity",
-                Self::Budget => false,
-            }
+        api_bridge || provider == "gemini" || matches!(self, Self::All) || provider == "antigravity"
     }
 }
 
@@ -1334,8 +1293,8 @@ impl RunFilter {
 /// even when their tokens are already counted from transcripts in the main totals.
 fn workbench_run_rows(
     c: &Connection,
-    days: u32,
-    after: i64,
+    start: i64,
+    before: Option<i64>,
     filter: RunFilter,
     per_bot_prices: Option<&HashMap<String, Price>>,
 ) -> rusqlite::Result<(Vec<UsageRow>, Vec<Value>)> {
@@ -1363,36 +1322,27 @@ fn workbench_run_rows(
                     ORDER BY start.id DESC LIMIT 1
                 ) {columns}
          FROM events r {joins}
-         WHERE r.kind='output' AND r.created_at>=?1
+         WHERE r.kind='output'
+           AND r.created_at>=coalesce(strftime('%Y-%m-%dT%H:%M:%fZ',?1/1000.0,'unixepoch'),'~')
+           AND r.created_at<coalesce(strftime('%Y-%m-%dT%H:%M:%fZ',?2/1000.0,'unixepoch'),'~')
+           AND (instr(r.data,'usage')>0 OR instr(r.data,'\\u')>0)
            AND json_extract(r.data,'$.type') IN ('result','turn.completed')
            AND json_type(r.data,'$.usage')='object'",
     ))?;
-    let start = since(c, days)?.max(after).max(0);
-    let from: String = c
-        .query_row(
-            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ',?1/1000.0,'unixepoch')",
-            [start],
-            |r| r.get::<_, Option<String>>(0),
-        )?
-        .unwrap_or_else(|| "9999-12-31T23:59:59.999Z".into());
-    let mut rows = query.query([from])?;
+    let mut rows = query.query([Some(start.max(0)), before])?;
     let mut runs = Vec::new();
     let mut by_bot = BTreeMap::new();
     while let Some(r) = rows.next()? {
-        let kind: String = r.get(1)?;
-        let usage: Value = serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default();
+        let kind = r.get_ref(1)?.as_str()?;
+        let usage: Value = serde_json::from_str(r.get_ref(2)?.as_str()?).unwrap_or_default();
         let launch: Value = r
-            .get::<_, Option<String>>(3)?
-            .and_then(|data| serde_json::from_str(&data).ok())
+            .get_ref(3)?
+            .as_str_or_null()?
+            .and_then(|data| serde_json::from_str(data).ok())
             .unwrap_or_default();
         let launch_provider = launch["provider"].as_str().filter(|p| !p.is_empty());
-        let bot_provider: String = if launch_provider.is_none() {
-            r.get(6)?
-        } else {
-            String::new()
-        };
-        let provider = launch_provider.unwrap_or(&bot_provider);
-        let Some(row) = run_row(r.get(0)?, &kind, &usage, &launch, provider) else {
+        let provider = launch_provider.unwrap_or(r.get_ref(6)?.as_str()?);
+        let Some(row) = run_row(r.get(0)?, kind, &usage, &launch, provider) else {
             continue;
         };
         let tally = row.4;
@@ -1506,11 +1456,11 @@ fn parse_run_tokens(kind: &str, provider: &str, usage: &Value) -> Option<(i64, i
 fn workbench_runs(
     c: &Connection,
     days: u32,
-    after: i64,
+    start: i64,
     filter: RunFilter,
     prices: &HashMap<String, Price>,
 ) -> rusqlite::Result<Value> {
-    let (rows, bots) = workbench_run_rows(c, days, after, filter, Some(prices))?;
+    let (rows, bots) = workbench_run_rows(c, start, None, filter, Some(prices))?;
     let mut report = aggregate(days, prices, rows.into_iter().map(Ok), true)?;
     report["source"] = json!("runs");
     report["per_bot"] = Value::Array(bots);
@@ -1601,14 +1551,14 @@ pub async fn route(
     let include_budget = !member && node.is_none();
     let workbench = a.clone();
     let (mut report, budget_parts) = tokio::task::spawn_blocking(move || {
-        let (mut report, prices) = usage.report_with_prices(days, after)?;
+        let (mut report, prices, start) = usage.report_with_prices(days, after)?;
         let fallback = member && report["totals"]["requests"] == 0;
         // Without CLI transcripts a member must count all workbench runs once.
         report["per_bot"] = json!([]);
-        match workbench_runs(
+        let complete = match workbench_runs(
             &workbench.read_db(),
             days,
-            after,
+            start,
             RunFilter::report(fallback),
             &prices,
         ) {
@@ -1617,13 +1567,17 @@ pub async fn route(
                 if runs["totals"]["runs"].as_u64().unwrap_or(0) > 0 {
                     merge(&mut report, &runs);
                 }
+                true
             }
             Err(error) if fallback => return Err(error),
             // Failure to read optional runs must not hide a valid transcript report.
-            Err(error) => eprintln!("could not read workbench run usage: {error}"),
-        }
+            Err(error) => {
+                eprintln!("could not read workbench run usage: {error}");
+                false
+            }
+        };
         let budget_parts = if include_budget {
-            match usage.local_budget_parts(&workbench) {
+            match usage.local_budget_parts(&workbench, complete.then_some((&report, start))) {
                 Ok(parts) => Some(parts),
                 Err(error) => {
                     eprintln!("could not read spend budget: {error}");
@@ -1668,10 +1622,10 @@ pub async fn route(
     report["computers"] = json!(computers);
     if let Some((config, today, this_month, local_daily, local_monthly)) = budget_parts {
         let (extra_daily, extra_monthly) = if days == 0 || days >= 31 {
-            sum_elsewhere_daily_spend(&merged_reports, &today, &this_month)
+            sum_daily_spend(&merged_reports, &today, &this_month)
         } else {
             let month_reports = elsewhere_reports(&a, &desktops, 31).await;
-            sum_elsewhere_daily_spend(&month_reports, &today, &this_month)
+            sum_daily_spend(&month_reports, &today, &this_month)
         };
         report["budget"] = budget_status_json(
             config,
@@ -1717,7 +1671,7 @@ async fn budget_status_with_elsewhere(
         (0.0, 0.0)
     } else {
         let reports = elsewhere_reports(a, &desktops, 31).await;
-        sum_elsewhere_daily_spend(&reports, &today, &this_month)
+        sum_daily_spend(&reports, &today, &this_month)
     };
     budget_status_json(
         config,
@@ -1731,7 +1685,7 @@ pub async fn get_budget(State(a): State<App>, headers: HeaderMap) -> ApiResult {
     a.usage.refresh();
     let usage = a.usage.clone();
     let workbench = a.clone();
-    let parts = tokio::task::spawn_blocking(move || usage.local_budget_parts(&workbench))
+    let parts = tokio::task::spawn_blocking(move || usage.local_budget_parts(&workbench, None))
         .await
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "没能读取用量".into()))??;
     Ok(Json(budget_status_with_elsewhere(&a, parts).await))
@@ -1748,7 +1702,7 @@ pub async fn put_budget(
     let workbench = a.clone();
     let parts = tokio::task::spawn_blocking(move || {
         usage.save_budget_config(config)?;
-        usage.local_budget_parts(&workbench)
+        usage.local_budget_parts(&workbench, None)
     })
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "没能读取用量".into()))??;
@@ -1847,25 +1801,19 @@ pub async fn export_csv(State(a): State<App>, Query(range): Query<Range>) -> Api
     let member = a.hooks.policy().company_models(&a) && !a.hooks.policy().shared(&a);
     let workbench = a.clone();
     let mut grouped = tokio::task::spawn_blocking(move || {
-        let (mut grouped, total_requests, prices) = usage.csv_rows(days, after)?;
+        let start = since(&workbench.read_db(), days)?.max(after);
+        let (mut grouped, total_requests, prices) = usage.csv_rows(start)?;
         let fallback = member && total_requests == 0;
         match workbench_run_rows(
             &workbench.read_db(),
-            days,
-            after,
+            start,
+            None,
             RunFilter::report(fallback),
             None,
         ) {
             Ok((runs, _)) => {
-                for (day, provider, model, speed, mut tally, paid) in runs {
-                    if provider != "antigravity" {
-                        tally.cost =
-                            cost_for_vendor(&prices, &tally, &model, &speed, paid.as_deref());
-                    }
-                    grouped
-                        .entry((day, provider, model))
-                        .or_default()
-                        .add(&tally);
+                for row in runs {
+                    add_csv_row(&mut grouped, &prices, row);
                 }
             }
             Err(error) if fallback => return Err(error),

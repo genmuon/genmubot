@@ -39,6 +39,8 @@ const FOUND: Window = Window {
 };
 
 const INDEX_TOKEN_CAP: usize = 64_000;
+// Keep very long entries in the candidate set and verify their full visible text in collect_hits.
+const UNINDEXED_TAIL: &str = "genmubotindexlimit";
 const ASCII_WORD_CAP: usize = 256;
 const QUERY_TOKEN_CAP: usize = 32;
 const SYNC_BATCH_SIZE: usize = 500;
@@ -136,6 +138,8 @@ pub fn tokenize_for_index(text: &str) -> String {
         }
         length += token.chars().count() + usize::from(!out.is_empty());
         if length > INDEX_TOKEN_CAP {
+            out.clear();
+            out.push_str(UNINDEXED_TAIL);
             return false;
         }
         if !out.is_empty() {
@@ -173,65 +177,60 @@ fn entry_spoken_text(
     if kind == "user_message" {
         user_content
     } else if event_kind == Some("output") {
-        event_data.and_then(|data| searchable_output(data, origin))
+        searchable_output(&serde_json::from_str(event_data?).ok()?, origin)
     } else {
         None
     }
 }
 
 fn upsert_fts(c: &Connection, entry_id: i64, text: Option<&str>) -> rusqlite::Result<()> {
-    c.prepare_cached("DELETE FROM chat_search_fts WHERE rowid=?1")?
-        .execute([entry_id])?;
     if let Some(tokens) = text
         .map(tokenize_for_index)
         .filter(|tokens| !tokens.is_empty())
     {
-        c.prepare_cached("INSERT INTO chat_search_fts(rowid,tokens) VALUES(?1,?2)")?
+        c.prepare_cached("INSERT OR REPLACE INTO chat_search_fts(rowid,tokens) VALUES(?1,?2)")?
             .execute(rusqlite::params![entry_id, tokens])?;
+    } else {
+        c.prepare_cached("DELETE FROM chat_search_fts WHERE rowid=?1")?
+            .execute([entry_id])?;
     }
     Ok(())
 }
 
+// A single write and a backfill must index exactly the same visible text.
+const INDEX_ROWS: &str = "SELECT ce.id, ce.kind, CASE WHEN ce.kind='user_message' THEN
+         COALESCE(json_extract(bm.payload,'$.display_content'), ce.content) END,
+         e.kind, e.data, bm.origin, bm.rowid,
+         (ce.kind='user_message' AND json_extract(bm.payload,'$.hidden') IS NOT NULL)
+             OR COALESCE(tt.thread_id,'') LIKE 'bg:%'
+     FROM bot_chat_entries ce
+     LEFT JOIN bot_messages bm ON bm.task_id=ce.task_id
+     LEFT JOIN thread_tasks tt ON tt.task_id=ce.task_id
+     LEFT JOIN events e ON e.id=ce.event_id
+     WHERE ce.id BETWEEN ?1 AND ?2 ORDER BY ce.id LIMIT ?3";
+
+fn indexed_text(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<String>> {
+    if row.get::<_, bool>(7)? {
+        return Ok(None);
+    }
+    Ok(entry_spoken_text(
+        row.get_ref(1)?.as_str()?,
+        row.get(2)?,
+        row.get_ref(3)?.as_str_or_null()?,
+        row.get_ref(4)?.as_str_or_null()?,
+        row.get_ref(5)?.as_str_or_null()?,
+    ))
+}
+
 /// Index (or re-index) one `bot_chat_entries` row into `chat_search_fts`.
 pub fn index_entry(c: &Connection, entry_id: i64) -> rusqlite::Result<()> {
-    let row: Option<(Option<String>, Option<i64>)> = c
-        .prepare_cached(
-            "SELECT ce.kind,
-                    COALESCE(json_extract(bm.payload,'$.display_content'), ce.content),
-                    e.kind,
-                    e.data,
-                    bm.rowid,
-                    (ce.kind='user_message' AND json_extract(bm.payload,'$.hidden') IS NOT NULL)
-                        OR COALESCE((SELECT tt.thread_id FROM thread_tasks tt WHERE tt.task_id=ce.task_id),'') LIKE 'bg:%',
-                    bm.origin
-             FROM bot_chat_entries ce
-             LEFT JOIN bot_messages bm ON bm.task_id=ce.task_id
-             LEFT JOIN events e ON e.id=ce.event_id
-             WHERE ce.id=?1",
-        )?
-        .query_row([entry_id], |r| {
-            let kind: String = r.get(0)?;
-            let content: Option<String> = r.get(1)?;
-            let event_kind: Option<String> = r.get(2)?;
-            let event_data: Option<String> = r.get(3)?;
-            let msg_rowid: Option<i64> = r.get(4)?;
-            let excluded: bool = r.get(5)?;
-            let origin: Option<String> = r.get(6)?;
-            let text = if excluded {
-                None
-            } else {
-                entry_spoken_text(
-                    &kind,
-                    content,
-                    event_kind.as_deref(),
-                    event_data.as_deref(),
-                    origin.as_deref(),
-                )
-            };
-            Ok((text, msg_rowid))
+    let (text, msg_rowid): (_, Option<i64>) = c
+        .prepare_cached(INDEX_ROWS)?
+        .query_row([entry_id, entry_id, 1], |r| {
+            Ok((indexed_text(r)?, r.get(6)?))
         })
-        .optional()?;
-    let (text, msg_rowid) = row.unwrap_or((None, None));
+        .optional()?
+        .unwrap_or_default();
     upsert_fts(c, entry_id, text.as_deref())?;
     // Advance high-water marks only when there are no unindexed earlier rows.
     advance_entry_watermark(c, entry_id, entry_id)?;
@@ -308,45 +307,12 @@ pub fn sync_index_step(c: &Connection, limit: usize) -> rusqlite::Result<bool> {
     let mut used = 0usize;
 
     if max_entry_id > last_entry_id {
-        let mut stmt = tx.prepare(
-            "SELECT ce.id,
-                    ce.kind,
-                    COALESCE(json_extract(bm.payload,'$.display_content'), ce.content),
-                    e.kind,
-                    e.data,
-                    (ce.kind='user_message' AND json_extract(bm.payload,'$.hidden') IS NOT NULL)
-                        OR COALESCE((SELECT tt.thread_id FROM thread_tasks tt WHERE tt.task_id=ce.task_id),'') LIKE 'bg:%',
-                    bm.origin
-             FROM bot_chat_entries ce
-             LEFT JOIN bot_messages bm ON bm.task_id=ce.task_id
-             LEFT JOIN events e ON e.id=ce.event_id
-             WHERE ce.id>?1
-             ORDER BY ce.id ASC
-             LIMIT ?2",
-        )?;
-        let mut rows = stmt.query(rusqlite::params![last_entry_id, limit as i64])?;
+        let mut stmt = tx.prepare_cached(INDEX_ROWS)?;
+        let mut rows = stmt.query([last_entry_id + 1, max_entry_id, limit as i64])?;
         let mut cursor = last_entry_id;
         while let Some(r) = rows.next()? {
-            let id: i64 = r.get(0)?;
-            let kind: String = r.get(1)?;
-            let content: Option<String> = r.get(2)?;
-            let event_kind: Option<String> = r.get(3)?;
-            let event_data: Option<String> = r.get(4)?;
-            let excluded: bool = r.get(5)?;
-            let origin: Option<String> = r.get(6)?;
-            let text = if excluded {
-                None
-            } else {
-                entry_spoken_text(
-                    &kind,
-                    content,
-                    event_kind.as_deref(),
-                    event_data.as_deref(),
-                    origin.as_deref(),
-                )
-            };
-            upsert_fts(&tx, id, text.as_deref())?;
-            cursor = id;
+            cursor = r.get(0)?;
+            upsert_fts(&tx, cursor, indexed_text(r)?.as_deref())?;
             used += 1;
         }
         new_entry_id = if used < limit {
@@ -419,9 +385,21 @@ fn is_index_caught_up(c: &Connection) -> rusqlite::Result<bool> {
     Ok(max_entry_id <= last_entry_id && max_message_rowid <= last_message_rowid)
 }
 
+// Word prefixes cannot represent ASCII infixes or contextual case changes.
+// Only take the index writer when the query can use the resulting bigrams.
+fn uses_bigrams(q: &str) -> bool {
+    q.chars().any(char::is_alphanumeric)
+        && !q
+            .chars()
+            .any(|c| c.is_ascii_alphanumeric() || c.is_lowercase() || c.is_uppercase())
+}
+
 /// Catch up `chat_search_fts` in bounded lock/yield chunks so cold-start backfill on a large DB
 /// never holds `a.db.lock()` across the whole table. Returns `true` when caught up.
-fn sync_index_chunked(a: &App) -> rusqlite::Result<bool> {
+fn sync_index_chunked(a: &App, q: &str) -> rusqlite::Result<bool> {
+    if !uses_bigrams(q) {
+        return Ok(false);
+    }
     if is_index_caught_up(&a.read_db())? {
         return Ok(true);
     }
@@ -441,42 +419,46 @@ fn sync_index_chunked(a: &App) -> rusqlite::Result<bool> {
 }
 
 fn pattern(text: &str) -> String {
-    let text = text
+    let mut text = text
         .replace('\\', "\\\\")
         .replace('%', "\\%")
-        .replace('_', "\\_");
+        .replace('_', "\\_")
+        .replace('k', "_");
+    // Dotted capital I expands to i and a combining dot. Only a trailing i
+    // can match its first half at the end of the literal.
+    if text.ends_with('i') {
+        text.pop();
+        text.push('_');
+    }
     format!("%{text}%")
 }
 
 /// What the chat shows for an event, or None for tool calls and the like.
 pub fn spoken(data: &str) -> Option<String> {
-    let v: Value = serde_json::from_str(data).ok()?;
-    // `type == "result"` is a terminal summary (not an incremental spoken message); callers
-    // like `export` and `bookmarks` handle non-error `result` events explicitly as fallbacks.
+    spoken_event(&serde_json::from_str(data).ok()?)
+}
+
+fn spoken_event(v: &Value) -> Option<String> {
     if v["type"] == "result" {
         return None;
     }
-    runner::final_reply("codex", &v)
-        .or_else(|| (v["type"] == "assistant").then(|| bot_config::display_text(&v))?)
+    runner::final_reply("codex", v)
+        .or_else(|| (v["type"] == "assistant").then(|| bot_config::display_text(v))?)
         .map(readable_reply)
 }
 
-/// Non-Codex fork seeds (`origin == "handoff"`) and compaction fallback summaries emit only a
-/// terminal `result` event with no separate `assistant` message; index and search those summaries
-/// without duplicating normal assistant replies.
-fn seeded_summary(data: &str, origin: Option<&str>) -> Option<String> {
-    let v: Value = serde_json::from_str(data).ok()?;
-    if v["type"] != "result" || crate::bot_workbench::output_failed(&v) {
+/// Fork seeds and compaction fallbacks have no separate assistant event.
+/// Other results repeat the last message or describe a failure.
+fn searchable_output(v: &Value, origin: Option<&str>) -> Option<String> {
+    if v["type"] != "result" {
+        return spoken_event(v);
+    }
+    if (origin != Some("handoff") && v["compact_fallback"] != true)
+        || crate::bot_workbench::output_failed(v)
+    {
         return None;
     }
-    if origin != Some("handoff") && v["compact_fallback"] != true {
-        return None;
-    }
-    runner::final_reply("claude", &v).map(readable_reply)
-}
-
-fn searchable_output(data: &str, origin: Option<&str>) -> Option<String> {
-    spoken(data).or_else(|| seeded_summary(data, origin))
+    runner::final_reply("claude", v).map(readable_reply)
 }
 
 pub(crate) fn readable_reply(text: String) -> String {
@@ -490,57 +472,78 @@ pub(crate) fn readable_reply(text: String) -> String {
     }
 }
 
-/// Find the char index of `q_lower` (already lowercased) in `text` using full Unicode
-/// case-folding, returning a char offset into `text` even when case-folding changes byte length.
-fn find_char_index_case_insensitive(text: &str, q_lower: &str) -> Option<usize> {
-    let lower = text.to_lowercase();
-    let byte_at = lower.find(q_lower)?;
-    let mut lower_bytes = 0usize;
-    for (char_idx, ch) in text.chars().enumerate() {
-        if lower_bytes >= byte_at {
-            return Some(char_idx);
-        }
-        lower_bytes += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+/// Return a byte offset in the original string. Lowercasing can change both
+/// byte and character counts (e.g. İ becomes i plus a combining dot).
+fn match_start(text: &str, lower: &str) -> Option<usize> {
+    if !lower.chars().any(|c| c.is_lowercase() || c == '\u{307}') {
+        return text.find(lower);
     }
-    Some(text.chars().count())
-}
-
-/// Extract a single-line snippet around the first Unicode case-insensitive occurrence of `q`.
-fn snippet(text: &str, q: &str, window: &Window) -> Option<String> {
-    let before = find_char_index_case_insensitive(text, &q.to_lowercase())?;
-    let start_char = before.saturating_sub(window.before);
-    let shown: String = text.chars().skip(start_char).take(window.shown).collect();
-    let line = bot_config::plain(&shown);
-    Some(if start_char > 0 {
-        format!("…{line}")
-    } else {
-        line
-    })
-}
-
-/// Compact single-line snippet for Space and memory files (full Unicode case-insensitive match).
-fn document_snippet(text: &str, q: &str) -> Option<String> {
-    let words = q.to_lowercase();
-    let by_line = text.lines().find_map(|line| {
-        let lower = line.to_lowercase();
-        let at = lower.find(&words)?;
-        let before = lower[..at].chars().count();
-        let chars: Vec<char> = line.trim_end().chars().collect();
-        let start = before.saturating_sub(LISTED.before).min(chars.len());
-        let end = (start + LISTED.shown).min(chars.len());
-        let shown: String = chars[start..end].iter().collect();
-        let plain = bot_config::plain(&shown);
-        let mut out = if start > 0 {
-            format!("…{plain}")
-        } else {
-            plain
-        };
-        if end < chars.len() {
-            out.push('…');
+    // ASCII substrings can be checked in place unless a non-ASCII spelling
+    // can fold into the query (the Kelvin sign or dotted capital I).
+    if lower.is_ascii()
+        && !(lower.contains('k') && text.contains('K') || lower.contains('i') && text.contains('İ'))
+    {
+        let first = lower.as_bytes()[0] as char;
+        return text
+            .match_indices([first, first.to_ascii_uppercase()])
+            .map(|(i, _)| i)
+            .find(|&i| {
+                text.as_bytes()[i..]
+                    .get(..lower.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(lower.as_bytes()))
+            });
+    }
+    let mut at = text.to_lowercase().find(lower)?;
+    for (i, ch) in text.char_indices() {
+        let size = ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if at < size {
+            return Some(i);
         }
-        Some(out)
-    });
-    by_line.or_else(|| snippet(text, q, &LISTED))
+        at -= size;
+    }
+    Some(text.len())
+}
+
+fn excerpt(text: &str, at: usize, window: &Window, single_line: bool) -> String {
+    let before = &text[..at];
+    let left = if single_line {
+        before.rsplit('\n').next().unwrap()
+    } else {
+        before
+    };
+    let start = left
+        .char_indices()
+        .rev()
+        .nth(window.before)
+        .map_or(0, |(i, ch)| i + ch.len_utf8());
+    let rest = &text[at - left.len() + start..];
+    let rest = if single_line {
+        rest.split('\n').next().unwrap().trim_end()
+    } else {
+        rest
+    };
+    let end = rest
+        .char_indices()
+        .nth(window.shown)
+        .map_or(rest.len(), |(i, _)| i);
+    let mut line = bot_config::plain(&rest[..end]);
+    if start > 0 {
+        line.insert(0, '…');
+    }
+    if single_line && end < rest.len() {
+        line.push('…');
+    }
+    line
+}
+
+fn snippet(text: &str, lower: &str, window: &Window) -> Option<String> {
+    let at = match_start(text, lower)?;
+    Some(excerpt(text, at, window, false))
+}
+
+fn document_snippet(text: &str, lower: &str) -> Option<String> {
+    let at = match_start(text, lower)?;
+    Some(excerpt(text, at, &LISTED, !lower.contains('\n')))
 }
 
 fn first_line_preview(text: &str) -> String {
@@ -582,7 +585,7 @@ pub fn recall(a: &crate::App, bot: &str, task: &str, q: &str) -> Result<Value, S
         return Err("Give one word or short phrase to search for".into());
     }
     let failed = |_| "Could not search chats".to_string();
-    let fts_ready = sync_index_chunked(a).map_err(failed)?;
+    let fts_ready = sync_index_chunked(a, q).map_err(failed)?;
     let c = &a.read_db();
     // The team Bots' workbench holds Bots shared with different scopes and members' private chats.
     let shared = a.hooks.policy().shared(a);
@@ -610,27 +613,18 @@ pub fn recall(a: &crate::App, bot: &str, task: &str, q: &str) -> Result<Value, S
     Ok(json!({"hits":hits}))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn collect_hits(
     mut rows: rusqlite::Rows<'_>,
-    q: &str,
+    lower: &str,
     window: &Window,
     scope: &Scope,
-    main_cache: &mut HashMap<String, String>,
-    hits: &mut Vec<Value>,
-    seen: &mut HashSet<i64>,
-    replies: &mut HashMap<(String, String), usize>,
-) -> rusqlite::Result<bool> {
-    if hits.len() >= window.hits {
-        return Ok(false);
-    }
+) -> rusqlite::Result<Vec<Value>> {
+    let mut hits = Vec::new();
+    let mut main_cache = HashMap::new();
+    let mut replies = HashSet::new();
     let shared_viewer = scope.viewer.filter(|(a, _)| a.hooks.policy().shared(a));
-    let mut mutated = false;
     while let Some(r) = rows.next()? {
         let entry_id: i64 = r.get(0)?;
-        if seen.contains(&entry_id) {
-            continue;
-        }
         let bot: String = r.get(1)?;
         let raw_thread: String = r.get(7)?;
         let shown_thread = if let Some((app, headers)) = shared_viewer {
@@ -653,26 +647,34 @@ fn collect_hits(
         if scope.shown.is_some_and(|shown| shown != shown_thread) {
             continue;
         }
-        let event: Option<String> = r.get(5)?;
-        let data: Option<String> = r.get(6)?;
-        let origin: Option<String> = r.get(10)?;
-        let text = match (&event, &data) {
-            (Some(kind), Some(data)) if kind == "output" => {
-                searchable_output(data, origin.as_deref())
+        let user = r.get_ref(2)?.as_str()? == "user_message";
+        let task = r.get_ref(9)?.as_str()?;
+        let text = if user {
+            r.get_ref(3)?
+                .as_str_or_null()?
+                .and_then(|text| snippet(text, lower, window))
+        } else if r.get_ref(5)?.as_str_or_null()? == Some("output") {
+            let Some(event) = r
+                .get_ref(6)?
+                .as_str_or_null()?
+                .and_then(|data| serde_json::from_str::<Value>(data).ok())
+            else {
+                continue;
+            };
+            let origin = r.get_ref(10)?.as_str_or_null()?;
+            let text =
+                searchable_output(&event, origin).and_then(|text| snippet(&text, lower, window));
+            // Rows are newest first. Repeated snapshots of a growing reply occupy one slot.
+            if let Some(id) = event["message"]["id"].as_str().filter(|_| text.is_some()) {
+                if !replies.insert((task.to_owned(), id.to_owned())) {
+                    continue;
+                }
             }
-            (Some(_), _) => None,
-            (None, _) => r.get(3)?,
+            text
+        } else {
+            None
         };
-        let Some(text) = text.and_then(|text| snippet(&text, q, window)) else {
-            continue;
-        };
-        let user = r.get::<_, String>(2)? == "user_message";
-        let task: String = r.get(9)?;
-        let reply = data
-            .filter(|_| !user)
-            .and_then(|data| serde_json::from_str::<Value>(&data).ok())
-            .and_then(|event| event["message"]["id"].as_str().map(str::to_owned));
-        seen.insert(entry_id);
+        let Some(text) = text else { continue };
         let mut hit = json!({
             "entry_id": entry_id,
             "bot_id": bot,
@@ -683,27 +685,14 @@ fn collect_hits(
             "thread": shown_thread,
         });
         if scope.shown.is_some() {
-            hit["task_id"] = task.clone().into();
-        }
-        // A reply can be stored again as it grows; keep only the newest snapshot across passes.
-        if let Some(id) = reply {
-            let key = (task, id);
-            if let Some(&idx) = replies.get(&key) {
-                if entry_id > hits[idx]["entry_id"].as_i64().unwrap_or(i64::MIN) {
-                    hits[idx] = hit;
-                    mutated = true;
-                }
-                continue;
-            }
-            replies.insert(key, hits.len());
+            hit["task_id"] = task.into();
         }
         hits.push(hit);
-        mutated = true;
         if hits.len() >= window.hits {
             break;
         }
     }
-    Ok(mutated)
+    Ok(hits)
 }
 
 /// CROSS keeps the match outermost. For one Bot SQLite would otherwise run it again for each of
@@ -718,8 +707,8 @@ fn scan_with_sync(
     window: &Window,
     fts_ready: bool,
 ) -> rusqlite::Result<Vec<Value>> {
-    let content = "COALESCE(json_extract(bm.payload,'$.display_content'),ce.content)";
-    let thread = crate::bot_workbench::thread_sql("ce.task_id");
+    let content = crate::bot_workbench::DISPLAY_ENTRY;
+    let thread = "COALESCE(tt.thread_id,'')";
     // Keep scoped reads (including Help's own history) on bot_chat_cursor. In global
     // searches exclude Help once in SQL, before either search path fills its page.
     let excluded;
@@ -729,88 +718,62 @@ fn scan_with_sync(
         excluded = crate::cat::id(c)?;
         ("AND ce.bot_id IS NOT ?3", excluded.as_deref())
     };
-    let mut hits = Vec::new();
-    let mut seen = HashSet::new();
-    let mut replies = HashMap::new();
-    let mut main_cache = HashMap::new();
-    let mut search = |fts: Option<String>, hits: &mut Vec<Value>| {
-        let (source, order, predicate, term, output) = if let Some(expr) = fts {
-            (
-                MATCHED,
-                "chat_search_fts.rowid",
-                "chat_search_fts MATCH ?1".to_owned(),
-                expr,
-                None,
-            )
-        } else {
-            let encoded = serde_json::to_string(q).expect("A string serializes");
-            // A computed number or a phrase spanning a label and its unit need not
-            // occur literally in the stored JSON. Let the normal snippet check it.
-            let cards = if !fts_ready || q.chars().any(|c| !c.is_alphabetic()) {
-                " OR instr(e.data,'genmubot-card')>0"
-            } else {
-                ""
-            };
-            (
-                "bot_chat_entries ce",
-                "ce.id",
-                format!(
-                    "((ce.kind='user_message' AND {content} LIKE ?1 ESCAPE '\\')
-                     OR (e.kind='output' AND (e.data LIKE ?2 ESCAPE '\\'{cards})))"
-                ),
-                pattern(q),
-                Some(pattern(&encoded[1..encoded.len() - 1])),
-            )
-        };
-        // A room shows a member's reply in its only tab, even when the task ran in another.
-        let mut query = c.prepare_cached(&format!(
-            "SELECT ce.id,ce.bot_id,ce.kind,{content},ce.created_at,e.kind,e.data,
-                    CASE WHEN b.provider=?6 THEN '' ELSE {thread} END,b.name,ce.task_id,bm.origin
-             FROM {source}
-             JOIN bots b ON b.id=ce.bot_id
-             LEFT JOIN bot_messages bm ON bm.task_id=ce.task_id
-             LEFT JOIN events e ON e.id=ce.event_id
-             LEFT JOIN bot_metadata m ON m.bot_id=ce.bot_id
-             WHERE {predicate} {bot_filter}
-               AND m.deleted_at IS NULL
-               AND (ce.kind<>'user_message' OR json_extract(bm.payload,'$.hidden') IS NULL)
-               AND {thread} NOT LIKE 'bg:%'
-               AND (?4 IS NULL OR ce.task_id<>?4)
-               AND (?5 IS NULL OR {thread}=?5)
-             ORDER BY {order} DESC"
-        ))?;
-        let rows = query.query(rusqlite::params![
-            term,
-            output,
-            target,
-            scope.task,
-            scope.thread,
-            crate::rooms::PROVIDER,
-        ])?;
-        collect_hits(
-            rows,
-            q,
-            window,
-            scope,
-            &mut main_cache,
-            hits,
-            &mut seen,
-            &mut replies,
+    // A prefix-only page can crowd out newer substrings. Use one newest-first
+    // cursor: bigrams for indexed scripts, literal candidates for ASCII infixes.
+    let lower = q.to_lowercase();
+    let indexed = fts_ready && uses_bigrams(q);
+    let (source, order, predicate, term, output) = if let Some(expr) =
+        indexed.then(|| fts_query(q)).flatten()
+    {
+        (
+            MATCHED,
+            "chat_search_fts.rowid",
+            "chat_search_fts MATCH ?1".to_owned(),
+            format!("({expr}) OR {UNINDEXED_TAIL}"),
+            None,
+        )
+    } else {
+        // SQLite LIKE folds only ASCII. Keep a literal part of mixed-case queries
+        // and check the complete visible text in Rust, including computed cards.
+        let literal = lower
+            .split(|c: char| !c.is_ascii() && (c.is_lowercase() || c == '\u{307}'))
+            .max_by_key(|s| s.len())
+            .unwrap_or_default();
+        let encoded = serde_json::to_string(literal).expect("A string serializes");
+        (
+            "bot_chat_entries ce", "ce.id",
+            format!("((ce.kind='user_message' AND {content} LIKE ?1 ESCAPE '\\')
+                OR (e.kind='output' AND (e.data LIKE ?2 ESCAPE '\\' OR instr(e.data,'genmubot-card')>0)))"),
+            pattern(literal), Some(pattern(&encoded[1..encoded.len() - 1])),
         )
     };
-    if let Some(expr) = fts_ready.then(|| fts_query(q)).flatten() {
-        search(Some(expr), &mut hits)?;
-        // Indexed ASCII terms are prefixes. Only fill remaining slots with infix matches.
-        if hits.len() >= window.hits || !q.chars().any(|ch| ch.is_ascii_alphanumeric()) {
-            return Ok(hits);
-        }
-    }
-    let before = hits.len();
-    let mutated = search(None, &mut hits)?;
-    if before > 0 && mutated {
-        hits.sort_by(|a, b| b["entry_id"].as_i64().cmp(&a["entry_id"].as_i64()));
-    }
-    Ok(hits)
+    // A room shows a member's reply in its only tab, even when the task ran in another.
+    let mut query = c.prepare_cached(&format!(
+        "SELECT ce.id,ce.bot_id,ce.kind,{content},ce.created_at,e.kind,e.data,
+                CASE WHEN b.provider=?6 THEN '' ELSE {thread} END,b.name,ce.task_id,bm.origin
+         FROM {source}
+         LEFT JOIN bot_messages bm ON bm.task_id=ce.task_id
+         LEFT JOIN events e ON e.id=ce.event_id
+         CROSS JOIN bots b ON b.id=ce.bot_id
+         LEFT JOIN thread_tasks tt ON tt.task_id=ce.task_id
+         LEFT JOIN bot_metadata m ON m.bot_id=ce.bot_id
+         WHERE {predicate} {bot_filter}
+           AND m.deleted_at IS NULL
+           AND (ce.kind<>'user_message' OR json_extract(bm.payload,'$.hidden') IS NULL)
+           AND {thread} NOT LIKE 'bg:%'
+           AND (?4 IS NULL OR ce.task_id<>?4)
+           AND (?5 IS NULL OR {thread}=?5)
+         ORDER BY {order} DESC"
+    ))?;
+    let rows = query.query(rusqlite::params![
+        term,
+        output,
+        target,
+        scope.task,
+        scope.thread,
+        crate::rooms::PROVIDER,
+    ])?;
+    collect_hits(rows, &lower, window, scope)
 }
 
 fn is_searchable_text_file(name: &str) -> bool {
@@ -840,17 +803,15 @@ fn searchable_space_path<'a>(virtual_path: &'a str, name: &'a str) -> &'a str {
         .unwrap_or(name)
 }
 
-struct SpaceWalker<'a> {
-    q: &'a str,
+struct SpaceWalker {
     q_lower: String,
     hits: Vec<Value>,
     looks: usize,
 }
 
-impl<'a> SpaceWalker<'a> {
-    fn new(q: &'a str) -> Self {
+impl SpaceWalker {
+    fn new(q: &str) -> Self {
         Self {
-            q,
             q_lower: q.to_lowercase(),
             hits: Vec::new(),
             looks: 0,
@@ -875,8 +836,8 @@ impl<'a> SpaceWalker<'a> {
         self.looks += 1;
         let is_dir = metadata.is_dir();
         let match_path = searchable_space_path(virtual_path, name);
-        let name_or_path_match = name.to_lowercase().contains(&self.q_lower)
-            || match_path.to_lowercase().contains(&self.q_lower);
+        let name_or_path_match = match_start(name, &self.q_lower).is_some()
+            || (match_path != name && match_start(match_path, &self.q_lower).is_some());
         if is_dir {
             if name_or_path_match {
                 self.hits.push(json!({
@@ -903,7 +864,7 @@ impl<'a> SpaceWalker<'a> {
         {
             if let Some(text) = crate::attachments::read_text_no_follow(full_path, SPACE_TEXT_LIMIT)
             {
-                if let Some(snip) = document_snippet(&text, self.q) {
+                if let Some(snip) = document_snippet(&text, &self.q_lower) {
                     self.hits.push(json!({
                         "path": virtual_path,
                         "name": name,
@@ -1042,7 +1003,7 @@ fn search_memory_files(q: &str, shared: Option<String>, bots: Vec<MemoryBot>) ->
     let mut hits = Vec::new();
     let q_lower = q.to_lowercase();
     if let Some(shared_text) = shared {
-        if let Some(snip) = document_snippet(&shared_text, q) {
+        if let Some(snip) = document_snippet(&shared_text, &q_lower) {
             hits.push(json!({
                 "kind": "shared_memory",
                 "bot_id": Value::Null,
@@ -1059,7 +1020,7 @@ fn search_memory_files(q: &str, shared: Option<String>, bots: Vec<MemoryBot>) ->
         }
         if let Some(path) = &bot.memory_path {
             let text = crate::memory::read(path);
-            if let Some(snip) = document_snippet(&text, q) {
+            if let Some(snip) = document_snippet(&text, &q_lower) {
                 hits.push(json!({
                     "kind": "memory",
                     "bot_id": bot.id,
@@ -1075,7 +1036,7 @@ fn search_memory_files(q: &str, shared: Option<String>, bots: Vec<MemoryBot>) ->
         }
         if let Some(path) = &bot.persona_path {
             let text = crate::memory::read(path);
-            if let Some(snip) = document_snippet(&text, q) {
+            if let Some(snip) = document_snippet(&text, &q_lower) {
                 hits.push(json!({
                     "kind": "persona",
                     "bot_id": bot.id,
@@ -1119,9 +1080,9 @@ fn search_memory_files(q: &str, shared: Option<String>, bots: Vec<MemoryBot>) ->
                 }
                 let file_path = skills_dir.join(&name);
                 let text = crate::memory::read(&file_path);
-                let matched_snip = document_snippet(&text, q).or_else(|| {
-                    name.to_lowercase()
-                        .contains(&q_lower)
+                let matched_snip = document_snippet(&text, &q_lower).or_else(|| {
+                    match_start(&name, &q_lower)
+                        .is_some()
                         .then(|| first_line_preview(&text))
                 });
                 if let Some(snip) = matched_snip {
@@ -1160,10 +1121,10 @@ fn search_widgets(c: &Connection, q: &str, bot_id: Option<&str>) -> rusqlite::Re
         if !bot.is_empty() && crate::special::is(c, &bot)? {
             continue;
         }
-        let matches = name.to_lowercase().contains(&q_lower)
+        let matches = match_start(&name, &q_lower).is_some()
             || kind
                 .as_deref()
-                .is_some_and(|k| k.to_lowercase().contains(&q_lower));
+                .is_some_and(|k| match_start(k, &q_lower).is_some());
         if !matches {
             continue;
         }
@@ -1245,11 +1206,7 @@ pub async fn search(
     let app_bg = a.clone();
     let (hits, space_hits, memory_hits, widgets) =
         tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
-            let fts_ready = if want_chat {
-                sync_index_chunked(&app_bg)?
-            } else {
-                true
-            };
+            let fts_ready = want_chat && sync_index_chunked(&app_bg, &q)?;
             let (hits, widgets, memory_targets, bot_outputs_dir) = {
                 let c = app_bg.read_db();
                 let hits = if want_chat {
@@ -1370,10 +1327,14 @@ mod tests {
         let c = Connection::open(&path).unwrap();
         init_db(&c).unwrap();
         let a = crate::app(c);
-        // Too few indexed matches for a Latin word, so this also scans every entry.
+        // An ASCII infix needs a literal scan, never the FTS writer.
+        a.db()
+            .execute("UPDATE chat_search_state SET last_entry_id=0", [])
+            .unwrap();
         let find = |a: &App| recall(a, "b", "asking", "ello").unwrap()["hits"].take();
         assert_eq!(find(&a).as_array().unwrap().len(), 1);
 
+        assert!(!is_index_caught_up(&a.read_db()).unwrap());
         let writing = a.db.lock().unwrap();
         let (found, waits) = std::sync::mpsc::channel();
         let reader = a.clone();
@@ -1504,6 +1465,106 @@ mod tests {
             "用「比赛」模板做一个挂件"
         );
         assert!(find(&c, "查一下").unwrap().is_empty());
+    }
+
+    #[test]
+    fn newest_substrings_win_even_when_the_prefix_page_is_full() {
+        let c = fixture();
+        for i in 0..LISTED.hits + 2 {
+            let content = if i < LISTED.hits { "bar" } else { "foobar" };
+            c.execute(
+                "INSERT INTO bot_chat_entries(bot_id,task_id,source_key,kind,content,created_at)
+                 VALUES('b','t',?1,'user_message',?2,'2026-01-01')",
+                [format!("row-{i}"), format!("{content} {i}")],
+            )
+            .unwrap();
+        }
+        let expected = scan_with_sync(&c, "bar", &Scope::default(), &LISTED, false).unwrap();
+        assert_eq!(expected.len(), LISTED.hits);
+        assert_eq!(expected[0]["text"], "foobar 31");
+        assert_eq!(find(&c, "bar").unwrap(), expected);
+    }
+
+    #[test]
+    fn a_match_past_the_index_limit_is_found_in_a_long_message() {
+        let c = fixture();
+        let text = format!("{} 末尾标记", "天气预报".repeat(9000));
+        c.execute(
+            "INSERT INTO bot_chat_entries(bot_id,task_id,source_key,kind,content,created_at)
+             VALUES('b','t','long','user_message',?1,'2026-01-01')",
+            [&text],
+        )
+        .unwrap();
+        let expected = scan_with_sync(&c, "末尾标记", &Scope::default(), &LISTED, false).unwrap();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(find(&c, "末尾标记").unwrap(), expected);
+        assert_eq!(find(&c, "天气预报天气预报").unwrap().len(), 1);
+        assert!(find(&c, "其它词").unwrap().is_empty());
+
+        // A pre-upgrade index contains only the beginning. A failed backup must not touch it.
+        c.execute_batch("PRAGMA user_version=17;").unwrap();
+        c.execute(
+            "UPDATE chat_search_fts SET tokens='天气 气预 预报' WHERE rowid=?1",
+            [expected[0]["entry_id"].as_i64().unwrap()],
+        )
+        .unwrap();
+        assert!(crate::schema::upgrade(&c, |_| Err("no backup".into())).is_err());
+        assert!(is_index_caught_up(&c).unwrap());
+        assert!(find(&c, "末尾标记").unwrap().is_empty());
+        crate::schema::upgrade(&c, |_| Ok(())).unwrap();
+        assert!(!is_index_caught_up(&c).unwrap());
+        assert_eq!(find(&c, "末尾标记").unwrap(), expected);
+        crate::schema::upgrade(&c, |_| panic!("already upgraded")).unwrap();
+        assert!(is_index_caught_up(&c).unwrap());
+    }
+
+    #[test]
+    fn a_blank_display_override_never_reveals_the_underlying_prompt() {
+        let c = fixture();
+        c.execute_batch(
+            "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason)
+             VALUES('m','b','m','t','{\"display_content\":\" \"}','fresh','');",
+        ).unwrap();
+        assert!(sync_index_step(&c, 100).unwrap());
+        for ready in [true, false] {
+            assert!(
+                scan_with_sync(&c, "查一下", &Scope::default(), &LISTED, ready)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn case_expansions_agree_with_chat() {
+        let c = fixture();
+        c.execute_batch(
+            "INSERT INTO bot_chat_entries(bot_id,task_id,source_key,kind,content,created_at)
+             VALUES('b','t','case','user_message','Original Ｘ 文本 ΟΣ Kelvin İSTANBUL K','2026-01-02');",
+        ).unwrap();
+        assert!(sync_index_step(&c, 100).unwrap());
+        for q in ["Original", "文本", "ος", "K", "k", "i", "İstanbul", "ｘ"] {
+            for ready in [true, false] {
+                let hits = scan_with_sync(&c, q, &Scope::default(), &LISTED, ready).unwrap();
+                assert!(
+                    hits.iter()
+                        .any(|hit| hit["text"].as_str().unwrap().contains("Original")),
+                    "{q} ready={ready}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn snippets_keep_the_hit_after_a_case_expansion() {
+        let text = format!("{}Needle{}", "İ".repeat(60), "尾".repeat(120));
+        let shown = document_snippet(&text, "needle").unwrap();
+        assert!(shown.contains("Needle"), "{shown}");
+        assert!(shown.starts_with('…') && shown.ends_with('…'));
+        assert_eq!(shown.matches('İ').count(), LISTED.before);
+        assert!(snippet(&text, "needle", &LISTED)
+            .unwrap()
+            .contains("Needle"));
     }
 
     #[test]
@@ -2430,6 +2491,21 @@ mod tests {
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(64))]
+
+            #[test]
+            fn snippets_locate_the_original_character(
+                prefix in "[İKΣς中国🌱aKi _ü𐐀]{0,64}",
+                word in "[İKΣς中国🌱aKi _ü𐐀]{1,6}",
+            ) {
+                let text = format!("{prefix}{word}");
+                let lower = word.to_lowercase();
+                let expected = text.to_lowercase().find(&lower).map(|byte| {
+                    text.char_indices()
+                        .take_while(|(i, _)| text[..*i].to_lowercase().len() <= byte)
+                        .last().unwrap().0
+                });
+                prop_assert_eq!(match_start(&text, &lower), expected);
+            }
 
             #[test]
             fn fts_query_never_produces_fts5_syntax_errors(q in adversarial_query_strategy()) {

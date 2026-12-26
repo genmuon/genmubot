@@ -765,6 +765,53 @@ fn only_the_earlier_primaries_calls_are_left_out() {
 }
 
 #[tokio::test]
+async fn report_budget_and_export_share_the_same_pricing_and_keep_the_month() {
+    let (dir, usage) = fixture();
+    *usage.scanned.lock().unwrap() = Some(Instant::now());
+    seed_run_prices(&usage);
+    let now = crate::time_util::now() * 1000;
+    // An engine without a price can still report a model that has a catalog entry.
+    usage
+        .open()
+        .unwrap()
+        .execute(
+            "INSERT INTO calls VALUES
+            ('a','antigravity','claude-opus-5-5','',?1,5000,0,0,0,0,''),
+            ('b','claude','claude-opus-5-5','',?1,1000,0,0,0,0,'')",
+            [now],
+        )
+        .unwrap();
+    let c = Connection::open(dir.path().join("reports.sqlite3")).unwrap();
+    crate::init_db(&c).unwrap();
+    let mut a = crate::app(c);
+    a.usage = Arc::new(usage);
+    for after in [None, Some(now + 1)] {
+        let Json(report) = route(
+            State(a.clone()),
+            Query(Range {
+                days: Some(0),
+                after,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            report["totals"]["tokens"],
+            if after.is_some() { 0 } else { 6000 }
+        );
+        if after.is_none() {
+            assert_eq!(report["totals"]["cost"], 0.005);
+        }
+        assert_eq!(report["budget"]["monthly_spent_usd"], 0.005);
+    }
+    let (rows, _, _) = a.usage.csv_rows(0).unwrap();
+    assert!(rows
+        .iter()
+        .all(|((_, provider, _), tally)| tally.cost.is_some() == (provider == "claude")));
+}
+
+#[tokio::test]
 async fn antigravity_usage_joins_the_normal_personal_report_alongside_transcript_counts() {
     let (dir, usage) = fixture();
     std::fs::write(
@@ -1094,7 +1141,7 @@ fn budget_thresholds_use_exact_comparisons_and_merge_elsewhere_spend() {
             {"day": "2026-11-30", "provider": "claude", "cost": 99.0}
         ]
     })];
-    let (extra_daily, extra_monthly) = sum_elsewhere_daily_spend(&reports, "2026-12-08", "2026-12");
+    let (extra_daily, extra_monthly) = sum_daily_spend(&reports, "2026-12-08", "2026-12");
     assert!((extra_daily - 12.5).abs() < 1e-9);
     assert!((extra_monthly - 42.5).abs() < 1e-9);
 
@@ -1681,6 +1728,14 @@ async fn api_bridge_spend_counts_toward_budget_without_double_counting_and_price
     )
     .unwrap();
 
+    // Split a report exactly at the bridge run, then one millisecond after it.
+    let at = crate::time_util::now() * 1000;
+    c.execute(
+        "UPDATE events SET created_at=strftime('%Y-%m-%dT%H:%M:%fZ',?1/1000,'unixepoch')
+         WHERE task_id='t-ab' AND kind='output'",
+        [at],
+    )
+    .unwrap();
     let mut a = crate::app(c);
     a.usage = Arc::new(usage);
 
@@ -1698,6 +1753,25 @@ async fn api_bridge_spend_counts_toward_budget_without_double_counting_and_price
     .unwrap();
     assert!((budget["daily_spent_usd"].as_f64().unwrap() - 1.65).abs() < 1e-6);
     assert!((budget["monthly_spent_usd"].as_f64().unwrap() - 1.65).abs() < 1e-6);
+    for after in [None, Some(at), Some(at + 1)] {
+        let Json(report) = route(
+            State(a.clone()),
+            Query(Range {
+                days: Some(0),
+                after,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report["budget"], budget);
+        let bot = report["per_bot"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["bot_id"] == "b2");
+        assert_eq!(bot.is_some(), after != Some(at + 1));
+    }
     assert_eq!(budget["alert"], "exceeded");
 
     // Verify member fallback mode (`requests == 0` -> `RunFilter::All`) counts both CLI and
