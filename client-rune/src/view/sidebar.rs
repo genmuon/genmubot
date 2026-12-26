@@ -615,6 +615,7 @@ pub(super) fn rooms(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
             col()
                 .key("room-scroll")
                 .px(8.)
+                .pt(LIST_TOP)
                 .pb(8.)
                 .grow(1.)
                 .min_h(0.)
@@ -632,6 +633,8 @@ const HEADING_START: f32 = 8.0;
 /// Where the panel's title starts: on the line of the headings and the avatars, the list's 8pt
 /// and a row's 8pt in.
 const TITLE_START: f32 = 16.0;
+/// What the lists leave above their first row, inside the viewport: see `bot-scroll`.
+const LIST_TOP: f32 = 2.0;
 /// As wide as a count of one figure: the column the mark that ends a row stands in.
 const MARK: f32 = 22.0;
 
@@ -916,25 +919,30 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
             .collect();
         false
     });
-    let contacts = col()
-        .key("contacts")
-        .grow(1.0)
-        .min_h(0.0)
-        // The thumb runs in the panel's inset, so the rows keep the same 8pt on either side.
-        .pl(8.0)
-        .pb(8.0)
-        .child(super::parts::scrollbar(
-            k,
-            col()
-                .key("bot-scroll")
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .children(pinned_grid(s, k, width, &pinned, crate::theme::radius::MD))
-                .child(list),
-        ));
+    let contacts =
+        col()
+            .key("contacts")
+            .grow(1.0)
+            .min_h(0.0)
+            .pb(8.0)
+            .child(super::parts::scrollbar(
+                k,
+                col()
+                    .key("bot-scroll")
+                    // The thumb runs in the panel's inset, so the rows keep the same 8pt on either
+                    // side. The insets are the viewport's own, with `LIST_TOP` above: a card that
+                    // stood on the edge the viewport clips at lost a side of its outline when the
+                    // display's scale put that edge between two pixels.
+                    .pl(8.0)
+                    .pt(LIST_TOP)
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .children(pinned_grid(s, k, width, &pinned, crate::theme::radius::MD))
+                    .child(list),
+            ));
     let header_switcher = (narrow && !cfg!(any(target_os = "macos", windows)))
         .then(|| s.hooks.navigation().team_switcher_trigger(s, k, true))
         .flatten();
