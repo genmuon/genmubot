@@ -118,7 +118,7 @@ fn valid(key: &str, value: &Value) -> bool {
         "fontSize" => number(value, 12.0, 18.0),
         "uiSize" => number(value, 80.0, 130.0),
         "composerHeight" => value.is_null() || number(value, 34.0, 4000.0),
-        "islandOrder" => ids(value, 26),
+        "islandOrder" => ids(value, 160),
         "dockColumns" => {
             let Some(columns) = value.as_array().filter(|columns| columns.len() <= 2) else {
                 return false;
@@ -509,6 +509,9 @@ mod tests {
         validate(&json!({"glassClay":"wisteria"})).unwrap();
         assert!(validate(&json!({"glassClay":"lavender"})).is_err());
         assert!(validate(&json!({"islandOrder":["x".repeat(LIMIT)]})).is_err());
+        let order = |count| (0..count).map(|n| format!("reply-{n}")).collect::<Vec<_>>();
+        validate(&json!({"islandOrder":order(160)})).unwrap();
+        assert!(validate(&json!({"islandOrder":order(161)})).is_err());
         assert!(repository_selection(&json!([
             "o/r1", "o/r2", "o/r3", "o/r4", "o/r5", "o/r6", "o/r7", "o/r8"
         ])));

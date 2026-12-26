@@ -33,6 +33,8 @@ pub(crate) use resize::PanelBox;
 pub(super) use resize::{CHAT_WIDTH, OWNER_WIDTH};
 pub(crate) const COLLAB: &str = "collaboration";
 pub(crate) const USAGE: &str = "usage";
+/// The primary refuses a longer order, and every other setting saved with it.
+const ORDER_LIMIT: usize = 160;
 const RAIL: f32 = 48.0;
 pub(super) const TOP_SCROLL: ScrollSpec = ScrollSpec {
     stick_bottom: false,
@@ -221,7 +223,6 @@ impl DockState {
             .iter()
             .filter_map(Value::as_str)
             .filter(|id| !id.is_empty() && id.len() <= 200)
-            .take(160)
             .map(str::to_owned)
             .collect();
         if !self.order.is_empty() && !self.order.iter().any(|id| id == COLLAB) {
@@ -232,6 +233,7 @@ impl DockState {
                 .map_or(0, |i| i + 1);
             self.order.insert(next, COLLAB.to_owned());
         }
+        self.order.truncate(ORDER_LIMIT);
     }
 
     pub(crate) fn restore_layouts(&mut self, saved: &Value) {
@@ -1784,6 +1786,7 @@ fn move_bookmark(s: &mut State, id: &str, offset: isize) {
             order.push(old.clone());
         }
     }
+    order.truncate(ORDER_LIMIT);
     s.island_dock.order = order;
 }
 
@@ -4688,6 +4691,21 @@ mod tests {
         assert_eq!(dock.order, [BOT, SPACE, COLLAB]);
         dock.restore_order(&json!([]));
         assert!(dock.order.is_empty());
+    }
+
+    #[test]
+    fn the_order_never_outgrows_what_the_primary_takes_and_drops_what_is_gone_first() {
+        let mut s = workbench();
+        let gone: Vec<_> = (0..200).map(|n| format!("gone-{n}")).collect();
+        s.island_dock.restore_order(&json!(gone));
+        assert_eq!(s.island_dock.order.len(), 160);
+        move_bookmark(&mut s, "two", -1);
+        let order = &s.island_dock.order;
+        assert_eq!(order.len(), 160);
+        assert_eq!(
+            &order[..7],
+            ["pinned", COLLAB, BOT, SPACE, "two", "one", "gone-0"]
+        );
     }
 
     #[test]
