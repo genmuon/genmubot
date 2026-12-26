@@ -57,6 +57,8 @@ fn can_defer_business_poll(state: &State, time: f64, motion_changed: bool) -> bo
 
 fn poll(state: &mut State, time: f64, tx: &mut Tx) -> bool {
     let motion = view::poll_motion(state, time, tx) | view::markdown::poll_formulas();
+    #[cfg(feature = "fixtures")]
+    let motion = motion | crate::fixtures::play(state, time, tx);
     if can_defer_business_poll(state, time, motion) {
         // Keep character idle/blink animations on their own internal deadline without running
         // the 20+ business pollers, OS focus queries, or preferences hashing at 15 Hz.

@@ -494,18 +494,20 @@ fn checklist_tracks_real_replies_and_keeps_the_result_outside_its_history() {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         settle(&mut rt);
-        let from = rt.presented(&format!("{id}-0-row")).unwrap().0;
+        // The step at work is a pill on the trail; done, it draws in to a tick.
+        let stop = format!("{id}-stop-0");
+        let from = rt.presented(&stop).unwrap().0;
         update(&mut rt, 1);
-        let slot = format!("{id}-0-slot");
         rt.frame(0.10);
-        let during = rt.presented(&slot).unwrap().0;
+        let during = rt.presented(&stop).unwrap().0;
         settle(&mut rt);
-        let docked = rt.presented(&slot).unwrap().0;
+        let docked = rt.presented(&stop).unwrap().0;
+        assert_eq!(docked[2], 20.0);
         if reduced {
             assert_eq!(during, docked);
         } else {
             assert!(
-                from[0] < during[0] && during[0] < docked[0],
+                from[2] > during[2] && during[2] > docked[2],
                 "{from:?} {during:?} {docked:?}"
             );
         }

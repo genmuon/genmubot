@@ -1562,9 +1562,17 @@ fn thinking_row(
     } else {
         "message-quiet-stop".to_owned()
     };
+    // A tool is in use: its call plays beside the Bot, whose face takes the answer.
+    let calling = !reduced && !raw_step.is_empty() && !raw_step.starts_with("queued:");
     let face = s.avatars_bot.then(|| {
-        crate::art::thinking_avatar(s, who, task, run, crate::theme::line(k, 20.0), k.dark)
-            .key(avatar_key)
+        let face =
+            crate::art::thinking_avatar(s, who, task, run, crate::theme::line(k, 20.0), k.dark)
+                .key(avatar_key);
+        if calling {
+            el().child(face).sequence(super::working::caught())
+        } else {
+            face
+        }
     });
     let mark = crate::theme::line(k, 16.0);
     let speaker = text(who["name"].as_str().unwrap_or("Bot"))
@@ -1626,16 +1634,31 @@ fn thinking_row(
                 .center_y()
                 .min_w(0.0)
                 .shrink()
-                .child(super::parts::thinking_dots(k, cat, reduced))
+                .child(if raw_step.is_empty() || raw_step.starts_with("queued:") {
+                    super::parts::thinking_dots(k, cat, reduced)
+                } else {
+                    super::working::call(k, raw_step, reduced)
+                })
                 .child(super::parts::shimmer(k, &step, reduced).shrink()),
         )
         .children(open_browser);
+    // Several subtasks handed out at once stand side by side under the line.
+    let fan = s
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m["task_id"] == task && m["run_steps"].is_array())
+        .and_then(|m| super::working::side_by_side(m["run_steps"].as_array()?))
+        .map(|(from, tracks)| {
+            super::working::fan(k, &format!("{task}-{from}"), &tracks, reduced).ml(26.0)
+        });
     let status = col()
         .key(format!("thinking-{task}"))
         .gap(4.0)
         .min_w(0.0)
         .px(10.0)
-        .child(line);
+        .child(line)
+        .children(fan);
     // A long job can be quiet. Offer Stop without interrupting it.
     let Some(minutes) = s
         .task_heard

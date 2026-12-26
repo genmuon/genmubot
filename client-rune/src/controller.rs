@@ -5607,6 +5607,7 @@ pub(crate) fn apply_prepared_chat(
     }
     if !first_load && !state.chat_loading {
         crate::view::steps::advance(state, &prepared.plans, &prepared.messages, tx);
+        crate::view::working::advance(state, &prepared.messages, tx);
     }
     let read_changed = state.chat_loading
         || state.chat_read_error.is_some()

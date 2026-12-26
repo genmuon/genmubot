@@ -309,6 +309,27 @@ columns.
 - A share (`meters`) is a block that fills up, with its name and figure on it. A ring in a reply
   is drawn the same way; desktop widgets keep their rings.
 
+How far one thing has got (a download, a plan's tasks) is a row of ticks (`working::ticks`), not
+the rod: 3 wide, in the theme's colour, paler at the start and full at the head. The last tick
+filled stands tallest (14), two on each side step down (11, 8) and the rest lie at 6; the two
+ahead of the head take a little of the colour. At nothing and at all of it the row lies flat, and
+on reaching the end a crest runs back from the last tick to the first. How much of a limit is
+used stays the rod.
+
+A Bot at work (`view/working.rs`) shows what it is doing in the theme's one colour, and holds
+still under reduced motion:
+
+- Thinking keeps the three dots. Using a tool swaps them for `call`: a dashed link and the tool's
+  round tile. Every two seconds a dot with a tail runs from the avatar to the tile, an arc turns
+  around the tile, the tile lights, a dot runs back and the avatar swells once. A new tool's tile
+  slides up into place.
+- Several subtasks at once draw `fan` under the line: a source, a curve to each track, a bar that
+  creeps while its subtask runs and fills only when it is done, a curve home, and a count that
+  becomes a tick when all are in. A failed track is in the danger colour and leaves no tick.
+- A plan's steps are `trail` beside the checklist's name: a tick for each step done, a pill with
+  a turning arc and its place (2/4) for the one at work, a grey dot for each ahead, joined by
+  lines that fill as the plan moves on. A step done draws its pill in to a tick as the next opens.
+
 In a widget, a card's heading stands on top: its title, or its source when it has none. Figures to
 read stand on the card itself (`figure_group`), never on a second card; only figures to press are
 keys. The rows of a list share their columns (`row_fit`). A figure is never broken in the middle.

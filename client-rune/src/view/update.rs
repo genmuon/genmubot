@@ -217,7 +217,7 @@ pub(crate) fn startup(s: &State, k: &Kit, reduced: bool, (width, height): (f32, 
     let mut status = col().w(bar).h(0.0).grow(1.0).min_h(0.0).instant_changes();
     if s.startup_update {
         let progress = |value| {
-            super::parts::progress(k, value, k.c.bg_accent, tr("软件更新"))
+            super::working::ticks(k, value, 40, k.c.bg_accent, tr("软件更新"), reduced)
                 .key("startup-update-bar")
         };
         status = status
@@ -363,11 +363,13 @@ pub(super) fn content(s: &State, k: &Kit, width: f32) -> Option<El> {
     let mut words = col().grow(1.0).min_w(0.0).gap(6.0).child(line_of.w_full());
     // The startup gate draws its own bar.
     if !s.startup_update && matches!(status, UpdateNotice::Downloading(_)) {
-        words = words.child(super::parts::progress(
+        words = words.child(super::working::ticks(
             k,
             f32::from(s.update_percent.min(100)) / 100.0,
+            40,
             k.c.bg_accent,
             tr("软件更新"),
+            s.motion.reduced_motion(),
         ));
     }
     // The startup gate is too narrow to set a retry key beside a long reason; it goes under it.
