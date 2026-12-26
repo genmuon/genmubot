@@ -1429,6 +1429,10 @@ fn routine_automatic_pause_requires_resume_and_delete_requires_confirm() {
     tap(&mut rt, "bot-routine-more-daily-trigger");
     tap(&mut rt, "bot-routine-delete-daily");
     assert!(rt.state.actions.is_empty());
+    assert!(matches!(
+        &rt.state.bot_details.confirm,
+        Some(Confirmation::DeleteRoutine(id, name)) if id == "daily" && name == "Daily"
+    ));
     tap(&mut rt, "bot-confirm-accept");
     assert!(rt.state.actions.iter().map(unscoped).any(|action| matches!(
         action,

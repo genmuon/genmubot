@@ -1125,6 +1125,11 @@ fn opencode_key_and_cli_code_forms_keep_submit_lit_and_flag_invalid_code() {
     assert!(
         rt.elements()
             .iter()
+            .any(|el| el.text.as_deref() == Some(tr("授权码").as_str()))
+    );
+    assert!(
+        rt.elements()
+            .iter()
             .any(|el| el.text.as_deref() == Some(tr("授权码格式无效。").as_str()))
     );
 }

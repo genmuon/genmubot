@@ -670,12 +670,26 @@ pub(super) fn editing(s: &State, id: &str) -> bool {
 /// in words, where it goes first.
 fn leaves(action: &Value) -> Vec<(String, String, Value)> {
     let request = &action["request"];
-    fn walk(at: String, name: String, value: &Value, out: &mut Vec<(String, String, Value)>) {
+    fn walk(
+        at: String,
+        name: String,
+        value: &Value,
+        out: &mut Vec<(String, String, Value)>,
+        notion: bool,
+    ) {
         match value {
             Value::Object(fields) if !fields.is_empty() => {
                 for (key, item) in ordered(fields) {
+                    if notion && repeats(fields, key, item) {
+                        continue;
+                    }
                     let pointer = format!("{at}/{}", key.replace('~', "~0").replace('/', "~1"));
-                    walk(pointer, name_in(&name, key), item, out);
+                    let label = if notion && !name.is_empty() && only_holds(fields, key) {
+                        name.clone()
+                    } else {
+                        name_in(&name, key)
+                    };
+                    walk(pointer, label, item, out, notion);
                 }
             }
             Value::Array(items) if !items.is_empty() => {
@@ -686,7 +700,7 @@ fn leaves(action: &Value) -> Vec<(String, String, Value)> {
                     } else {
                         format!("{name} {}", index + 1).trim().to_owned()
                     };
-                    walk(format!("{at}/{index}"), name, item, out);
+                    walk(format!("{at}/{index}"), name, item, out, notion);
                 }
             }
             _ => out.push((at, name, value.clone())),
@@ -694,18 +708,46 @@ fn leaves(action: &Value) -> Vec<(String, String, Value)> {
     }
     let mut out = Vec::new();
     if request["query"].as_object().is_some_and(|q| !q.is_empty()) {
-        walk("/query".into(), String::new(), &request["query"], &mut out);
+        walk(
+            "/query".into(),
+            String::new(),
+            &request["query"],
+            &mut out,
+            false,
+        );
     }
     match &request["body"] {
         Value::Null => {}
-        body if body.is_object() || body.is_array() => {
-            walk("/body".into(), String::new(), body, &mut out)
-        }
+        body if body.is_object() || body.is_array() => walk(
+            "/body".into(),
+            String::new(),
+            body,
+            &mut out,
+            action["connector"] == "notion",
+        ),
         body => out.push(("/body".into(), tr("内容"), body.clone())),
     }
     // The decoded letter is the source of truth in both views.
     if action.get("gmail_preview").is_some() {
         out.retain(|(at, _, _)| at != "/body/raw");
+    }
+    if action["connector"] == "mail" {
+        for (at, label, _) in &mut out {
+            *label = tr(match at.as_str() {
+                "/query/folder" => "文件夹",
+                "/body/seen" => "已读",
+                "/body/flagged" => "星标",
+                "/body/move_to" => "移动到…",
+                "/body/to" => "收件人",
+                "/body/cc" => "抄送",
+                "/body/bcc" => "密送",
+                "/body/subject" => "邮件主题",
+                "/body/text" => "正文",
+                "/body/draft" => "草稿",
+                "/body/forward" => "转发",
+                _ => continue,
+            });
+        }
     }
     out
 }
@@ -719,8 +761,22 @@ fn is_attached(action: &Value, at: &str) -> bool {
 /// A value the owner can change: short text the card shows whole (a masked secret or an attached
 /// file summary is not), a number, a yes or no.
 fn editable(action: &Value, at: &str, value: &Value) -> bool {
-    if is_attached(action, at) {
+    // The letter IDs belong to this folder. A different source can mean different mail.
+    if is_attached(action, at) || (action["connector"] == "mail" && at == "/query/folder") {
         return false;
+    }
+    if action["connector"] == "notion"
+        && at.ends_with("/type")
+        && part_kind("type", value).is_some()
+    {
+        // A typed Notion block includes a payload under its type's key. Only the
+        // shorthand text blocks can change kind without restructuring that payload.
+        let parent = action["request"].pointer(at.trim_end_matches("/type"));
+        return parent.is_some_and(|block| {
+            block["text"].is_string()
+                && block.get(value.as_str().unwrap_or_default()).is_none()
+                && TEXT_KINDS.contains(&value.as_str().unwrap_or_default())
+        });
     }
     match value {
         Value::String(text) => text.chars().count() <= EDITABLE && !text.contains("[redacted]"),
@@ -748,9 +804,10 @@ fn can_edit(s: &State, action: &Value) -> bool {
         && action["status"] == "pending"
         && action["request"].is_object()
         && approve_ready(s, action)
-        && leaves(action)
-            .iter()
-            .any(|(at, _, value)| editable(action, at, value))
+        && leaves(action).iter().any(|(at, _, value)| {
+            editable(action, at, value)
+                && options(s, action, at, value).is_none_or(|choices| choices.len() > 1)
+        })
 }
 
 /// What the owner changed, as `{at, value}`. `None` while a number does not read as one.
@@ -793,6 +850,77 @@ fn first_invalid_number(s: &State, action: &Value, id: &str) -> Option<String> {
     None
 }
 
+const TEXT_KINDS: [&str; 5] = ["paragraph", "heading_1", "heading_2", "heading_3", "quote"];
+
+// Pair the connector's original value with the same localized name as the summary.
+fn options(s: &State, action: &Value, at: &str, was: &Value) -> Option<Vec<(String, String)>> {
+    let raw = was.as_str()?;
+    if action["connector"] == "notion" && at.ends_with("/type") && TEXT_KINDS.contains(&raw) {
+        return Some(
+            TEXT_KINDS
+                .into_iter()
+                .map(|kind| {
+                    (
+                        kind.to_owned(),
+                        part_kind("type", &Value::from(kind)).unwrap(),
+                    )
+                })
+                .collect(),
+        );
+    }
+    if action["connector"] != "mail" || at != "/body/move_to" {
+        return None;
+    }
+    let folders = mail_change(s, action)
+        .map(|change| change.folders)
+        .unwrap_or_default();
+    let source = action["request"]["query"]
+        .str_nonempty("folder")
+        .unwrap_or("INBOX");
+    let mut choices = vec![(raw.to_owned(), folder_name(raw, &folders))];
+    for folder in &folders {
+        if folder.name != raw && folder.name != source {
+            choices.push((folder.name.clone(), folder_name(&folder.name, &folders)));
+        }
+    }
+    Some(choices)
+}
+
+/// The open list is a sibling of the timeline so it can extend beyond the card.
+pub(in crate::view) fn editor_menu(s: &State, k: &Kit) -> Option<[El; 2]> {
+    let key = &s.edits.get(crate::view::SELECT_OPEN)?.text;
+    let (id, path) = key.strip_prefix("approval-edit-")?.split_once('/')?;
+    let at = format!("/{path}");
+    let action = s
+        .messages
+        .iter()
+        .rev()
+        .map(|m| &m["action"])
+        .find(|a| a["id"] == id && a["status"] == "pending")?;
+    if !editing(s, id) || s.busy || !s.ready || !can_edit(s, action) {
+        return None;
+    }
+    let (_, label, was) = leaves(action).into_iter().find(|(p, _, _)| p == &at)?;
+    let choices = options(s, action, &at, &was)?;
+    let current = choices.iter().position(|(raw, _)| *raw == s.edit(key).text);
+    let (values, labels): (Vec<_>, Vec<_>) = choices.into_iter().unzip();
+    let bind = key.clone();
+    Some(crate::view::select_menu(
+        s,
+        k,
+        key,
+        &label,
+        &labels,
+        current,
+        132.,
+        move |s, i, _| {
+            if let Some(edit) = s.edits.get_mut(&bind) {
+                *edit = rune::TextEdit::new(&values[i]);
+            }
+        },
+    ))
+}
+
 /// The request's values laid out to change in place: the text and numbers in fields, a yes or no
 /// as a switch, what cannot change (too long to show, masked) as it is.
 fn editor(s: &State, action: &Value, k: &Kit) -> El {
@@ -805,7 +933,15 @@ fn editor(s: &State, action: &Value, k: &Kit) -> El {
     for (at, name, was) in values {
         let key = format!("{}{at}", editing_key(&id));
         let field = if !editable(action, &at, &was) {
-            let said = plain(&was);
+            let said = if action["connector"] == "mail" && at == "/query/folder" {
+                mail_change(s, action)
+                    .map(|change| change.folder)
+                    .unwrap_or_else(|| folder_name(was.as_str().unwrap_or_default(), &[]))
+            } else if action["connector"] == "notion" && at.ends_with("/type") {
+                part_kind("type", &was).unwrap_or_else(|| plain(&was))
+            } else {
+                plain(&was)
+            };
             let said = if said.chars().count() > EDITABLE {
                 t(
                     "{0} 字，太长，不能在这里改",
@@ -815,22 +951,45 @@ fn editor(s: &State, action: &Value, k: &Kit) -> El {
                 said
             };
             fact(k, width, Fact::new(name, said)).key(format!("approval-fixed-{at}"))
+        } else if let Some(choices) = options(s, action, &at, &was) {
+            let current = &s.edit(&key).text;
+            let shown = choices
+                .iter()
+                .find(|(raw, _)| raw == current)
+                .map_or(current, |(_, name)| name);
+            if choices.len() == 1 {
+                fact(k, width, Fact::new(name, shown.clone())).key(format!("approval-fixed-{at}"))
+            } else {
+                let control = crate::view::select_field(
+                    k,
+                    &format!("{key}-trigger"),
+                    &name,
+                    shown,
+                    crate::view::select_open(s, &key),
+                    disabled,
+                    move |s| crate::view::toggle_select(s, &key),
+                );
+                panels::settings_line()
+                    .py(4.)
+                    .child(crate::view::field::field(k, name, false, control))
+                    .key(format!("approval-field-{at}"))
+            }
         } else if was.is_boolean() {
             let yes = s.edit(&key).text == "true";
             let flip = key.clone();
             let toggle = crate::theme::Toggle::new(yes)
-                .label(name.clone())
-                .hide_label()
+                .label(name)
                 .disabled(disabled)
                 .on_toggle(move |s: &mut State| {
                     let yes = s.edit(&flip).text == "true";
                     *s.edit_mut(&flip) = rune::TextEdit::new(if yes { "false" } else { "true" });
                 })
                 .build(k)
+                .w_full()
                 .min_h(32.);
             panels::settings_line()
                 .py(4.)
-                .child(crate::view::field::field(k, name, false, toggle))
+                .child(toggle)
                 .key(format!("approval-field-{at}"))
         } else {
             let (bind, line) = (key.clone(), key.clone());
@@ -2108,6 +2267,7 @@ struct MailChange {
     title: String,
     address: Option<String>,
     folder: String,
+    folders: Vec<Folder>,
     count: usize,
     letters: Vec<(String, Option<String>)>,
     /// What the card still has to read while pending.
@@ -2288,6 +2448,7 @@ fn mail_change(s: &State, action: &Value) -> Option<MailChange> {
         title,
         address,
         folder: folder_name(folder, &folders),
+        folders,
         count: ids.len(),
         letters,
         reads,

@@ -2941,6 +2941,47 @@ mod tests {
     }
 
     #[test]
+    fn skipping_a_question_only_continues_after_explicit_confirmation() {
+        for size in [(320., 568.), (1180., 800.)] {
+            let mut s = State::default();
+            crate::fixtures::review_queue(&mut s);
+            let mut rt = Runtime::new(s, crate::fixtures::window, size, Env::new(false, 1.));
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            tap(&mut rt, "question-skip-week");
+            assert!(!rt.state.actions.iter().any(Action::is_mutation));
+            tap(&mut rt, "question-skip-confirm-week");
+            assert_eq!(rt.state.actions.iter().filter(|a| matches!(a, Action::Answer { id, answer, .. } if id == "week" && answer == &tr("跳过"))).count(), 1);
+        }
+    }
+
+    #[test]
+    fn deferring_after_skip_forgets_the_confirmation_without_answering() {
+        let mut s = State::default();
+        crate::fixtures::review_queue(&mut s);
+        let mut rt = Runtime::new(
+            s,
+            crate::fixtures::window,
+            (320., 568.),
+            Env::new(false, 1.),
+        );
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        tap(&mut rt, "question-skip-week");
+        assert!(rt.find("question-skip-confirm-week").is_some());
+        tap(&mut rt, "review-later");
+        assert!(
+            !rt.state
+                .edits
+                .keys()
+                .any(|k| k.starts_with("skip-question-"))
+        );
+        assert!(!rt.state.actions.iter().any(Action::is_mutation));
+    }
+
+    #[test]
     fn review_waits_for_confirm_on_a_phone_and_a_desktop() {
         for size in [(390., 844.), (1180., 800.)] {
             let mut s = State::default();
@@ -2953,6 +2994,10 @@ mod tests {
             assert!(rt.find("review-jump-design").is_some());
             tap(&mut rt, "review-queue");
             tap(&mut rt, "question-option-week-0-0");
+            tap(&mut rt, "question-skip-week");
+            assert!(rt.find("question-skip-confirm-week").is_some());
+            assert!(rt.find("answer-submit-week").is_none());
+            tap(&mut rt, "question-skip-week");
             assert!(!rt.state.actions.iter().any(Action::is_mutation));
             tap(&mut rt, "answer-submit-week");
             assert_eq!(

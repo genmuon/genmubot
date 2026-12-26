@@ -170,6 +170,39 @@ pub(super) fn open_bot_providers(s: &mut State, target: Option<(&str, &Value)>) 
     super::panels::providers::open_on(s, computer, provider.as_deref());
 }
 
+fn execution_device(s: &State, bot: &Value, node: &str) -> String {
+    let path = crate::model::computers_for(bot);
+    if node == "server" || node.is_empty() {
+        return super::primary_computer(s, &path);
+    }
+    s.work_computers(&path)
+        .find(|(id, ..)| *id == node)
+        .map_or_else(|| tr("执行节点"), |(_, name, _)| name.to_owned())
+}
+
+/// An inaccessible settings page must not be offered as the reader's next step.
+pub(super) fn provider_handoff(
+    s: &State,
+    bot: Option<&Value>,
+    turn: &Value,
+    error: &str,
+) -> Option<String> {
+    let bot = bot?;
+    if !crate::model::chat_only(bot) && manages_providers(s) {
+        return None;
+    }
+    let action = provider_action(error)?;
+    let node = turn["run"]["execution_node"]
+        .as_str()
+        .or_else(|| bot["computer"].as_str())
+        .unwrap_or("server");
+    let device = execution_device(s, bot, node);
+    Some(genmubot_client_core::i18n::t(
+        "请管理员在「{0}」{1}。",
+        &[&device, &action],
+    ))
+}
+
 pub(super) fn recovery_button(
     s: &State,
     k: &Kit,
@@ -389,15 +422,9 @@ pub(super) fn recovery_button(
     };
     let id = id.to_owned();
     let run = turn.map_or(Value::Null, |m| m["run"].clone());
-    let device = run["execution_node"].as_str().map(|node| {
-        let path = crate::model::computers_for(bot);
-        if node == "server" {
-            return super::primary_computer(s, &path);
-        }
-        s.work_computers(&path)
-            .find(|(id, ..)| *id == node)
-            .map_or_else(|| tr("执行节点"), |(_, name, _)| name.to_owned())
-    });
+    let device = run["execution_node"]
+        .as_str()
+        .map(|node| execution_device(s, bot, node));
     let task = task.to_owned();
     let setup = super::compact_off(key, label, k, disabled, move |s| {
         open_bot_providers(s, Some((&id, &run)));
@@ -795,6 +822,45 @@ mod tests {
         assert_eq!(s.messages[1]["id"], "pending");
         assert!(s.actions.iter().all(|action| !action.is_mutation()));
         assert!(s.actions.iter().any(|action| matches!(action, Action::ReadPanel(path) if path == "/providers?computer=studio")));
+    }
+
+    #[test]
+    fn members_get_the_recorded_machine_and_an_admin_handoff_for_provider_errors() {
+        let failure = "执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态";
+        for end in [false, true] {
+            let mut message = json!({"id":"1","role":"assistant","task_id":"test","failed":true,
+                "retryable":true,"run":{"execution_node":"server"}});
+            message[if end { "end_note" } else { "text" }] = json!(failure);
+            let s = State {
+                selected: Some("helper".into()),
+                ready: true,
+                bots: vec![json!({"id":"helper","team":{"role":"member"},"computer":"other"})],
+                messages: vec![message],
+                ..Default::default()
+            };
+            let device = execution_device(&s, &s.bots[0], "server");
+            let expected = genmubot_client_core::i18n::t(
+                "请管理员在「{0}」{1}。",
+                &[&device, &tr("检查 CLI 登录")],
+            );
+            let mut rt = Runtime::new(s, failed_turn, (390., 660.), Env::new(false, 1.));
+            rt.frame(0.);
+            assert!(rt.find("open-models-error-test").is_none());
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some(&expected))
+            );
+            assert!(
+                provider_handoff(
+                    &rt.state,
+                    rt.state.bots.first(),
+                    &rt.state.messages[0],
+                    "Timeout"
+                )
+                .is_none()
+            );
+        }
     }
 
     #[test]

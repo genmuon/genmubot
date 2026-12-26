@@ -247,6 +247,8 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                 text(bot_name)
                     .font(font(k, 12.0, 500.0))
                     .color(k.c.text_base)
+                    .shrink()
+                    .min_w(0.0)
                     .truncate(),
             )
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
@@ -258,10 +260,11 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
 
     let title_size = if mode == CardMode::Center { 14.0 } else { 13.0 };
     let title_lh = if mode == CardMode::Center { 19.6 } else { 18.2 };
-    // The times are read whole: they go under a name that leaves them no room.
+    // Keep the task name readable. Its Bot and times can each move to the next line.
     let title_block = super::super::titled_or_under(
         row()
-            .gap(if mode == CardMode::Center { 8.0 } else { 6.0 })
+            .gaps(3.0, 8.0)
+            .flex_wrap()
             .center_y()
             .child(
                 text(name.clone())
@@ -269,9 +272,10 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                     .color(k.c.text_base)
                     .shrink()
                     .min_w(0.0)
+                    .max_lines(2)
                     .wrap_anywhere(),
             )
-            .children(bot_pill),
+            .children(bot_pill.map(|pill| pill.shrink().min_w(0.0))),
         text(subtitle)
             .font(font(k, 12.0, 400.0))
             .color(k.c.text_muted)
@@ -574,13 +578,10 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                     .children(
                         run_error.map(|err| copy(err.to_owned(), k).color(crate::theme::danger(k))),
                     );
-                if let Some((diff, compact)) =
+                if let Some(report) =
                     super::super::report::history(s, k, prefix, run, &runs[index + 1..])
                 {
-                    record = record.child(diff);
-                    if !compact && let Some(source) = run.str_nonempty("report_text") {
-                        record = record.child(super::super::markdown::said(s, source, k));
-                    }
+                    record = record.child(report);
                 } else {
                     record = record.children(reply.map(|text_body| copy(text_body, k)));
                 }
@@ -677,7 +678,7 @@ pub(in crate::view) fn more_menu(
             }
             match mode {
                 CardMode::BotDetails => {
-                    start_confirm(s, Confirmation::DeleteRoutine(rid.clone()));
+                    start_confirm(s, Confirmation::DeleteRoutine(rid.clone(), name.clone()));
                 }
                 CardMode::Center => {
                     s.routines.confirm_delete = Some((rid.clone(), bot_id.clone(), name.clone()));
