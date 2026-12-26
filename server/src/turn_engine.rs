@@ -998,14 +998,14 @@ pub fn finish_task(
     id: &str,
     result: Result<(), String>,
 ) -> rusqlite::Result<Option<(&'static str, Option<String>)>> {
-    finish_task_with_fallback(a, c, id, result, true)
+    finish_task_with_fallback(a, c, id, result.map_err(Into::into), true)
 }
 
 pub(crate) fn finish_task_with_fallback(
     a: &crate::App,
     c: &Connection,
     id: &str,
-    result: Result<(), String>,
+    result: Result<(), AttemptError>,
     allow_compact_fallback: bool,
 ) -> rusqlite::Result<Option<(&'static str, Option<String>)>> {
     let tx = c.unchecked_transaction()?;
@@ -1014,8 +1014,13 @@ pub(crate) fn finish_task_with_fallback(
             "completed",
             json!({"message":"Run and output saved successfully"}),
         ),
-        Err(error) if error == runner::STOPPED => ("stopped", json!({"message":error})),
-        Err(error) => ("failed", json!({"message":error})),
+        Err(error) if error.message == runner::STOPPED => {
+            ("stopped", json!({"message":error.message}))
+        }
+        Err(error) => (
+            "failed",
+            json!({"message":error.message, "failure_code":error.code}),
+        ),
     };
     // In-place context compaction degrades gracefully to structured extraction if the model call
     // fails (e.g. context overflow or rate limit) or returns an empty summary, while respecting
@@ -1043,6 +1048,7 @@ pub(crate) fn finish_task_with_fallback(
                 .is_some_and(|reply| !reply.trim().is_empty());
         if !has_summary && bot_workbench::fallback_compact_summary(&tx, id)? {
             status = "completed";
+            data.as_object_mut().unwrap().remove("failure_code");
             data["fallback"] = true.into();
             data["message"] = "Compacted with structured fallback summary".into();
         }
@@ -1377,7 +1383,7 @@ impl BackupTarget {
 }
 
 fn personal_backups(a: &App, remote: bool) -> bool {
-    !a.hooks.policy().company_models(a) || (remote && a.hooks.policy().shared(a))
+    providers::ModelSource::for_device(a, remote) != providers::ModelSource::Company
 }
 
 /// Machine subscriptions and remote API vendors choose defaults on the node.
@@ -1472,29 +1478,161 @@ pub(crate) fn has_http_status_indicator(lower: &str, code: &str) -> bool {
     false
 }
 
-/// Returns the failover reason (`"limited"` or `"upstream_error"`) when an error is eligible
-/// for automatic failover to the next backup target, or `None` for permanent/client/auth errors.
+use crate::turn_failure::TurnFailure;
+
+/// Classify at the dispatch boundary, once per attempt. A handoff, a backup
+/// decision and the final ledger entry must all refer to the same failure.
+#[derive(Debug)]
+pub(crate) struct AttemptError {
+    message: String,
+    code: TurnFailure,
+}
+
+impl From<String> for AttemptError {
+    fn from(message: String) -> Self {
+        Self {
+            code: TurnFailure::classify(&message),
+            message,
+        }
+    }
+}
+
+impl From<&str> for AttemptError {
+    fn from(message: &str) -> Self {
+        Self::from(message.to_owned())
+    }
+}
+
+impl TurnFailure {
+    /// Preserve the exact failover boundary. Raw quotas and ambiguous network messages
+    /// still show a cause but do not authorize another model to start.
+    pub(crate) fn classify(message: &str) -> Self {
+        use TurnFailure::*;
+        match message {
+            runner::STOPPED => return Other,
+            runner::LIMITED => return RateLimited,
+            runner::UPSTREAM_ERROR => return Upstream,
+            runner::KEY_REFUSED => return ApiKeyRefused,
+            runner::NOT_SIGNED_IN => return CliAuthExpired,
+            _ => {}
+        }
+        if let Some(code) = Self::from_notice(message, |text, phrases| {
+            phrases
+                .iter()
+                .any(|pattern| crate::turn_failure::matches_notice(text, pattern))
+        }) {
+            return code;
+        }
+        let lower = message.to_ascii_lowercase();
+        let any = |markers: &[&str]| markers.iter().any(|m| lower.contains(m));
+        let http = |code| has_http_status_indicator(&lower, code);
+        if !runner::stream::permanent_failure(message) {
+            if any(&["rate_limit_error", "too many requests"]) || http("429") {
+                return RateLimited;
+            }
+            if runner::stream::upstream_marker(&lower) {
+                return Upstream;
+            }
+        }
+        if runner::stream::model_rejection(&lower).is_some() {
+            ModelUnavailable
+        } else if any(&["invalid_api_key", "api key", "模型供应商拒绝了这次请求"]) {
+            ApiKeyRefused
+        } else if http("401")
+            || any(&[
+                "authentication",
+                "unauthorized",
+                "login",
+                "not logged in",
+                "token expired",
+                "未登录",
+                "登录已失效",
+                "重新登录",
+                "没登录",
+                "没有登录",
+                "认证",
+            ])
+        {
+            CliAuthExpired
+        } else if any(&[
+            "rate_limit",
+            "rate limit",
+            "quota",
+            "billing",
+            "insufficient",
+            "额度",
+            "限流",
+            "余额",
+            "频繁",
+        ]) {
+            Quota
+        } else if any(&[
+            "cli not installed",
+            "cli is not installed",
+            "cli 未安装",
+            "没装好",
+        ]) {
+            CliMissing
+        } else if any(&[
+            "timeout",
+            "timed out",
+            "network",
+            "connection",
+            "dns",
+            "eof",
+            "超时",
+            "网络",
+            "连接失败",
+        ]) {
+            Network
+        } else {
+            Other
+        }
+    }
+
+    pub(crate) fn saved(data: &Value) -> Self {
+        Self::read(data).unwrap_or_else(|| {
+            let text = data["message"]
+                .as_str()
+                .or_else(|| data["error"].as_str())
+                .unwrap_or("");
+            // Older scheduled runs put the routine's name before the terminal error.
+            if text.contains(runner::LIMITED) {
+                Self::RateLimited
+            } else if text.contains(runner::UPSTREAM_ERROR) {
+                Self::Upstream
+            } else {
+                Self::classify(text)
+            }
+        })
+    }
+
+    fn failover(self) -> Option<&'static str> {
+        match self {
+            Self::RateLimited => Some("limited"),
+            Self::Upstream => Some("upstream_error"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn category(self) -> &'static str {
+        use TurnFailure::*;
+        match self {
+            CliAuthExpired => "cli_auth_expired",
+            ApiKeyRefused => "api_key_refused",
+            CliMissing => "cli_missing",
+            RateLimited | Quota => "api_quota_or_rate",
+            Network | Upstream => "network_or_proxy",
+            ModelUnavailable => "model_unavailable",
+            PermissionDenied => "permission_denied",
+            NodeOffline => "node_offline",
+            Other => "other",
+        }
+    }
+}
+
 pub fn failover_reason(err: &str) -> Option<&'static str> {
-    if err == runner::LIMITED {
-        return Some("limited");
-    }
-    if err == runner::UPSTREAM_ERROR {
-        return Some("upstream_error");
-    }
-    if err == runner::STOPPED || err == runner::KEY_REFUSED {
-        return None;
-    }
-    if runner::stream::permanent_failure(err) {
-        return None;
-    }
-    let lower = err.to_ascii_lowercase();
-    if lower.contains("rate_limit_error")
-        || lower.contains("too many requests")
-        || has_http_status_indicator(&lower, "429")
-    {
-        return Some("limited");
-    }
-    runner::stream::upstream_error_hit(err).then_some("upstream_error")
+    TurnFailure::classify(err).failover()
 }
 
 /// Whether `err` represents a transient upstream/rate-limit failure eligible for auto-failover.
@@ -1541,16 +1679,13 @@ impl Held {
     /// Whether a run that ended with `result` before the model answered goes again as a handoff:
     /// not when stopped (by the owner or a change of the company's policy), refused for its key,
     /// or spent, which a backup takes over.
-    /// Known limit: a refused sign-in reads like any other failure here, so it costs one more
-    /// start as a handoff before the turn fails.
-    pub(crate) fn retry(&self, result: &Result<(), String>, stopped: bool) -> bool {
+    pub(crate) fn retry(&self, result: &Result<(), AttemptError>, stopped: bool) -> bool {
         self.0.is_some()
             && !stopped
             && result.as_ref().is_err_and(|err| {
-                err != runner::STOPPED
-                    && err != hooks::TEAM_POLICY_CHANGED
-                    && err != runner::KEY_REFUSED
-                    && failover_reason(err).is_none()
+                err.message != runner::STOPPED
+                    && err.message != hooks::TEAM_POLICY_CHANGED
+                    && matches!(err.code, TurnFailure::Other | TurnFailure::Network)
             })
     }
     /// The lines still held, when the run is not retried.
@@ -2123,8 +2258,9 @@ pub(crate) fn claim_and_plan_turn(
     }
     let fallback_to_server = selected.is_some() && computer.is_none();
     let company_models = a.hooks.policy().company_models(a);
-    let company = company_models && (computer.is_none() || !shared);
-    if !company && computer.is_none() && cat::refresh_vendor_fallback(a, &c, bot).is_ok() {
+    let source = providers::ModelSource::resolve(company_models, shared, computer.is_some());
+    let company = source == providers::ModelSource::Company;
+    if source == providers::ModelSource::Local && cat::refresh_vendor_fallback(a, &c, bot).is_ok() {
         if let Ok(updated_provider) =
             c.query_row("SELECT provider FROM bots WHERE id=?1", [bot], |r| {
                 r.get::<_, String>(0)
@@ -2172,7 +2308,7 @@ pub(crate) fn claim_and_plan_turn(
     // An old company choice can have the same ID as a vendor installed on a desktop.
     // Only a choice made for this desktop can start its API vendor.
     if let (true, Some(computer), Some(vendor)) = (
-        company_models && shared,
+        company_models && source == providers::ModelSource::Computer,
         computer.as_deref(),
         choice.vendor.as_deref(),
     ) {
@@ -2718,7 +2854,7 @@ pub(crate) fn cut_runs_here(dispatch: &node::Dispatch<'_>, node: &node::Node) ->
 }
 
 struct TurnLoopOutcome {
-    result: Result<(), String>,
+    result: Result<(), AttemptError>,
     took_provider: Option<String>,
     allow_compact_fallback: bool,
     engine_ran: bool,
@@ -2735,19 +2871,13 @@ async fn select_next_backup<'a>(
     prepared: &ClaimedTurn,
     node: &node::Node,
     launch: &runner::Launch<'_>,
-    result: &Result<(), String>,
+    result: &Result<(), AttemptError>,
     stop_rx: &watch::Receiver<bool>,
     reserve: &mut std::slice::Iter<'a, String>,
-) -> Option<BackupTarget> {
-    loop {
-        let stopped = *stop_rx.borrow();
-        let mut target = next_backup(
-            result,
-            stopped,
-            &mut reserve
-                .by_ref()
-                .filter_map(|entry| prepared.backup(a, bot, primary, entry)),
-        )?;
+) -> Option<(BackupTarget, &'static str)> {
+    let reason = result.as_ref().err()?.code.failover()?;
+    while !*stop_rx.borrow() {
+        let mut target = reserve.find_map(|entry| prepared.backup(a, bot, primary, entry))?;
         if let Some(vendor) = target.vendor.as_mut() {
             if providers::resolve_vendor(a, vendor).await.is_err() {
                 continue;
@@ -2765,8 +2895,9 @@ async fn select_next_backup<'a>(
         if node.dispatch(&probe).is_err() {
             continue;
         }
-        return Some(target);
+        return Some((target, reason));
     }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2828,7 +2959,7 @@ async fn run_turn_engine_loop(
         let dispatch = match prepared.dispatch(id, bot, node, &now, took.is_some(), &mut fresh) {
             Ok(dispatch) => dispatch,
             Err(error) => {
-                result = Err(error);
+                result = Err(error.into());
                 break;
             }
         };
@@ -2908,7 +3039,7 @@ async fn run_turn_engine_loop(
             now.connector_directory = told_directory.as_deref();
         }
         if *stop_rx.borrow() {
-            result = Err(runner::STOPPED.to_owned());
+            result = Err(runner::STOPPED.into());
             break;
         }
         engine_ran = true;
@@ -2931,7 +3062,7 @@ async fn run_turn_engine_loop(
             )
         };
         let mut held = Held::new(fork.is_some());
-        result = if reserve.len() == 0 && fork.is_none() {
+        let raw = if reserve.len() == 0 && fork.is_none() {
             run(tx.clone()).await
         } else {
             if took.is_some() {
@@ -2949,26 +3080,27 @@ async fn run_turn_engine_loop(
             };
             tokio::join!(run(tap), forward).0
         };
+        // What the engine found of the owner's key shows in settings.
+        // Company keys are the entry's to check; local key-optional vendors never mark KEY_REJECTED.
+        if let Some(active) = active_vendor
+            .filter(|vendor| !vendor.company && !providers::is_local_vendor(&vendor.id))
+        {
+            providers::key_outcome(a, &active.id, active.version, &raw);
+        }
+        result = raw.map_err(AttemptError::from);
         if held.retry(&result, *stop_rx.borrow()) {
             // Refused before the model answered: the same turn goes on as a handoff.
             match bot_workbench::plan_without_cli_session(&a.db(), bot, id) {
                 Ok(plan) => fresh = Some(plan),
                 Err(error) => {
-                    result = Err(format!("Cannot prepare a handoff: {error}"));
+                    result = Err(format!("Cannot prepare a handoff: {error}").into());
                     break;
                 }
             }
             continue;
         }
         pass_on(held.rest(), &mut seen, tx).await;
-        // What the engine found of the owner's key shows in settings.
-        // Company keys are the entry's to check; local key-optional vendors never mark KEY_REJECTED.
-        if let Some(active) = active_vendor
-            .filter(|vendor| !vendor.company && !providers::is_local_vendor(&vendor.id))
-        {
-            providers::key_outcome(a, &active.id, active.version, &result);
-        }
-        let Some(target) = select_next_backup(
+        let Some((target, reason)) = select_next_backup(
             a,
             bot,
             provider,
@@ -2983,15 +3115,10 @@ async fn run_turn_engine_loop(
         else {
             break;
         };
-        let reason = result
-            .as_ref()
-            .err()
-            .and_then(|err| failover_reason(err))
-            .unwrap_or("limited");
         progress = match done_so_far_for(&seen, reason) {
             Ok(done) => done,
             Err(error) => {
-                result = Err(error);
+                result = Err(error.into());
                 break;
             }
         };
@@ -3071,10 +3198,10 @@ async fn execute_prepared_turn(
     prepared: Result<PreparedTurn, String>,
     stop_rx: &watch::Receiver<bool>,
     tx: tokio::sync::mpsc::Sender<(String, Value)>,
-) -> (Result<(), String>, Option<Option<hooks::Slot>>, bool) {
+) -> (Result<(), AttemptError>, Option<Option<hooks::Slot>>, bool) {
     if *stop_rx.borrow() {
         drop(tx);
-        return (Err(runner::STOPPED.to_owned()), None, false);
+        return (Err(runner::STOPPED.into()), None, false);
     }
     let PreparedTurn {
         claimed: mut prepared,
@@ -3084,7 +3211,7 @@ async fn execute_prepared_turn(
         Ok(ready) => ready,
         Err(reason) => {
             drop(tx);
-            return (Err(reason), None, false);
+            return (Err(reason.into()), None, false);
         }
     };
     let (mut tools, execute) = turn_tools(
@@ -3133,7 +3260,7 @@ async fn execute_prepared_turn(
         .and_then(|_| fleet::over_cap(&a.read_db(), bot, a.hooks.policy().shared(a)));
     if let Some(reason) = live_cap {
         drop(tx);
-        return (Err(reason), slot, false);
+        return (Err(reason.into()), slot, false);
     }
     let lease = match (sandbox, slot.is_some()) {
         (_, false) => Err(runner::STOPPED.to_owned()),
@@ -3157,7 +3284,7 @@ async fn execute_prepared_turn(
             if let Some(run) = sandbox {
                 end_sandbox(a, Some(id), run).await;
             }
-            return (Err(lease_error(e)), slot, false);
+            return (Err(lease_error(e).into()), slot, false);
         }
     };
     if let Some(lease) = &lease {
@@ -3183,7 +3310,7 @@ async fn execute_prepared_turn(
                 if let Some(run) = sandbox {
                     end_sandbox(a, Some(id), run).await;
                 }
-                return (Err(error.1), slot, false);
+                return (Err(error.1.into()), slot, false);
             }
         }
     };
@@ -3237,7 +3364,7 @@ async fn execute_prepared_turn(
         if let Some(run) = sandbox {
             end_sandbox(a, Some(id), run).await;
         }
-        return (Err(runner::STOPPED.to_owned()), slot, false);
+        return (Err(runner::STOPPED.into()), slot, false);
     }
     let checkpoints = start_turn_checkpoints(
         a,
@@ -3351,7 +3478,7 @@ pub async fn worker(a: &App, id: &str, bot: &str, mut stop_rx: watch::Receiver<b
     let (result, slot, allow_compact_fallback) =
         execute_prepared_turn(a, id, bot, &mut meta, prepared, &stop_rx, tx).await;
     // Release the slot only after the output writer has saved the final usage for the next turn.
-    settle_turn(
+    settle_attempt(
         a,
         id,
         bot,
@@ -3369,7 +3496,28 @@ pub async fn settle_turn(
     id: &str,
     bot: &str,
     provider: &str,
-    mut result: Result<(), String>,
+    result: Result<(), String>,
+    allow_compact_fallback: bool,
+    writer: tokio::task::JoinHandle<rusqlite::Result<()>>,
+) {
+    settle_attempt(
+        a,
+        id,
+        bot,
+        provider,
+        result.map_err(Into::into),
+        allow_compact_fallback,
+        writer,
+    )
+    .await
+}
+
+async fn settle_attempt(
+    a: &App,
+    id: &str,
+    bot: &str,
+    provider: &str,
+    mut result: Result<(), AttemptError>,
     mut allow_compact_fallback: bool,
     mut writer: tokio::task::JoinHandle<rusqlite::Result<()>>,
 ) {
@@ -3420,52 +3568,6 @@ pub async fn settle_turn(
         bot.to_owned(),
         id.to_owned(),
     ));
-}
-
-/// `failover_reason` of a saved error, which may carry a routine's name in front.
-pub(crate) fn failure_reason(message: &str) -> Option<&'static str> {
-    if message.contains(runner::LIMITED) {
-        Some("limited")
-    } else if message.contains(runner::UPSTREAM_ERROR) {
-        Some("upstream_error")
-    } else {
-        failover_reason(message)
-    }
-}
-
-pub(crate) fn classify_blocked_error(message: &str) -> &'static str {
-    match failure_reason(message) {
-        Some("limited") => return "api_quota_or_rate",
-        Some(_) => return "network_or_proxy",
-        None => {}
-    }
-    let lower = message.to_ascii_lowercase();
-    // An older work computer may still send the previous wording, which opens the same way.
-    if message.contains("模型供应商拒绝了这次请求")
-        || message.contains(runner::NOT_SIGNED_IN)
-        || lower.contains("authentication")
-        || lower.contains("unauthorized")
-        || has_http_status_indicator(&lower, "401")
-        || lower.contains("login")
-        || message.contains("未登录")
-        || message.contains("重新登录")
-        || message.contains("认证")
-    {
-        "cli_auth_expired"
-    } else if lower.contains("rate_limit")
-        || lower.contains("rate limit")
-        || lower.contains("quota")
-        || lower.contains("billing")
-        || has_http_status_indicator(&lower, "429")
-        || lower.contains("insufficient")
-        || message.contains("额度")
-        || message.contains("余额")
-        || message.contains("频繁")
-    {
-        "api_quota_or_rate"
-    } else {
-        "network_or_proxy"
-    }
 }
 
 fn record_turn_telemetry(a: &App, c: &Connection, id: &str, provider: &str) {
@@ -3527,7 +3629,7 @@ fn record_turn_telemetry(a: &App, c: &Connection, id: &str, provider: &str) {
     let mut tool_calls: i64 = 0;
     let mut has_card = false;
     let mut api_bridge = vendor.as_deref().is_some_and(|v| !v.is_empty());
-    let mut failure_text = String::new();
+    let mut failure = TurnFailure::Other;
     let mut seen_tool_ids = std::collections::HashSet::new();
 
     if let Ok(mut stmt) = c.prepare(
@@ -3541,11 +3643,9 @@ fn record_turn_telemetry(a: &App, c: &Connection, id: &str, provider: &str) {
                 let at_ms: f64 = row.get(2).unwrap_or(0.0);
                 if kind == "failed" {
                     if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                        if let Some(msg) = v["message"].as_str() {
-                            failure_text = msg.to_owned();
-                            continue;
-                        }
+                        failure = TurnFailure::saved(&v);
                     }
+                    continue;
                 }
                 if kind != "output" {
                     continue;
@@ -3723,7 +3823,7 @@ fn record_turn_telemetry(a: &App, c: &Connection, id: &str, provider: &str) {
             a,
             "error.user_blocked",
             json!({
-                "category": classify_blocked_error(&failure_text),
+                "category": failure.category(),
                 "provider_id": provider_id,
                 "recoverable_shown": true,
             }),
@@ -3734,6 +3834,75 @@ fn record_turn_telemetry(a: &App, c: &Connection, id: &str, provider: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_refusal_is_not_an_expired_cli_session() {
+        assert_eq!(
+            TurnFailure::classify(runner::KEY_REFUSED).category(),
+            "api_key_refused"
+        );
+        assert_eq!(
+            TurnFailure::classify(runner::NOT_SIGNED_IN).category(),
+            "cli_auth_expired"
+        );
+        assert_eq!(failover_reason(runner::KEY_REFUSED), None);
+        assert_eq!(
+            TurnFailure::classify("「Studio」不在线，这段运行没有开始。"),
+            TurnFailure::NodeOffline
+        );
+        assert_ne!(
+            TurnFailure::classify("API Error: 404 no endpoint"),
+            TurnFailure::ModelUnavailable
+        );
+        assert_eq!(
+            TurnFailure::classify("HTTP 403: this API key has no permission to use that model"),
+            TurnFailure::ModelUnavailable
+        );
+        assert_eq!(
+            TurnFailure::classify("HTTP 403 Not logged in"),
+            TurnFailure::ModelUnavailable
+        );
+        assert_ne!(
+            TurnFailure::classify("workspace file: ENOENT"),
+            TurnFailure::CliMissing
+        );
+        for err in [runner::NOT_SIGNED_IN, runner::KEY_REFUSED] {
+            assert!(!Held::new(true).retry(&Err(err.into()), false));
+        }
+    }
+
+    #[test]
+    fn terminal_events_keep_codes_and_never_mark_success_or_a_stop_as_failure() {
+        let (app, _dir) = crate::tests::with_bot();
+        let c = app.db();
+        for (id, result, code) in [
+            (
+                "1",
+                Err(runner::KEY_REFUSED.to_owned()),
+                json!("api_key_refused"),
+            ),
+            (
+                "2",
+                Err(runner::NOT_SIGNED_IN.to_owned()),
+                json!("cli_auth_expired"),
+            ),
+            ("3", Err(runner::STOPPED.to_owned()), Value::Null),
+            ("4", Ok(()), Value::Null),
+        ] {
+            c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,'b','test','running',?1)", [id]).unwrap();
+            finish_task(&app, &c, id, result).unwrap();
+            let raw: String = c
+                .query_row(
+                    "SELECT data FROM events WHERE task_id=?1 ORDER BY id DESC LIMIT 1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let data: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(data["failure_code"], code, "{data}");
+            assert!(data["message"].is_string());
+        }
+    }
 
     fn fixture_bot_with_notes() -> (App, tempfile::TempDir) {
         let (a, dir) = crate::tests::with_bot();
@@ -4301,8 +4470,8 @@ mod tests {
         let node = node::Node::Here;
         let (_stop_tx, stop_rx) = watch::channel(false);
         let mut reserve = prepared.backup.iter();
-        let err = Err(runner::UPSTREAM_ERROR.to_owned());
-        let picked = select_next_backup(
+        let err = Err(runner::UPSTREAM_ERROR.into());
+        let (picked, reason) = select_next_backup(
             &a,
             "b",
             "claude",
@@ -4315,6 +4484,7 @@ mod tests {
         )
         .await
         .expect("should skip broken-op and pick good-backup");
+        assert_eq!(reason, "upstream_error");
         assert_eq!(picked.choice.vendor.as_deref(), Some("good-backup"));
         assert_eq!(
             picked.vendor.as_ref().map(|v| v.key.as_str()),
@@ -4368,7 +4538,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let (result, slot, allow_compact_fallback) =
             execute_prepared_turn(&a, "t-stop", "b", &mut meta, Ok(prepared), &stop_rx, tx).await;
-        assert_eq!(result.unwrap_err(), runner::STOPPED);
+        assert_eq!(result.unwrap_err().message, runner::STOPPED);
         assert!(slot.is_none());
         assert!(!allow_compact_fallback);
         assert!(rx.recv().await.is_none());
@@ -4437,7 +4607,7 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let (result, ..) =
             execute_prepared_turn(&a, "t-team", "b", &mut meta, Ok(prepared), &stop_rx, tx).await;
-        let error = result.unwrap_err();
+        let error = result.unwrap_err().message;
         assert!(error.ends_with("Cannot keep tool calls"), "{error}");
         assert!(!run.exists());
         let left = a

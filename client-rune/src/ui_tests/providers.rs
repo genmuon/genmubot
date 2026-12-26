@@ -2191,6 +2191,37 @@ fn a_group_folds_down_to_its_heading_and_says_so_when_it_hides_news() {
 }
 
 #[test]
+fn a_dot_a_count_and_a_chevron_end_their_rows_on_one_line() {
+    let mut s = state();
+    s.groups = vec![json!({"id":"work","name":"工作"})];
+    // A Bot with something to decide stands under its own heading, above the groups.
+    s.bots[0]["pending_actions"] = json!(3);
+    s.bots[1]["group_id"] = json!("work");
+    s.bots[1]["unread"] = json!(true);
+    let rt = runtime(s, (1180.0, 800.0));
+    let middle = |found: Option<rune::ElementInfo>, what: &str| {
+        let [x, _, w, _] = found.unwrap_or_else(|| panic!("{what}")).rect;
+        x + w / 2.0
+    };
+    let said = |label: &str| {
+        let mut all = rt.elements().into_iter();
+        middle(all.find(|e| e.label.as_deref() == Some(label)), label)
+    };
+    let mut all = rt.elements().into_iter();
+    let chevron = middle(
+        all.find(|e| e.key.as_deref() == Some("group-end-work")),
+        "chevron",
+    );
+    for mark in ["未读", "3 项等你处理"] {
+        assert!(
+            (said(mark) - chevron).abs() < 0.5,
+            "{mark}: {} {chevron}",
+            said(mark)
+        );
+    }
+}
+
+#[test]
 fn a_bot_dragged_onto_a_group_heading_moves_there_and_empty_groups_open_to_take_it() {
     use crate::bot_operations::BotAction;
     let mut s = state();

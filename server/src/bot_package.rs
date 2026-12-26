@@ -1,6 +1,10 @@
 //! What travels when a bot changes hands: a copy of its instructions, never anything of its owner's.
 //! Only the files named here get in or out, so a package can't bring a CLI's settings or hooks.
-use crate::{islands, routines, upgrade};
+use crate::{
+    bad, bot_config, conflict, islands, routines, special, upgrade, ApiError, App, NewBot,
+};
+use axum::http::StatusCode;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -55,6 +59,128 @@ pub struct Package {
     pub routines: Vec<Routine>,
     pub islands: Vec<Island>,
 }
+
+/// Snapshot the portable definition of a Bot the caller may share. Check access
+/// to the Bot at the route, before reading any of its files.
+pub fn export(c: &Connection, bot: &str) -> Result<Package, ApiError> {
+    let tx = c.unchecked_transaction()?;
+    let (name, provider, emoji, shape, project) = tx
+        .query_row(
+            "SELECT b.name,b.provider,coalesce(m.avatar_emoji,''),m.avatar_shape,w.project
+         FROM bots b LEFT JOIN bot_metadata m ON m.bot_id=b.id
+         LEFT JOIN managed_bot_workspaces w ON w.bot_id=b.id
+         WHERE b.id=?1 AND m.deleted_at IS NULL",
+            [bot],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "找不到这个 Bot".into()))?;
+    if special::is(&tx, bot)? {
+        return Err(conflict("特殊 Bot 不能上架"));
+    }
+    let project = project.ok_or_else(|| conflict("用你自己文件夹的 Bot 不能上架"))?;
+    let requests = Requests {
+        provider,
+        computer: bot_config::computer_use(&tx, bot),
+        connectors: bot_config::run_settings(&tx, bot)?.1.unwrap_or_default(),
+        network: false,
+    };
+    // A watch refers to a local file. One-offs and reports belong to a chat.
+    // A report would lose its read-only constraint in the plain cron format.
+    let routines = tx
+        .prepare_cached(
+            "SELECT name,schedule,prompt,quiet FROM routines r
+         WHERE bot_id=?1 AND schedule NOT IN ('',?2)
+         AND NOT EXISTS(SELECT 1 FROM routine_watch WHERE routine_id=r.id)
+         AND NOT EXISTS(SELECT 1 FROM routine_reports WHERE routine_id=r.id)
+         ORDER BY r.rowid",
+        )?
+        .query_map([bot, routines::ONCE], |r| {
+            Ok(Routine {
+                name: r.get(0)?,
+                schedule: r.get(1)?,
+                prompt: r.get(2)?,
+                quiet: r.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let islands = tx
+        .prepare_cached(
+            "SELECT name,code FROM islands WHERE bot_id=?1 AND kind IS NULL ORDER BY rowid",
+        )?
+        .query_map([bot], |r| {
+            Ok(Island {
+                name: r.get(0)?,
+                code: r.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    tx.commit()?;
+    let package = Package {
+        format: FORMAT,
+        name,
+        emoji,
+        shape: shape.unwrap_or_else(bot_config::shape),
+        requests,
+        files: read_files(Path::new(&project), false).map_err(bad)?,
+        routines,
+        islands,
+    };
+    validate(&package).map_err(bad)?;
+    Ok(package)
+}
+
+/// The new owner chooses any grants. The package never supplies a credential,
+/// an execution node, a working directory or an active permission.
+pub async fn import(a: &App, text: &str) -> Result<String, ApiError> {
+    let package = decode(text).map_err(bad)?;
+    let bot = NewBot {
+        name: package.name,
+        avatar_shape: if bot_config::valid_shape(&package.shape) {
+            package.shape
+        } else {
+            bot_config::shape()
+        },
+        avatar_emoji: if bot_config::valid_emoji(&package.emoji) {
+            package.emoji
+        } else {
+            bot_config::emoji()
+        },
+        avatar_angle: bot_config::ANGLE,
+        avatar_body: String::new(),
+        avatar_face: String::new(),
+        avatar_material: String::new(),
+        purpose: String::new(),
+        idempotency_key: None,
+        provider: None,
+        vendor: None,
+        project: None,
+    };
+    let axum::Json(created) = bot_config::create_with_workspace_and_state(
+        a.clone(), bot,
+        |dir| write_files(dir,&package.files).map_err(bad),
+        |tx,id| {
+            tx.execute("UPDATE bot_metadata SET access='workspace',connectors='[]',computer_use=0 WHERE bot_id=?1",[id])?;
+            for routine in package.routines {
+                routines::create(tx,id,&routine.name,&routine.schedule,&routine.prompt,routine.quiet).map_err(bad)?;
+            }
+            for widget in package.islands {
+                islands::save(a,tx,id,None,&widget.name,&widget.code)?;
+            }
+            Ok(())
+        }
+    ).await?;
+    Ok(created["id"].as_str().expect("new Bot id").to_owned())
+}
+
 pub fn allowed(path: &str) -> bool {
     if path == INSTRUCTIONS || path == MEMORY {
         return true;
@@ -248,6 +374,62 @@ mod tests {
     }
 
     use super::*;
+    #[tokio::test]
+    async fn portable_copy_excludes_private_recipes_and_commits_as_one_bot() {
+        let (mut a, dir) = crate::tests::with_bot();
+        a.workspace_root = dir.path().join("copies").into();
+        fs::write(dir.path().join(INSTRUCTIONS), "Example").unwrap();
+        fs::write(dir.path().join(MEMORY), "Not portable").unwrap();
+        let packed = {
+            let c = a.db();
+            c.execute(
+                "INSERT INTO bot_metadata(bot_id, is_main, computer_use) VALUES('b',1,1)",
+                [],
+            )
+            .unwrap();
+            assert!(export(&c, "b").is_err());
+            c.execute(
+                "INSERT INTO managed_bot_workspaces(bot_id,project) SELECT id, project FROM bots",
+                [],
+            )
+            .unwrap();
+            for name in ["repeat", "single", "watch", "report"] {
+                let row = routines::create(&c, "b", name, "0 9 * * *", name, true).unwrap();
+                let id = row["id"].as_str().unwrap();
+                match name {
+                    "single" => c.execute("UPDATE routines SET schedule=?2 WHERE id=?1", [id, routines::ONCE]),
+                    "watch" => c.execute("INSERT INTO routine_watch(routine_id,path) VALUES(?1,'local')",[id]),
+                    "report" => c.execute("INSERT INTO routine_reports(routine_id,sources,layout) VALUES(?1,'source','layout')",[id]),
+                    _ => continue,
+                }.unwrap();
+            }
+            let packed = export(&c, "b").unwrap();
+            assert_eq!(packed.routines.len(), 1);
+            assert_eq!(packed.routines[0].name, "repeat");
+            assert!(packed.routines[0].quiet && packed.requests.computer);
+            assert!(!packed.files.contains_key(MEMORY));
+            c.execute_batch("CREATE TRIGGER refuse_copy BEFORE INSERT ON routines BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+            encode(&packed)
+        };
+        assert!(import(&a, &packed).await.is_err());
+        assert_eq!(
+            a.db()
+                .query_row("SELECT count(*) FROM bots", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(fs::read_dir(&*a.workspace_root).unwrap().count(), 0);
+        a.db().execute_batch("DROP TRIGGER refuse_copy").unwrap();
+        let id = import(&a, &packed).await.unwrap();
+        let c = a.db();
+        assert!(!crate::bot_config::computer_use(&c, &id));
+        assert_eq!(
+            crate::bot_config::run_settings(&c, &id).unwrap().1,
+            Some(vec![])
+        );
+        assert_eq!(export(&c, &id).unwrap().routines.len(), 1);
+    }
+
     fn package() -> Package {
         Package {
             format: FORMAT,

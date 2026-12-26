@@ -263,11 +263,30 @@ pub(super) async fn desktop_login(a: &App, id: &str) -> Found {
     }
 }
 
-/// Checks the local CLI immediately before a machine-scoped turn. A model list is
-/// readiness for Antigravity only; a pending OAuth exchange must still finish separately.
+pub(super) async fn machine_codex_store(a: &App) -> Option<&'static str> {
+    let _one = a.probes.codex.lock().await;
+    codex_auth_store(&codex_control_command(machine_command(a, "codex"), CODEX_CONFIG).await?)
+}
+
+impl Found {
+    /// Both the machine catalogue and a fresh preflight pass through this decision.
+    pub(super) fn machine_subscription(&self, provider: &str) -> MachineSubscription {
+        let signed_in = self.status(provider, true) == Some(true);
+        let codex_auth_store = self.machine_store.flatten();
+        let reason = (provider == "codex" && signed_in && codex_auth_store.is_none())
+            .then_some("无法确认这台 Mac 的 Codex 订阅登录。");
+        MachineSubscription {
+            installed: true,
+            ready: signed_in && reason.is_none(),
+            reason,
+            codex_auth_store,
+        }
+    }
+}
+
+/// Always recheck at launch, even right after opening the catalogue.
 pub async fn machine_subscription(a: &App, provider: &str) -> MachineSubscription {
-    let installed = runner::machine_provider(provider) && runner::cli_installed(a, provider);
-    if !installed {
+    if !runner::machine_provider(provider) || !runner::cli_installed(a, provider) {
         return MachineSubscription {
             installed: false,
             ready: false,
@@ -275,41 +294,30 @@ pub async fn machine_subscription(a: &App, provider: &str) -> MachineSubscriptio
             codex_auth_store: None,
         };
     }
-    let mut reason = None;
-    let (ready, codex_auth_store) = if provider == "codex" {
-        let _one = a.probes.codex.lock().await;
-        let (status, store) = tokio::join!(
-            desktop_login(a, "codex"),
-            codex_control_command(machine_command(a, "codex"), CODEX_CONFIG),
-        );
-        let store = store.as_ref().and_then(codex_auth_store);
-        let signed_in = status.status(provider, true) == Some(true);
-        if signed_in && store.is_none() {
-            reason = Some("无法确认这台 Mac 的 Codex 订阅登录。");
+    let login = match provider {
+        "codex" => {
+            let (mut login, store) =
+                tokio::join!(desktop_login(a, provider), machine_codex_store(a));
+            login.machine_store = Some(store);
+            login
         }
-        (signed_in && store.is_some(), store)
-    } else if provider == "antigravity" {
-        let ready = if a.desktop_primary.is_some() {
-            !cached_antigravity_models(a).await.is_empty()
-        } else {
-            let _one = a.probes.antigravity.lock().await;
-            let mut command = machine_command(a, "agy");
-            command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
-            !list_cli_models(command, 15, parse_antigravity)
-                .await
-                .is_empty()
-        };
-        (ready, None)
-    } else {
-        let status = desktop_login(a, "claude").await;
-        (status.status(provider, true) == Some(true), None)
+        "antigravity" => {
+            let models = if a.desktop_primary.is_some() {
+                cached_antigravity_models(a).await
+            } else {
+                let _one = a.probes.antigravity.lock().await;
+                let mut command = machine_command(a, "agy");
+                command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+                list_cli_models(command, 15, parse_antigravity).await
+            };
+            Found {
+                signed_in: Some(!models.is_empty()),
+                ..Default::default()
+            }
+        }
+        _ => desktop_login(a, provider).await,
     };
-    MachineSubscription {
-        installed: true,
-        ready,
-        reason,
-        codex_auth_store,
-    }
+    login.machine_subscription(provider)
 }
 
 #[cfg(all(test, unix))]

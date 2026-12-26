@@ -1360,7 +1360,7 @@ fn a_refused_cut_is_retried_as_a_handoff_only_before_the_model_answers() {
         json!({"type":"stream_event","event":{"type":"message_start"}}),
     );
     // How a run ends, and whether a fork that ended so goes again.
-    let results: [(Result<(), String>, bool); 11] = [
+    let results: [(Result<(), crate::turn_engine::AttemptError>, bool); 11] = [
         (Ok(()), false),
         (Err(runner::LIMITED.into()), false),
         (Err(runner::UPSTREAM_ERROR.into()), false),

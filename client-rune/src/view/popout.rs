@@ -320,7 +320,7 @@ pub(super) fn close_widget(s: &mut State, tx: &mut Tx) -> rune::CloseResponse {
 
 /// Selecting another item in the same reader should bring that reader forward again.
 fn host_name<'a>(s: &State, page: &'a str) -> &'a str {
-    card_window::base(s, page).map_or(page, |(key, _)| key)
+    card_window::get(page).map_or(page, |card| card.geometry(s).0)
 }
 
 pub(super) fn show(s: &mut State, page: &str) {
@@ -667,6 +667,9 @@ pub(crate) fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     let page = panel(s);
+    let fullscreen = page
+        .and_then(card_window::get)
+        .is_some_and(|card| card.fullscreen);
     let new_opener = s.popouts.panel.as_ref().is_some_and(|host| {
         s.popouts.source.as_deref().is_some_and(|source| {
             s.island_dock.by_key(source).is_some()
@@ -681,7 +684,7 @@ pub(crate) fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     if let Some(host) = &mut s.popouts.panel
-        && matches!(host.name.as_ref(), "content" | space::CARD | "space-wide")
+        && fullscreen
         && host.full != s.card_full
     {
         host.full = s.card_full;
@@ -698,7 +701,8 @@ fn needs_window(s: &State, slot: &Option<Host>, page: Option<&str>) -> bool {
 }
 
 fn open(s: &State, stage_slot: bool, page: &str, tx: &mut Tx) -> Host {
-    let base = card_window::base(s, page);
+    let card = card_window::get(page);
+    let base = card.map(|card| card.geometry(s));
     let name = base.map_or(page, |(name, _)| name);
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let key = format!("card-{}", NEXT.fetch_add(1, Ordering::Relaxed));
@@ -711,8 +715,8 @@ fn open(s: &State, stage_slot: bool, page: &str, tx: &mut Tx) -> Host {
             let (w, h, _, _) = super::sheet_rect(s, &k, page, [1180., 800.], false);
             [w, if page == "search" { h.max(500.) } else { h }]
         });
-    let [mw, mh] = if base.is_some() {
-        card_window::floor(page)
+    let [mw, mh] = if let Some(card) = card {
+        card.min
     } else if page == "bot-avatar" {
         [w.min(360.), super::bot_avatar::MEME_HEIGHT]
     } else {
@@ -1037,11 +1041,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Move only client-painted content. Native readers must stay aligned
     // with their host, and a standalone prompt has its own entrance.
     let body = body.w_full().h_full().window_drag();
-    let body = if standalone_prompt
-        || matches!(
-            page,
-            "content" | mail::CARD | space::CARD | panels::screen::PAGE
-        ) {
+    let body = if standalone_prompt || card_window::get(page).is_some_and(|card| card.pinned) {
         body
     } else {
         body.sequence(super::motion::page_arrival())

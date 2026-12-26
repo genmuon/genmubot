@@ -622,7 +622,7 @@ fn a_lost_or_malformed_send_receipt_gets_one_read_instead_of_another_write() {
         assert_eq!(read.method, "GET");
         assert_eq!(
             read.path,
-            "/api/bots/alpha/messages?request_id=abc&thread=notes"
+            "/api/bots/alpha/messages?request_id=abc&status=true&thread=notes"
         );
         respond(
             &mut stream,
@@ -632,6 +632,27 @@ fn a_lost_or_malformed_send_receipt_gets_one_read_instead_of_another_write() {
     });
     assert_eq!(send().unwrap(), "original");
     lost.join().unwrap();
+    let replies = scripted(
+        &owner,
+        vec![
+            (200, json!({})),
+            (
+                200,
+                json!({"request_id":"abc","task_id":"received","status":"queued","message":{"queue":true,"receiving":true}}),
+            ),
+        ],
+    );
+    let recovered = send().unwrap();
+    assert_eq!(recovered.task.unwrap()["status"], "queued");
+    assert_eq!(recovered.message.unwrap()["receiving"], true);
+    let requests = replies.join().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| r.method.as_str())
+            .collect::<Vec<_>>(),
+        ["POST", "GET"]
+    );
     for body in [
         Value::Null,
         json!({}),

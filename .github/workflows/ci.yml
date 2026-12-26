@@ -103,6 +103,7 @@ jobs:
           cargo build --locked --manifest-path server/Cargo.toml --bin genmubot
           python3 scripts/eval-runtime.py target/debug/genmubot --runs 1 --require-trace
           python3 scripts/test-provider-routing.py target/debug/genmubot
+          python3 scripts/test-workbench-load.py target/debug/genmubot
 
   client-rune-ubuntu:
     needs: checks

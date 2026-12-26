@@ -327,6 +327,7 @@ mod tests {
         });
         let mut api = Api::new(0, Arc::new(crate::Server::with_transport(backend)), Some(0));
         api.csrf = "test".into();
+        let _language = crate::i18n::lock_test_language();
         let message = crate::i18n::t_server("服务器版本较旧，请先升级服务器后再连接");
         let mut out = Vec::new();
         assert_eq!(

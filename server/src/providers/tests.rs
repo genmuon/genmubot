@@ -1846,6 +1846,24 @@ fn a_fresh_codex_lists_models_from_its_app_server_answer() {
     assert!(parse_codex(&codex_listed(&json!({"error":{}})), "").is_empty());
 }
 #[test]
+fn model_source_changes_only_with_the_effective_device_and_policy() {
+    use ModelSource::*;
+    for (company, shared, here, there) in [
+        (false, false, Local, Computer),
+        (false, true, Local, Computer),
+        (true, false, Company, Company),
+        (true, true, Company, Computer),
+    ] {
+        for remote in [false, true, false, true] {
+            assert_eq!(
+                ModelSource::resolve(company, shared, remote),
+                if remote { there } else { here }
+            );
+        }
+    }
+}
+
+#[test]
 fn a_local_key_login_never_becomes_a_machine_subscription() {
     for provider in ["claude", "codex"] {
         for signed_in in [None, Some(false), Some(true)] {
@@ -1903,6 +1921,37 @@ async fn a_codex_bot_uses_the_picture_tool_only_with_another_named_source() {
 }
 
 #[tokio::test]
+async fn a_machine_catalogue_and_launch_require_the_same_codex_store() {
+    let mut a = crate::solo_app();
+    a.catalog_override = Some(json!([{"id":"codex","installed":true,"enabled":true}]));
+    for store in [None, Some("file"), Some("keyring"), Some("auto")] {
+        let found = Found {
+            signed_in: Some(true),
+            subscription: Some(true),
+            machine_store: Some(store),
+            ..Default::default()
+        };
+        let ready = found.machine_subscription("codex").ready;
+        assert_eq!(ready, store.is_some());
+        assert!(keep(
+            &mut a.probes.heard.lock().unwrap(),
+            0,
+            &BTreeMap::from([("codex".into(), found)]),
+            Instant::now()
+        ));
+        let local = engines(&a, false).await;
+        let machine = engines(&a, true).await;
+        assert_eq!(local[0]["signed_in"], true);
+        assert!(local[0]["bots_unavailable"].is_null());
+        assert_eq!(machine[0]["signed_in"] == true, ready);
+        assert_eq!(machine[0]["bots_unavailable"].is_null(), ready);
+        assert!(machine[0].get("machine_store").is_none());
+    }
+    a.probes.forget_cli("codex");
+    assert!(!a.probes.heard.lock().unwrap().found.contains_key("codex"));
+}
+
+#[tokio::test]
 async fn a_listing_cannot_overrule_a_failed_turn_with_a_cached_account_or_models() {
     let mut a = crate::solo_app();
     a.catalog_override = Some(json!([
@@ -1916,6 +1965,7 @@ async fn a_listing_cannot_overrule_a_failed_turn_with_a_cached_account_or_models
             Found {
                 signed_in: Some(true),
                 subscription: Some(true),
+                machine_store: Some(Some("file")),
                 account: Some("fixture".into()),
                 models: vec![json!({"id":"fixture"})],
             },

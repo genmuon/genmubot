@@ -347,6 +347,9 @@ impl Chat {
         !room
             && self.cursor > 0
             && !self.body.is_null()
+            // An answer on another device or an expiry can change the card
+            // without producing a model frame.
+            && !self.body.list("actions").iter().any(|action| action["status"] == "pending")
             && self
                 .replying_task(bot, thread, room)
                 .is_some_and(|task| task["status"] == "running")
@@ -375,25 +378,26 @@ impl Chat {
         if *origin == SendOrigin::Widget {
             return false;
         }
-        let mut changed = false;
-        let has_user_entry = self.entries.iter().any(|entry| {
-            entry["task_id"].as_str() == Some(receipt.task_id.as_str())
-                && entry["kind"] == "user_message"
-        });
-        // The server does not write the chat entry until the engine claims the
-        // message. A receipt can arrive on either side of that poll.
-        if self
-            .body
-            .list("queued")
-            .iter()
-            .any(|row| row["task"] == receipt.task_id)
+        // A more recent snapshot wins, including its terminal state. Only look
+        // for the user's entry when the task is outside the current page.
+        if self.tasks.contains_key(&receipt.task_id)
+            || self.entries.iter().rev().any(|entry| {
+                entry["task_id"].as_str() == Some(receipt.task_id.as_str())
+                    && entry["kind"] == "user_message"
+            })
+            || self
+                .body
+                .list("queued")
+                .iter()
+                .any(|row| row["task"] == receipt.task_id)
         {
             return false;
         }
-        if origin.defers() || receipt.message.as_ref().is_some_and(|m| m["queue"] == true) {
-            if has_user_entry {
-                return false;
-            }
+        if receipt
+            .message
+            .as_ref()
+            .map_or_else(|| origin.defers(), |msg| msg["queue"] == true)
+        {
             let status = receipt
                 .task
                 .as_ref()
@@ -407,7 +411,14 @@ impl Chat {
                     "task":receipt.task_id, "text":text,
                     "has_attachments":!snapshot.attachment_ids.is_empty(),
                 });
-                if let SendOrigin::FollowUpComposer(parent) = origin {
+                if let Some(message) = &receipt.message {
+                    for key in ["held", "receiving", "follow_up", "request_id"] {
+                        if let Some(value) = message.get(key) {
+                            row[key] = value.clone();
+                        }
+                    }
+                } else if let SendOrigin::FollowUpComposer(parent) = origin {
+                    // Older servers returned only the task id on receipt recovery.
                     row["follow_up"] = json!(parent);
                 }
                 if let Some(queue) = self.body["queued"].as_array_mut() {
@@ -419,54 +430,54 @@ impl Chat {
                 return true;
             }
         }
-        if !has_user_entry {
-            let content = crate::composition::trim_js(&snapshot.original_text);
-            let created_at = receipt
+        let content = crate::composition::trim_js(&snapshot.original_text);
+        let created_at = receipt
+            .message
+            .as_ref()
+            .and_then(|m| m["created_at"].as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+        let mut entry = json!({
+            "provisional": true,
+            "id": Value::Null,
+            "task_id": receipt.task_id,
+            "kind": "user_message",
+            "content": content,
+            "created_at": created_at,
+            "origin": receipt
                 .message
                 .as_ref()
-                .and_then(|m| m["created_at"].as_str())
-                .map(str::to_owned)
-                .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
-            let mut entry = json!({
-                "provisional": true,
-                "id": Value::Null,
-                "task_id": receipt.task_id,
-                "kind": "user_message",
-                "content": content,
-                "created_at": created_at,
-                "origin": receipt
-                    .message
-                    .as_ref()
-                    .and_then(|m| m["origin"].as_str())
-                    .unwrap_or("user"),
-                "event": Value::Null,
-            });
-            if let Some(msg) = &receipt.message {
-                for field in ["continuation", "continuation_reason", "attachments"] {
-                    if !msg[field].is_null() {
-                        entry[field] = msg[field].clone();
-                    }
+                .and_then(|m| m["origin"].as_str())
+                .unwrap_or("user"),
+            "event": Value::Null,
+        });
+        if let Some(msg) = &receipt.message {
+            for field in [
+                "continuation",
+                "continuation_reason",
+                "attachments",
+                "follow_up_to",
+                "request_id",
+            ] {
+                if !msg[field].is_null() {
+                    entry[field] = msg[field].clone();
                 }
             }
-            if let Some(display) = &snapshot.display_content {
-                entry["display_content"] = json!(display);
-            }
-            if snapshot.mode.as_deref() == Some("plan") {
-                entry["mode"] = json!("plan");
-            }
-            if let Some(reply) = &snapshot.references.reply {
-                entry["reply"] = reply.value();
-            }
-            if let Some(mentions) = &snapshot.references.mentions {
-                entry["mentions"] = mentions.value();
-            }
-            if let SendOrigin::FollowUpComposer(parent) = origin {
-                entry["follow_up_to"] = json!(parent);
-            }
-            self.entries.push(entry);
-            changed = true;
         }
-        let mut task_obj = receipt.task.clone().or_else(|| {
+        if let Some(display) = &snapshot.display_content {
+            entry["display_content"] = json!(display);
+        }
+        if snapshot.mode.as_deref() == Some("plan") {
+            entry["mode"] = json!("plan");
+        }
+        if let Some(reply) = &snapshot.references.reply {
+            entry["reply"] = reply.value();
+        }
+        if let Some(mentions) = &snapshot.references.mentions {
+            entry["mentions"] = mentions.value();
+        }
+        self.entries.push(entry);
+        let task_obj = receipt.task.clone().or_else(|| {
             (!room).then(|| {
                 json!({
                     "id": receipt.task_id,
@@ -475,7 +486,7 @@ impl Chat {
                 })
             })
         });
-        if let Some(mut task) = task_obj.take()
+        if let Some(mut task) = task_obj
             && let Some(id) = task["id"].as_str().map(str::to_owned)
         {
             if room {
@@ -487,15 +498,11 @@ impl Chat {
                 conversation.thread.as_str()
             };
             task["thread"] = json!(thread);
-            if !self.tasks.contains_key(&id) {
-                self.task_order.push(id.clone());
-            }
-            if self.tasks.get(&id) != Some(&task) {
-                self.tasks.insert(id, task);
-                changed = true;
-            }
+            self.task_order.push(id.clone());
+            self.tasks.insert(id, task);
         }
-        changed
+        self.live_etag = None;
+        true
     }
 
     fn path(&self, bot: &str, thread: Option<&str>, before: bool) -> Option<String> {
@@ -1063,7 +1070,7 @@ fn send_message(api: &Api, request: HttpAction) -> Result<SendReceipt, String> {
     if api.is_current()
         && let Ok(receipt) = api.get_slow(
             &format!(
-                "{}?request_id={}&thread={}",
+                "{}?request_id={}&status=true&thread={}",
                 request.path,
                 encode(&key),
                 encode(&chat.thread)
@@ -1075,10 +1082,13 @@ fn send_message(api: &Api, request: HttpAction) -> Result<SendReceipt, String> {
             .as_str()
             .filter(|id| !id.trim().is_empty())
     {
+        let task = receipt
+            .str_nonempty("status")
+            .map(|status| json!({"id":id,"bot_id":chat.bot,"status":status}));
         return Ok(SendReceipt {
             task_id: id.to_owned(),
-            message: None,
-            task: None,
+            message: receipt.get("message").filter(|m| m.is_object()).cloned(),
+            task,
         });
     }
     Err(error)
@@ -6737,6 +6747,77 @@ mod etag_tests {
         assert_eq!(synced_send(&page, "two").unwrap(), "f");
         assert!(synced_send(&page, "three").is_none());
         assert!(synced_send(&page, "again").is_none());
+    }
+
+    #[test]
+    fn an_older_send_ack_never_reopens_a_finished_or_waiting_turn() {
+        let mut chat = Chat::default();
+        let snapshot = crate::composition::SendSnapshot::capture(
+            crate::composition::Scope::new(1, "alpha", None),
+            "one",
+            &[],
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        chat.merge(json!({"queued":[],"next_cursor":3,"entries":[{"id":3,"task_id":"t","kind":"user_message","content":"one"}],
+            "tasks":[{"id":"t","bot_id":"alpha","status":"completed"}]}),false).unwrap();
+        let receipt = SendReceipt {
+            task_id: "t".into(),
+            message: None,
+            task: Some(json!({"id":"t","bot_id":"alpha","status":"running"})),
+        };
+        assert!(!chat.hydrate_sent(
+            &snapshot.scope.conversation,
+            false,
+            &SendOrigin::Composer,
+            &snapshot,
+            &receipt
+        ));
+        assert_eq!(chat.tasks["t"]["status"], "completed");
+        chat.tasks.get_mut("t").unwrap()["status"] = "running".into();
+        chat.body["actions"] = json!([{"id":"q","task_id":"t","status":"pending"}]);
+        assert!(!chat.can_poll_delta_only("alpha", None, false));
+        chat.body["actions"][0]["status"] = "answered".into();
+        assert!(chat.can_poll_delta_only("alpha", None, false));
+    }
+
+    #[test]
+    fn a_recovered_queue_uses_the_server_target_and_flags() {
+        for flags in [
+            json!({"receiving":true}),
+            json!({"held":true}),
+            json!({"follow_up":"new"}),
+            json!({}),
+        ] {
+            let mut chat = Chat::default();
+            let snapshot = crate::composition::SendSnapshot::capture(
+                crate::composition::Scope::new(1, "alpha", None),
+                "one",
+                &[],
+                Default::default(),
+                Default::default(),
+            )
+            .unwrap();
+            let mut msg = flags.clone();
+            msg["queue"] = true.into();
+            let receipt = SendReceipt {
+                task_id: "q".into(),
+                message: Some(msg),
+                task: Some(json!({"id":"q","bot_id":"alpha","status":"queued"})),
+            };
+            assert!(chat.hydrate_sent(
+                &snapshot.scope.conversation,
+                false,
+                &SendOrigin::FollowUpComposer("old".into()),
+                &snapshot,
+                &receipt
+            ));
+            for name in ["held", "receiving", "follow_up"] {
+                assert_eq!(chat.body["queued"][0][name], flags[name], "{name}, {flags}");
+            }
+            assert!(chat.entries.is_empty());
+        }
     }
 
     #[test]

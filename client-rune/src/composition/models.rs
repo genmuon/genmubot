@@ -336,6 +336,12 @@ pub(super) fn cli_unavailable(cli: &Value) -> Option<&str> {
     }
 }
 
+/// The same check backs a Bot's menus, the default selection and the send gate.
+/// A remote subscription additionally needs explicit sign-in evidence.
+pub(crate) fn cli_ready(cli: &Value) -> bool {
+    runs(cli) && cli_unavailable(cli).is_none()
+}
+
 /// CLI groups retain their API order, followed by vendor groups in API order.
 /// The Bot's current CLI source can be shown while its status is unknown.
 pub fn groups(bot: &Value, providers: &[Value], vendors: &[Value]) -> Vec<Value> {

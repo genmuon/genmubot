@@ -16,7 +16,6 @@ pub(super) struct StreamSummary {
     /// A failure that says the key was turned away.
     pub(super) refused: bool,
     pub(super) login_issue: bool,
-    pub(super) forbidden: bool,
     /// The run's last word was a missing sign-in, not a retry it got over.
     pub(super) signed_out: bool,
     /// A transient upstream/network/overload failure eligible for auto-failover.
@@ -220,7 +219,10 @@ pub(crate) fn upstream_error_hit(text: &str) -> bool {
     if permanent_failure(text) {
         return false;
     }
-    let lower = text.to_ascii_lowercase();
+    upstream_marker(&text.to_ascii_lowercase())
+}
+
+pub(crate) fn upstream_marker(lower: &str) -> bool {
     const UPSTREAM_MARKERS: &[&str] = &[
         "server_error",
         "overloaded_error",
@@ -241,8 +243,24 @@ pub(crate) fn upstream_error_hit(text: &str) -> bool {
     UPSTREAM_MARKERS.iter().any(|m| lower.contains(m))
         || ["500", "502", "503", "504", "529"]
             .iter()
-            .any(|code| crate::has_http_status_indicator(&lower, code))
+            .any(|code| crate::has_http_status_indicator(lower, code))
 }
+/// A 404 for an endpoint or a 400 for a bad parameter says nothing about the model.
+pub(crate) fn model_rejection(lower: &str) -> Option<&'static str> {
+    if crate::has_http_status_indicator(lower, "403") || lower.contains("model access denied") {
+        Some(crate::turn_failure::MODEL_ACCESS_DENIED)
+    } else if lower.contains("model not found")
+        || lower.contains("model is not available")
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|word| matches!(word, "model_not_found" | "invalid_model"))
+    {
+        Some(crate::turn_failure::MODEL_GONE)
+    } else {
+        None
+    }
+}
+
 fn failure_detail(v: &Value) -> String {
     let mut parts = Vec::new();
     for key in ["result", "error", "errors", "message"] {
@@ -262,16 +280,17 @@ impl StreamSummary {
     /// Whether this failure is about signing in.
     fn observe_failure(&mut self, detail: &str) -> bool {
         self.limited |= limit_hit(detail);
-        let refused = key_refused(detail);
         let lower = detail.to_ascii_lowercase();
-        self.forbidden |= crate::has_http_status_indicator(&lower, "403");
-        let login_issue = lower.contains("not logged in")
-            || lower.contains("authentication failed or timed out")
-            || crate::has_http_status_indicator(&lower, "401");
+        let refused = key_refused(detail) || crate::has_http_status_indicator(&lower, "401");
+        let login_issue =
+            lower.contains("not logged in") || lower.contains("authentication failed or timed out");
         self.refused |= refused;
         self.login_issue |= login_issue;
         self.upstream_error |= upstream_error_hit(detail);
-        self.restriction = self.restriction.or_else(|| rejection(detail));
+        self.restriction = self
+            .restriction
+            .or_else(|| rejection(detail))
+            .or_else(|| model_rejection(&lower));
         refused || login_issue
     }
 

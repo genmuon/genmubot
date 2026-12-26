@@ -105,6 +105,9 @@ fn with_default_effort(mut row: Value, default: Option<&str>) -> Value {
 struct Found {
     signed_in: Option<bool>,
     subscription: Option<bool>,
+    /// Unchecked on a personal listing. A checked None is a failed config probe,
+    /// not a reason to drop an otherwise valid personal login.
+    machine_store: Option<Option<&'static str>>,
     account: Option<String>,
     models: Vec<Value>,
 }
@@ -322,11 +325,17 @@ async fn ask(a: &App, id: &str) -> Found {
         account,
         models,
         subscription: None,
+        machine_store: None,
     }
 }
 /// Reuse recent answers only while the last check is fresh.
 /// Called holding `round`. An intervening sign-in invalidates either kind of pass.
-async fn ask_all(a: &App, ids: &[String], refresh: bool) -> Option<BTreeMap<String, Found>> {
+async fn ask_all(
+    a: &App,
+    ids: &[String],
+    machine: bool,
+    refresh: bool,
+) -> Option<BTreeMap<String, Found>> {
     let (era, mut found, previous) = {
         let heard = a.probes.heard.lock().unwrap();
         if refresh || heard.at.is_none_or(|at| at.elapsed() >= RECHECK) {
@@ -342,6 +351,12 @@ async fn ask_all(a: &App, ids: &[String], refresh: bool) -> Option<BTreeMap<Stri
     )
     .await;
     found.extend(fresh);
+    if machine && needs_store(&found, ids) {
+        let store = machine_codex_store(a).await;
+        if let Some(login) = found.get_mut("codex") {
+            login.machine_store = Some(store);
+        }
+    }
     keep(
         &mut a.probes.heard.lock().unwrap(),
         era,
@@ -362,15 +377,25 @@ fn reuse(heard: &Heard, ids: &[String], now: Instant) -> Option<BTreeMap<String,
     (now.duration_since(heard.at?) < RECHECK && ids.iter().all(|id| heard.found.contains_key(id)))
         .then(|| heard.found.clone())
 }
+fn needs_store(found: &BTreeMap<String, Found>, ids: &[String]) -> bool {
+    ids.iter().any(|id| id == "codex")
+        && found.get("codex").is_some_and(|login| {
+            login.machine_store.is_none() && login.status("codex", true) == Some(true)
+        })
+}
+
 /// A remote page may be read only once after a node switch. Share a live
 /// check with other readers instead of returning the expired result to the first.
-async fn answers(a: &App, ids: &[String]) -> BTreeMap<String, Found> {
+async fn answers(a: &App, ids: &[String], machine: bool) -> BTreeMap<String, Found> {
     let p = &a.probes;
     if ids.iter().any(|id| id == "antigravity") {
         let modified = cli_setup::antigravity_login_times(a);
         p.heard.lock().unwrap().check_antigravity(modified);
     }
-    let fresh = || reuse(&p.heard.lock().unwrap(), ids, Instant::now());
+    let fresh = || {
+        reuse(&p.heard.lock().unwrap(), ids, Instant::now())
+            .filter(|found| !machine || !needs_store(found, ids))
+    };
     if let Some(found) = fresh() {
         return found;
     }
@@ -378,10 +403,10 @@ async fn answers(a: &App, ids: &[String]) -> BTreeMap<String, Found> {
     if let Some(found) = fresh() {
         return found;
     }
-    match ask_all(a, ids, false).await {
+    match ask_all(a, ids, machine, false).await {
         Some(found) => found,
         // Sign-in or installation finished while the first round was still asking.
-        None => ask_all(a, ids, true).await.unwrap_or_default(),
+        None => ask_all(a, ids, machine, true).await.unwrap_or_default(),
     }
 }
 /// Whether each CLI said it was signed in when last asked, without asking again.
@@ -1110,7 +1135,7 @@ async fn engines(a: &App, machine: bool) -> Value {
         .flatten()
         .filter_map(|provider| usable(a, provider))
         .collect();
-    let mut found = answers(a, &ids).await;
+    let mut found = answers(a, &ids, machine).await;
     for provider in providers.as_array_mut().into_iter().flatten() {
         let id = provider["id"].as_str().unwrap_or_default();
         let answer = found
@@ -1118,10 +1143,18 @@ async fn engines(a: &App, machine: bool) -> Value {
             .filter(|_| ids.iter().any(|usable| usable == id))
             .unwrap_or_default();
         let unconfirmed = provider["installed"] == true && a.probes.login_unconfirmed(id);
-        let signed_in = answer.status(id, machine);
         let uninstall_reason = (provider["installed"] == true)
             .then(|| cli_setup::uninstall_reason(a, id))
             .flatten();
+        let signed_in = if machine && runner::machine_provider(id) {
+            let subscription = answer.machine_subscription(id);
+            if let Some(reason) = subscription.reason {
+                provider["bots_unavailable"] = reason.into();
+            }
+            Some(subscription.ready)
+        } else {
+            answer.status(id, false)
+        };
         if let Some(reason) = uninstall_reason {
             provider["uninstall_reason"] = reason.into();
         }
@@ -1363,6 +1396,31 @@ pub async fn engines_here(
         "node_vendors": node.is_some(),
     })))
 }
+/// Who supplies the catalogue and resolves choices for the selected execution device.
+/// A managed personal workbench keeps the published catalogue on a remote computer.
+/// A shared workbench instead uses the selected computer's own subscriptions and keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelSource {
+    Local,
+    Computer,
+    Company,
+}
+
+impl ModelSource {
+    pub fn resolve(company_models: bool, shared: bool, remote: bool) -> Self {
+        match (company_models, shared, remote) {
+            (true, _, false) | (true, false, true) => Self::Company,
+            (_, _, true) => Self::Computer,
+            _ => Self::Local,
+        }
+    }
+
+    pub fn for_device(a: &App, remote: bool) -> Self {
+        let policy = a.hooks.policy();
+        Self::resolve(policy.company_models(a), policy.shared(a), remote)
+    }
+}
+
 /// Which computer a providers request is for: none is this one. A team's `?bot=` rides along.
 #[derive(Default, Deserialize)]
 pub struct On {
@@ -1400,8 +1458,7 @@ pub async fn list_for(a: &App, computer: String, owner: String, own_cli: bool) -
 
 async fn listed(a: &App, on: On, owner: Option<String>, own_cli: bool) -> ApiResult {
     // An administrator-run shared Bot is the only exception to the company catalogue.
-    if a.hooks.policy().company_models(a) && (on.computer.is_none() || !a.hooks.policy().shared(a))
-    {
+    if ModelSource::for_device(a, on.computer.is_some()) == ModelSource::Company {
         let catalogue = company_catalogue(a, &a.db.lock().unwrap())?;
         return Ok(Json(json!({
             "company":true, "providers":[], "vendors":catalogue.vendors,
@@ -2375,7 +2432,7 @@ pub async fn validate_for(
     choice: &bot_config::ModelChoice,
 ) -> Result<(), String> {
     let team_opencode = provider == "opencode" && a.hooks.policy().in_team(a);
-    let use_node = !a.hooks.policy().company_models(a) || a.hooks.policy().shared(a);
+    let use_node = ModelSource::for_device(a, true) == ModelSource::Computer;
     let on_node = (team_opencode || use_node)
         && a.hooks
             .execution()
@@ -2413,7 +2470,7 @@ pub async fn validate_choice(
     {
         return Err("Windows 上的 OpenCode 只用 DeepSeek V4.1 Flash Free".into());
     }
-    if a.hooks.policy().company_models(a) {
+    if ModelSource::for_device(a, false) == ModelSource::Company {
         return company_choice(a, &a.db.lock().unwrap(), provider, &mut choice.clone());
     }
     if provider == "gemini" && choice.vendor.is_none() {

@@ -760,24 +760,20 @@ fn leave_settings_page(s: &mut State, next_panel: Option<&str>) {
 }
 
 pub fn close(s: &mut State) {
+    if let Some(close) = s
+        .panel
+        .as_deref()
+        .and_then(super::card_window::get)
+        .and_then(|card| card.close)
+    {
+        return close(s);
+    }
     match s.panel.as_deref() {
         Some("emoji-picker") => return super::emoji_picker::close(s),
         Some("room") => return super::room::close(s),
         Some(super::repositories::PICKER) => return super::repositories::reset(s),
         Some("composer-model") => s.model_menu = Default::default(),
         Some("mail") => s.mail.hide(),
-        Some(super::mail::CARD) => return super::mail::close_card(s),
-        Some(super::space::CARD) => return super::space::close_card(s),
-        Some("content") => return super::content::close(s),
-        Some(super::connector_widget::pull::CARD) => {
-            return super::connector_widget::pull::close(s);
-        }
-        Some(super::connector_widget::notion::CARD) => {
-            return super::connector_widget::notion::close(s);
-        }
-        Some(super::connector_widget::calendar::CARD) => {
-            return super::connector_widget::calendar::close(s);
-        }
         Some("account" | "appearance") => s.with_hooks(|h, s| h.session().account_reset(s)),
         Some(OWNED_TEAMS_PAGE) => {
             s.with_hooks(|h, s| h.navigation().team_cards_put_away(s));
@@ -1830,6 +1826,14 @@ pub(in crate::view) const FORM_GAP: f32 = 4.5;
 
 /// The new-bot dialog: one card of fields, a link to start from local chats at its foot, and
 /// Cancel / Create on the footer shelf.
+pub(super) fn new_bot_title(s: &State) -> String {
+    tr(if team_bot(s) {
+        "新建团队 Bot"
+    } else {
+        "新建 Bot"
+    })
+}
+
 fn new_bot(s: &State, k: &Kit) -> El {
     let name = value(s, "new-bot-name", "");
     // Only an active import owns the draft. A different save still blocks submission.
@@ -2071,11 +2075,7 @@ fn new_bot(s: &State, k: &Kit) -> El {
         s,
         k,
         "new-bot-dialog",
-        &tr(if team {
-            "新建团队 Bot"
-        } else {
-            "新建 Bot"
-        }),
+        &new_bot_title(s),
         body,
         (!team && crate::capabilities::local_chat_import(s))
             .then(|| super::local_chats::picker_toggle(s, k))

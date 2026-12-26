@@ -677,11 +677,10 @@ pub(crate) const VENDOR_NOT_FOUND: &str = "找不到所选模型或接口地址�
 pub(crate) const CONTENT_FILTERED: &str = "回答被模型供应商的安全策略拦截，请调整提示词后重试";
 pub(crate) const NON_SSE_RESPONSE: &str =
     "模型供应商返回的不是流式接口数据，请检查供应商接口地址是否正确";
-const VENDOR_AUTH_DENIED: &str = "模型供应商拒绝了这次请求，可能是 API Key 失效，或不能用这个模型";
-/// How the server ended such a run before, in turns already saved.
-const VENDOR_AUTH_DENIED_BEFORE: &str =
-    "模型供应商拒绝了这次请求，到设置的模型供应商页检查 API Key 和模型";
-const CLI_AUTH_FAILED: &str = "这个模型还没有登录，或登录已经失效";
+use crate::turn_failure::{
+    KEY_REFUSED as VENDOR_AUTH_DENIED, NOT_SIGNED_IN as CLI_AUTH_FAILED,
+    OLD_KEY_REFUSED as VENDOR_AUTH_DENIED_BEFORE, TurnFailure,
+};
 
 // Priority causes outrank any HTTP status code (e.g. Anthropic reports credit balance as 400).
 const PRIORITY_CAUSES: &[(&[&str], &str)] = &[
@@ -862,7 +861,7 @@ fn plain_cause(text: &str, vendor: bool, http_status: Option<u16>) -> String {
         !word(lower[..at].chars().last()) && !word(lower[at + 3..].chars().next())
     });
     let cause = if !vendor && http_status == Some(403) {
-        "模型供应商拒绝了访问，请确认账号有权使用这个模型，或切换模型"
+        crate::turn_failure::MODEL_ACCESS_DENIED
     } else if matches!(http_status, Some(401 | 403))
         || (!vendor && lower.contains("authentication failed or timed out"))
         || any(AUTH_NEEDLES)
@@ -1060,6 +1059,7 @@ pub struct FallbackNotice {
 }
 
 pub struct Ending {
+    pub(crate) failure_code: Option<TurnFailure>,
     /// Details of the last automatic fallback during this turn, if any.
     pub fallback: Option<FallbackNotice>,
     pub reasons: Vec<String>,
@@ -1098,7 +1098,9 @@ pub fn ending(records: &[&Value]) -> Option<Ending> {
     // Only the server says a run failed, in the `failed` event it ends on. A tool call that
     // failed, a reconnect or a retry is a step of a run that carries on; once the run has
     // failed, those steps say why.
-    let ended_failed = after.iter().any(|entry| kind(entry) == "failed");
+    let terminal = after.iter().rfind(|entry| kind(entry) == "failed");
+    let ended_failed = terminal.is_some();
+    let failure_code = terminal.and_then(|entry| TurnFailure::read(&entry["event"]["data"]));
     let interrupted = !ended_failed && after.iter().any(|entry| kind(entry) == "interrupted");
     // A run stopped while still queued never started: all it has is its `queued` event and what
     // Stop wrote, which marks every run it halts `delegation_stopped`, queued ones included. Any
@@ -1167,9 +1169,15 @@ pub fn ending(records: &[&Value]) -> Option<Ending> {
         reasons.retain(|reason| reason != &generic);
     }
     // A CLI may emit a generic authentication_failed before the actual denial.
-    if !vendor && http_status == Some(403) {
+    if http_status == Some(403) && (!vendor || failure_code == Some(TurnFailure::ModelUnavailable))
+    {
         let login = t(CLI_AUTH_FAILED, &[]);
-        reasons.retain(|reason| reason != &login);
+        let key = t(VENDOR_AUTH_DENIED, &[]);
+        reasons.retain(|reason| reason != &login && reason != &key);
+        let denied = t(crate::turn_failure::MODEL_ACCESS_DENIED, &[]);
+        if !reasons.contains(&denied) {
+            reasons.push(denied);
+        }
     }
     if ended_failed
         && !reasons.iter().any(|reason| !reason.is_empty())
@@ -1189,6 +1197,7 @@ pub fn ending(records: &[&Value]) -> Option<Ending> {
         detail.push(format!("HTTP {status}"));
     }
     (!reasons.is_empty() || fallback.is_some() || interrupted || stopped || cut).then_some(Ending {
+        failure_code,
         fallback,
         reasons,
         detail,
