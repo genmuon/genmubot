@@ -1615,6 +1615,7 @@ fn storage<H: Host>(h: &H, k: &Kit, width: f32) -> El {
                             text(tr(name))
                                 .font(font(k, 13.0, 400.0))
                                 .color(k.c.text_base)
+                                .wrap_anywhere()
                                 .grow(1.0)
                                 .min_w(0.0),
                         )

@@ -4430,6 +4430,41 @@ mod localization_tests {
 
     #[test]
     #[ignore = "changes the process language; run localization_tests serially"]
+    fn narrow_storage_and_approval_labels_never_run_into_the_value() {
+        let _guard = LanguageGuard;
+        for (lang, root, setup) in [
+            ("de", "usage-storage-chats", usage_storage as fn(&mut State)),
+            ("fr", "approval-payload", bot_list),
+        ] {
+            genmubot_client_core::i18n::set_language(lang);
+            let mut s = State {
+                language: lang.into(),
+                ..State::default()
+            };
+            setup(&mut s);
+            let mut rt = Runtime::new(s, window, (320.0, 800.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let mut labels = 0;
+            for el in rt.elements() {
+                if el.path.contains(root)
+                    && let Some([width, _]) = el.text_size
+                {
+                    assert!(
+                        el.wrap || width <= el.rect[2] + 1.0,
+                        "{lang} {root} {:?}",
+                        el.text
+                    );
+                    labels += 1;
+                }
+            }
+            assert!(labels > 0, "{lang} {root}");
+        }
+    }
+
+    #[test]
+    #[ignore = "changes the process language; run localization_tests serially"]
     fn desktop_navigation_fits_translated_settings_and_bot_labels() {
         let _guard = LanguageGuard;
         for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
