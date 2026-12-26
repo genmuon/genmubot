@@ -1863,6 +1863,31 @@ fn seed_run_prices(usage: &Usage) {
 }
 
 #[test]
+fn a_broken_output_does_not_hide_other_runs_or_block_an_upgrade() {
+    let c = Connection::open_in_memory().unwrap();
+    crate::init_db(&c).unwrap();
+    c.execute_batch(
+        r#"INSERT INTO bots(id,name,provider,project) VALUES('b','Bot','claude','.');
+           INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','q','completed','k');
+           INSERT INTO events(task_id,kind,data) VALUES
+             ('t','running','{"provider":"claude"}'),
+             ('t','output','{"type":"result","usage":{"output_tokens":5}}'),
+             ('t','output','{"type":"result","usage":'),
+             ('t','output','{"type":"result","\u0075sage":{"output_tokens":9}}');"#,
+    ).unwrap();
+    let check = || {
+        let (runs, _) = workbench_run_rows(&c, 0, None, RunFilter::All, None).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs.iter().map(|row| row.4.output).sum::<i64>(), 14);
+    };
+    check();
+    c.execute_batch("DROP INDEX events_kind_created; PRAGMA user_version=17;")
+        .unwrap();
+    crate::schema::upgrade(&c, |_| Ok(())).unwrap();
+    check();
+}
+
+#[test]
 fn run_spend_counts_every_token_and_only_paid_dollars() {
     let (_dir, usage) = fixture();
     seed_run_prices(&usage);

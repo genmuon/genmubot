@@ -1325,9 +1325,9 @@ fn workbench_run_rows(
          WHERE r.kind='output'
            AND r.created_at>=coalesce(strftime('%Y-%m-%dT%H:%M:%fZ',?1/1000.0,'unixepoch'),'~')
            AND r.created_at<coalesce(strftime('%Y-%m-%dT%H:%M:%fZ',?2/1000.0,'unixepoch'),'~')
-           AND (instr(r.data,'usage')>0 OR instr(r.data,'\\u')>0)
-           AND json_extract(r.data,'$.type') IN ('result','turn.completed')
-           AND json_type(r.data,'$.usage')='object'",
+           AND CASE WHEN r.kind='output' AND json_valid(r.data,2)
+                    THEN json_type(r.data,'$.usage') END='object'
+           AND json_extract(r.data,'$.type') IN ('result','turn.completed')",
     ))?;
     let mut rows = query.query([Some(start.max(0)), before])?;
     let mut runs = Vec::new();

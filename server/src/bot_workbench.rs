@@ -73,8 +73,9 @@ const DELTAS: &str = "SELECT json_group_array(e.id) FROM json_each(?1) batch
      WHERE t.status='completed' AND e.id>coalesce((
          SELECT max(id) FROM events INDEXED BY events_run_start
          WHERE task_id=t.id AND kind='fallback'
-     ),0) AND e.kind='output' AND json_extract(e.data,'$.type')='stream_event'
-       AND json_extract(e.data,'$.event.type') IS NOT 'message_start'";
+     ),0) AND e.kind='output' AND CASE WHEN json_valid(e.data,2) THEN
+       json_extract(e.data,'$.type')='stream_event'
+       AND json_extract(e.data,'$.event.type') IS NOT 'message_start' END";
 
 fn trim_batch(c: &Connection, runs: &[impl serde::Serialize]) -> rusqlite::Result<usize> {
     let tx = c.unchecked_transaction()?;

@@ -2531,7 +2531,8 @@ fn a_startup_sweep_can_resume_after_a_later_batch_rolls_back() {
         event(&c, &id, "output", json!({"type":"stream_event"})).unwrap();
     }
     c.execute_batch(
-        "CREATE TRIGGER fail_late BEFORE DELETE ON events WHEN OLD.task_id='run-32'
+        "INSERT INTO events(task_id,kind,data) VALUES ('run-0','output','broken');
+         CREATE TRIGGER fail_late BEFORE DELETE ON events WHEN OLD.task_id='run-32'
          BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
     )
     .unwrap();
@@ -2557,6 +2558,15 @@ fn a_startup_sweep_can_resume_after_a_later_batch_rolls_back() {
         .store(false, std::sync::atomic::Ordering::SeqCst);
     sweep_deltas(&a).unwrap();
     assert_eq!(pending(), 0);
+    let broken: i64 = a
+        .db()
+        .query_row(
+            "SELECT count(*) FROM events WHERE data='broken'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(broken, 1);
 }
 
 #[test]

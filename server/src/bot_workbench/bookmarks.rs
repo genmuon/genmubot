@@ -254,7 +254,9 @@ pub async fn recent_cards(
          CROSS JOIN bot_chat_entries ce ON ce.event_id=e.id
          JOIN bot_messages bm ON bm.task_id=ce.task_id
          LEFT JOIN thread_tasks tt ON tt.task_id=ce.task_id
-         WHERE e.kind='output' AND instr(e.data,'genmubot-card')>0 AND ce.bot_id=?1
+         WHERE e.kind='output'
+           AND CASE WHEN json_valid(e.data,2) THEN json_extract(e.data,'$.type') END IS NOT 'stream_event'
+           AND instr(e.data,'genmubot-card')>0 AND ce.bot_id=?1
            AND bm.origin NOT IN ('setup','compact','notice')
          ORDER BY e.id DESC",
         threads::entry_tab("tt.thread_id", "ce.bot_id")
