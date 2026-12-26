@@ -285,7 +285,7 @@ fn number(value: f64, code: &str) -> Option<String> {
     Some(out)
 }
 
-/// Days since 1899-12-30 (Excel's day 0, with its 1900 leap-year slip) as a calendar date.
+/// A serial as the date and time Excel shows: its 1900 begins with a day 0 and has a 29 February.
 pub fn civil(serial: f64) -> (i64, u32, u32, u32, u32, u32) {
     let mut days = serial.floor() as i64;
     let mut seconds = ((serial - serial.floor()) * 86400.0).round() as i64;
@@ -293,8 +293,9 @@ pub fn civil(serial: f64) -> (i64, u32, u32, u32, u32, u32) {
         days += 1;
         seconds -= 86400;
     }
-    // From 1970-01-01, then Howard Hinnant's days-to-civil.
-    let z = days - 25569 + 719468;
+    // From 1970-01-01, then Howard Hinnant's days-to-civil. The days before that 29 February are
+    // one off the calendar's.
+    let z = days + i64::from(days < 60) - 25569 + 719468;
     let era = z.div_euclid(146097);
     let doe = z - era * 146097;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
@@ -303,6 +304,11 @@ pub fn civil(serial: f64) -> (i64, u32, u32, u32, u32, u32) {
     let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     let year = yoe + era * 400 + i64::from(month <= 2);
+    let (year, month, day) = match days {
+        0 => (1900, 1, 0),
+        60 => (1900, 2, 29),
+        _ => (year, month, day),
+    };
     (
         year,
         month,
@@ -353,14 +359,15 @@ pub fn typed(value: &str) -> Option<f64> {
         let year: i64 = parts.next()?.parse().ok()?;
         let month: u32 = parts.next()?.parse().ok()?;
         let day: u32 = parts.next()?.parse().ok()?;
-        if parts.next().is_some()
-            || !(1900..=9999).contains(&year)
-            || !(1..=12).contains(&month)
-            || !(1..=31).contains(&day)
-        {
+        if parts.next().is_some() || !(1900..=9999).contains(&year) {
             return None;
         }
         serial = self::serial(year, month, day);
+        // 31 June would count on into July.
+        let (y, m, d, ..) = civil(serial);
+        if (y, m, d) != (year, month, day) {
+            return None;
+        }
     }
     if let Some(clock) = clock {
         let mut parts = clock.split(':');
@@ -383,7 +390,8 @@ pub fn serial(year: i64, month: u32, day: u32) -> f64 {
     let mp = (i64::from(month) + 9) % 12;
     let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    (era * 146097 + doe - 719468 + 25569) as f64
+    let days = era * 146097 + doe - 719468 + 25569;
+    (days - i64::from((year, month) < (1900, 3))) as f64
 }
 
 const MONTHS: [&str; 12] = [
@@ -668,6 +676,14 @@ mod tests {
             // A unit in brackets, as words, is no count.
             (5.0, "0.00\" [m]\"", "5.00 [m]"),
             (5.0, "0.0\\ \\[m]", "5.0 [m]"),
+            // Excel's 1900 begins with a day 0 and has a 29 February.
+            (0.75, "d h:mm", "0 18:00"),
+            (1.5, "d\"天\"h\"小时\"", "1天12小时"),
+            (2.25, "d h:mm", "2 6:00"),
+            (0.999_999_9, "d h:mm", "1 0:00"),
+            (59.0, "yyyy/m/d", "1900/2/28"),
+            (60.0, "yyyy/m/d", "1900/2/29"),
+            (61.0, "yyyy/m/d", "1900/3/1"),
         ] {
             assert_eq!(show(value, code), shown, "{code}");
         }
@@ -682,12 +698,30 @@ mod tests {
                 "yyyy/m/d h:mm:ss",
                 "2023/3/15 0:00:30",
             ),
+            (1.5, "[h]:mm", "1900/1/1 12:00"),
+            (0.0, "yyyy/m/d", "1900/1/0"),
+            (59.0, "yyyy/m/d", "1900/2/28"),
+            (60.0, "yyyy/m/d", "1900/2/29"),
+            (61.0, "yyyy/m/d", "1900/3/1"),
         ] {
             assert_eq!(editable(value, code), shown);
             assert!((typed(shown).unwrap() - value).abs() < 1e-9, "{shown}");
         }
         assert_eq!(typed("2023年3月16日"), Some(45001.0));
         assert_eq!(typed("2023-3-16 25:00"), None);
+        assert_eq!(typed("2024/2/29"), Some(45351.0));
+        // No such day: words, as in Excel.
+        for day in [
+            "2023/2/29",
+            "2023/2/30",
+            "2023/6/31",
+            "2023/1/32",
+            "2023/1/0",
+            "2023/13/1",
+            "2023/0/1",
+        ] {
+            assert_eq!(typed(day), None, "{day}");
+        }
         assert!(is_date("yyyy/m/d"));
         assert!(is_date("[$-411]ge.m.d"));
         assert!(!is_date("#,##0"));
