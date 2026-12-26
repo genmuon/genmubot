@@ -425,6 +425,7 @@ pub(super) fn rooms(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
     let can_create = super::room::can_create(s);
     let key = island_dock::key_size(s, COLLAB);
     let header = island_dock::header("rooms-header")
+        .pl(TITLE_START)
         .child(
             text(tr("协作列表"))
                 .role("heading")
@@ -626,8 +627,19 @@ pub(super) fn rooms(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
 
 /// Where a heading's chevron ends: over the marks of the rows under it (`list_row::pressable`).
 const HEADING_END: f32 = 8.0;
-/// Where a heading's words start: under the panel's title, which stands 12pt in.
-const HEADING_START: f32 = 4.0;
+/// Where a heading's words start: over the avatars of the rows under it.
+const HEADING_START: f32 = 8.0;
+/// Where the panel's title starts: on the line of the headings and the avatars, the list's 8pt
+/// and a row's 8pt in.
+const TITLE_START: f32 = 16.0;
+/// As wide as a count of one figure: the column the mark that ends a row stands in.
+const MARK: f32 = 22.0;
+
+/// The mark that ends a row, centred in the column every row shares: a dot, a count and a
+/// heading's chevron stand on one line down the list. A longer count grows to the left.
+fn mark(mark: El) -> El {
+    row().min_w(MARK).center().child(mark)
+}
 
 #[derive(Clone)]
 enum Contact {
@@ -653,6 +665,9 @@ enum Contact {
     },
 }
 
+/// The tray's words stand on the line of the headings and avatars around it, and its chevron
+/// and keys end where the rows' marks do.
+const TRAY_PAD: f32 = 8.0;
 /// The group key for the collapsible inbox in the Bot list.
 const WAITING_TRAY_GROUP: &str = "waiting-approvals-tray";
 const ROOMS_WAITING_TRAY_GROUP: &str = "rooms-waiting-approvals-tray";
@@ -926,6 +941,7 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
     let key_size = island_dock::key_size(s, BOT);
     s.motion.mark_mounted_anchor("new-bot");
     let head = island_dock::header("bot-panel-header")
+        .pl(TITLE_START)
         .child(
             row()
                 .grow(1.0)
@@ -1204,7 +1220,7 @@ fn contact_row(
                     approval_badge(*approvals, k)
                         .map(|badge| badge.key(format!("group-approvals-{id}"))),
                 )
-                .child(super::disclosure_chevron(k, open));
+                .child(mark(super::disclosure_chevron(k, open)));
             let heading = if id == TEAM_GROUP {
                 row()
                     .w_full()
@@ -1402,7 +1418,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
         .focusable(true)
         .w_full()
         .min_h(32.0)
-        .px(10.0)
+        .px(TRAY_PAD)
         .gap(6.0)
         .center_y()
         .hover(crate::theme::hover_fill(k))
@@ -1415,7 +1431,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
                 .max_lines(1)
                 .grow(1.0),
         )
-        .child(super::disclosure_chevron(k, open))
+        .child(mark(super::disclosure_chevron(k, open)))
         .on_press(move |s: &mut State| {
             if !s.folded_groups.remove(group_key) {
                 s.folded_groups.insert(group_key.into());
@@ -1480,7 +1496,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
                     .focusable(true)
                     .w_full()
                     .min_h(28.0)
-                    .px(10.0)
+                    .px(TRAY_PAD)
                     .py(6.0)
                     .gap(2.0)
                     .child(
@@ -1542,7 +1558,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
                 col()
                     .key("waiting-batch-confirm-bar")
                     .w_full()
-                    .px(10.0)
+                    .px(TRAY_PAD)
                     .py(8.0)
                     .gap(6.0)
                     .child(
@@ -1623,7 +1639,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
             let mut actions_row = row()
                 .key("waiting-batch-actions")
                 .w_full()
-                .px(10.0)
+                .px(TRAY_PAD)
                 .py(8.0)
                 .gap(6.0)
                 .flex_wrap()
@@ -2244,8 +2260,10 @@ fn bot_row(s: &State, bot: &Value, k: &Kit, draggable: bool, corner: f32) -> El 
         )
         .on_press(move |s: &mut State, tx: &mut rune::Tx| press_row(s, tx, &id))
         .on_secondary_press(move |s: &mut State, p, _| row_menu(s, &menu_id, p))
-        .children(unread_dot(bot["unread"] == true, k))
-        .children(pending_badge(bot, k));
+        .children(marks(
+            unread_dot(bot["unread"] == true, k),
+            pending_badge(bot, k),
+        ));
     let line = if selected {
         line.paint_order(-1)
             .hover(rune::Color::TRANSPARENT)
@@ -2305,7 +2323,7 @@ fn hidden_group_row(s: &State, count: usize, rooms: bool, k: &Kit) -> El {
                 .color(k.c.text_muted)
                 .grow(1.0),
         )
-        .child(super::disclosure_chevron(k, open))
+        .child(mark(super::disclosure_chevron(k, open)))
 }
 
 fn hidden_row(s: &State, bot: &Value, k: &Kit) -> El {
@@ -2367,6 +2385,16 @@ fn hidden_row(s: &State, bot: &Value, k: &Kit) -> El {
                 }),
         )
         .child(restore_btn)
+}
+
+/// What ends a Bot's row: its count in the marks' column, with the dot before it, or the dot
+/// alone in that column.
+fn marks(dot: Option<El>, count: Option<El>) -> impl Iterator<Item = El> {
+    let (dot, count) = match count {
+        Some(count) => (dot, Some(mark(count))),
+        None => (None, dot.map(mark)),
+    };
+    dot.into_iter().chain(count)
 }
 
 fn unread_dot(unread: bool, k: &Kit) -> Option<El> {

@@ -370,11 +370,11 @@ pub(super) fn context_ring(share: f32, ink: rune::Color, k: &Kit) -> El {
         .border(LINE, k.c.text_base.alpha(0.12));
     let mut shape = rune::Shape::new();
     if share > 0.0 {
-        let turn = share.min(1.0) * TAU;
+        let (from, to) = crate::view::parts::capped_arc(0.0, share.min(1.0) * TAU, LINE, r);
         let steps = (share.min(1.0) * 48.0).ceil().max(2.0) as usize;
         let arc: Vec<[f32; 2]> = (0..=steps)
             .map(|i| {
-                let a = turn * i as f32 / steps as f32 - FRAC_PI_2;
+                let a = from + (to - from) * i as f32 / steps as f32 - FRAC_PI_2;
                 [c + r * a.cos(), c + r * a.sin()]
             })
             .collect();
