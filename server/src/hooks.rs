@@ -1997,10 +1997,6 @@ pub trait ExecutionHooks: Send + Sync {
         Ok(Vec::new())
     }
 
-    fn vault_tokens(&self, keys: &BTreeMap<String, String>) -> Vec<String> {
-        crate::vault::vault_tokens(keys.values().map(String::as_str))
-    }
-
     #[cfg(unix)]
     fn stop_run<'a>(&'a self, _run: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(async {})
