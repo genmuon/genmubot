@@ -278,6 +278,14 @@ pub async fn patch(State(a): State<App>, Json(changes): Json<Value>) -> ApiResul
     let mut preferences = stored(&transaction)?;
     let prev_developer = preferences.get("developerMode").cloned();
     let mut changes = changes.as_object().unwrap().clone();
+    // Kept by the name that every release reads, since an older primary may take over this data.
+    // Under it 72 means the room of the former bar, so that gap is kept a hair smaller.
+    if let Some(panel) = changes.get_mut("dockPanel").and_then(Value::as_object_mut) {
+        if let Some(gap) = panel.remove("bottomGap") {
+            let gap = if gap == 72.0 { json!(71.99) } else { gap };
+            panel.insert("bottom".into(), gap);
+        }
+    }
     let touched_dev = changes.contains_key("developerMode");
     if let Some(language) = changes.remove("language") {
         settings::set_language(&transaction, language.as_str().unwrap())?;
@@ -505,10 +513,17 @@ mod tests {
         ])));
     }
 
-    #[test]
-    fn a_docked_panel_gives_the_gap_below_it_once_by_either_name() {
-        for gap in ["bottom", "bottomGap"] {
-            validate(&json!({"dockPanel":{"left":10,"right":286,"top":10,gap:72}})).unwrap();
+    #[tokio::test]
+    async fn a_docked_panel_gives_the_gap_below_it_once_by_either_name() {
+        let panel = |name: &str, gap: f64| json!({"left":10,"right":286,"top":10,name:gap});
+        for (name, gap, kept) in [
+            ("bottom", 72.0, 72.0),
+            ("bottomGap", 40.0, 40.0),
+            ("bottomGap", 72.0, 71.99),
+        ] {
+            let sent = json!({"dockPanel":panel(name, gap)});
+            let reply = patch(State(fixture()), Json(sent)).await.unwrap().0;
+            assert_eq!(reply["preferences"]["dockPanel"], panel("bottom", kept));
         }
         for panel in [
             json!({"left":10,"right":286,"top":10}),
