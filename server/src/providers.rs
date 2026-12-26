@@ -113,6 +113,10 @@ struct Found {
     models: Vec<Value>,
 }
 impl Found {
+    fn needs_store(&self, id: &str) -> bool {
+        id == "codex" && self.machine_store.is_none() && self.status(id, true) == Some(true)
+    }
+
     fn status(&self, id: &str, machine: bool) -> Option<bool> {
         if machine && matches!(id, "codex" | "claude") {
             Some(self.signed_in == Some(true) && self.subscription == Some(true))
@@ -335,7 +339,7 @@ async fn ask_all(
     machine: bool,
     refresh: bool,
 ) -> Option<BTreeMap<String, Found>> {
-    let (era, mut found) = {
+    let (era, mut cached) = {
         let heard = a.probes.heard.lock().unwrap();
         let ready = if refresh {
             BTreeMap::new()
@@ -344,34 +348,31 @@ async fn ask_all(
         };
         (heard.era, ready)
     };
-    let fresh =
-        futures_util::future::join_all(ids.iter().filter(|id| !found.contains_key(*id)).map(
-            |id| async move {
-                let answer = ask(a, id).await;
-                let mut heard = a.probes.heard.lock().unwrap();
-                if heard.era == era {
-                    // Publish this row now. The complete round gets its own freshness
-                    // window on completion so waiters never restart a slow round.
-                    heard.found.insert(
-                        id.clone(),
-                        Found {
-                            checked: Some(Instant::now()),
-                            ..answer.clone()
-                        },
-                    );
-                    a.probes.row_ready.notify_waiters();
-                }
-                (id.clone(), answer)
-            },
-        ))
-        .await;
-    found.extend(fresh);
-    if machine && needs_store(&found, ids) {
-        let store = machine_codex_store(a).await;
-        if let Some(login) = found.get_mut("codex") {
-            login.machine_store = Some(store);
+    let rows = futures_util::future::join_all(ids.iter().map(|id| {
+        let known = cached.remove(id);
+        async move {
+            let mut answer = match known {
+                Some(row) if !machine || !row.needs_store(id) => return (id.clone(), row),
+                Some(row) => row,
+                None => ask(a, id).await,
+            };
+            // Resolve Codex on its own schedule, including a personal login reused
+            // by the owner's remote page. Never expose an unchecked subscription.
+            if machine && answer.needs_store(id) {
+                answer.machine_store = Some(machine_codex_store(a).await);
+            }
+            let mut heard = a.probes.heard.lock().unwrap();
+            if heard.era == era {
+                let mut row = answer.clone();
+                row.checked.get_or_insert_with(Instant::now);
+                heard.found.insert(id.clone(), row);
+                a.probes.row_ready.notify_waiters();
+            }
+            (id.clone(), answer)
         }
-    }
+    }))
+    .await;
+    let found = rows.into_iter().collect();
     keep(
         &mut a.probes.heard.lock().unwrap(),
         era,
@@ -399,17 +400,6 @@ fn recent(heard: &Heard, ids: &[String], now: Instant) -> BTreeMap<String, Found
         })
         .collect()
 }
-fn reuse(heard: &Heard, ids: &[String], now: Instant) -> Option<BTreeMap<String, Found>> {
-    let found = recent(heard, ids, now);
-    (found.len() == ids.len()).then_some(found)
-}
-fn needs_store(found: &BTreeMap<String, Found>, ids: &[String]) -> bool {
-    ids.iter().any(|id| id == "codex")
-        && found.get("codex").is_some_and(|login| {
-            login.machine_store.is_none() && login.status("codex", true) == Some(true)
-        })
-}
-
 /// A remote page may be read only once after a node switch. Share a live
 /// check with other readers instead of returning the expired result to the first.
 async fn answers(
@@ -423,9 +413,16 @@ async fn answers(
         let modified = cli_setup::antigravity_login_times(a);
         p.heard.lock().unwrap().check_antigravity(modified);
     }
+    let ready = || {
+        let mut rows = recent(&p.heard.lock().unwrap(), ids, Instant::now());
+        if machine {
+            rows.retain(|id, row| !row.needs_store(id));
+        }
+        rows
+    };
     let fresh = || {
-        reuse(&p.heard.lock().unwrap(), ids, Instant::now())
-            .filter(|found| !machine || !needs_store(found, ids))
+        let rows = ready();
+        (rows.len() == ids.len()).then_some(rows)
     };
     if let Some(found) = fresh() {
         return found;
@@ -441,13 +438,6 @@ async fn answers(
                 probe_round(&a, &ids, machine).await;
             });
         }
-        let ready = || {
-            let mut ready = recent(&p.heard.lock().unwrap(), ids, Instant::now());
-            if machine && needs_store(&ready, ids) {
-                ready.remove("codex");
-            }
-            ready
-        };
         if previous == 0 {
             // Coalesce fast answers on first paint. Follow-ups wait for progress
             // or for this round to finish, without a timer or a new CLI process.

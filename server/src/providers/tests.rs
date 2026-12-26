@@ -1922,6 +1922,30 @@ async fn a_codex_bot_uses_the_picture_tool_only_with_another_named_source() {
 }
 
 #[tokio::test]
+async fn a_remote_codex_check_does_not_queue_behind_another_cli() {
+    let a = crate::solo_app();
+    let ids = ["antigravity".to_owned(), "codex".to_owned()];
+    // The personal page has already checked login. Only the remote view needs the store.
+    a.probes.heard.lock().unwrap().found.insert(
+        "codex".into(),
+        Found {
+            checked: Some(Instant::now()),
+            signed_in: Some(true),
+            subscription: Some(true),
+            ..Default::default()
+        },
+    );
+    // Hold both probes so neither can launch a real CLI. A single poll should enqueue
+    // both, even while Antigravity is blocked.
+    let _other = a.probes.antigravity.lock().await;
+    let store = a.probes.codex.lock().await;
+    let mut round = std::pin::pin!(ask_all(&a, &ids, true, false));
+    assert!(futures_util::poll!(round.as_mut()).is_pending());
+    drop(store);
+    assert!(a.probes.codex.try_lock().is_err());
+}
+
+#[tokio::test]
 async fn a_machine_catalogue_and_launch_require_the_same_codex_store() {
     let mut a = crate::solo_app();
     a.catalog_override = Some(json!([{"id":"codex","installed":true,"enabled":true}]));
@@ -2091,7 +2115,7 @@ fn the_page_shows_the_last_answers_and_asks_again_only_when_due() {
     };
     let ids = vec!["claude".to_owned(), "codex".to_owned()];
     // Nothing heard yet: the first listing waits for the CLIs.
-    assert!(reuse(&heard, &ids, start).is_none());
+    assert!(recent(&heard, &ids, start).is_empty());
     let answers = BTreeMap::from([
         (
             "claude".to_owned(),
@@ -2109,11 +2133,12 @@ fn the_page_shows_the_last_answers_and_asks_again_only_when_due() {
         ),
     ]);
     assert!(keep(&mut heard, 3, &answers, start));
-    let found = reuse(&heard, &ids, start + RECHECK / 2).unwrap();
+    let found = recent(&heard, &ids, start + RECHECK / 2);
+    assert_eq!(found.len(), ids.len());
     assert_eq!(found["claude"].signed_in, Some(true));
-    assert!(reuse(&heard, &ids, start + RECHECK).is_none());
+    assert!(recent(&heard, &ids, start + RECHECK).is_empty());
     // A CLI that can answer now and was never asked is asked, not shown as nothing.
-    assert!(reuse(&heard, &["cursor".to_owned()], start).is_none());
+    assert!(recent(&heard, &["cursor".to_owned()], start).is_empty());
     // Answers asked for before a sign-in moved the era on are dropped.
     heard.era = 4;
     let stale = BTreeMap::from([(
