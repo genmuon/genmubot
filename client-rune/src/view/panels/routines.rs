@@ -1889,7 +1889,7 @@ mod tests {
                 "{expected}"
             );
         }
-        assert_eq!(expanded_paths(&s, true), [daily.clone()]);
+        assert_eq!(expanded_paths(&s, true), std::slice::from_ref(&daily));
         s.routines.filter = Filter::Paused;
         assert!(expanded_paths(&s, true).is_empty());
         s.routines.filter = Filter::All;
