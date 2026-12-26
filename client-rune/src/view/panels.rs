@@ -214,7 +214,16 @@ pub(in crate::view) fn inset_list(k: &Kit, rows: Vec<El>) -> El {
 
 /// A heading and its optional action share the surface and dividers of the rows they name.
 pub fn section(k: &Kit, title: &str, action: Option<El>, rows: impl IntoIterator<Item = El>) -> El {
-    let title = tr(title);
+    section_named(k, tr(title), action, rows)
+}
+
+/// Already localized, including the unmodified names of Bots and other user data.
+pub(in crate::view) fn section_named(
+    k: &Kit,
+    title: String,
+    action: Option<El>,
+    rows: impl IntoIterator<Item = El>,
+) -> El {
     let face = crate::theme::font(k, 13.0, 600.0);
     // Give flex wrapping the translated title's actual width before it places the actions.
     let width = if action.is_some() {

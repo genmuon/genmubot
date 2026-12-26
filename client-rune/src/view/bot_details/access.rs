@@ -1230,19 +1230,18 @@ fn ssh_card(s: &State, k: &Kit, bot: &Value, path: String) -> El {
             .flatten()
             .filter_map(|target| ssh_target_row(k, &path, target, available.is_some(), disabled))
             .collect::<Vec<_>>();
+        let mut rows = Vec::new();
         let empty = entries.is_empty();
-        if !empty {
-            section = section
-                .child(heading("SSH 服务器", k))
-                .children((answer["ssh_enabled"] == false).then(|| {
-                    card(k).child(
-                        muted(tr("SSH / SFTP 已关闭，以下授权暂不生效。"), k).wrap_anywhere(),
-                    )
-                }))
-                .child(rows(k, entries).key("bot-ssh-deployment"));
-        } else {
-            section = section.child(card(k).child(muted(tr("未配置"), k)));
+        if !empty && answer["ssh_enabled"] == false {
+            rows.push(
+                muted(tr("SSH / SFTP 已关闭，以下授权暂不生效。"), k)
+                    .wrap_anywhere()
+                    .px(10.0)
+                    .py(6.0),
+            );
         }
+        rows.extend(entries);
+        let mut action = None;
         if can_manage
             && let Some(id) = bot["id"].as_str()
             && s.hooks.policy().team_vault_available
@@ -1250,7 +1249,7 @@ fn ssh_card(s: &State, k: &Kit, bot: &Value, path: String) -> El {
                 == Some(crate::view::vault::Destination::Team)
         {
             let target = id.to_owned();
-            section = section.child(
+            action = Some(
                 button(
                     k,
                     "bot-ssh-add",
@@ -1260,24 +1259,33 @@ fn ssh_card(s: &State, k: &Kit, bot: &Value, path: String) -> El {
                         crate::view::vault::open_ssh_form(s, &target);
                     },
                 )
-                .self_start(),
+                .shrink(),
             );
         } else if empty {
-            section =
-                section.child(card(k).child(
-                    muted(tr("请管理员在团队保险箱配置 SSH / SFTP 连接。"), k).wrap_anywhere(),
-                ));
+            rows.push(
+                muted(tr("请管理员在团队保险箱配置 SSH / SFTP 连接。"), k)
+                    .wrap_anywhere()
+                    .px(10.0)
+                    .py(6.0),
+            );
         }
+        section =
+            section.child(panels::section(k, "SSH 服务器", action, rows).key("bot-ssh-deployment"));
     } else if let Some(err) = error(s, &path, k) {
-        section = section.child(err).child(
+        let retry =
             super::super::compact_off("bot-ssh-retry", tr("重试"), k, !s.ready, move |s| {
                 s.bot_details.errors.remove(&path);
                 s.dispatch(Action::ReadPanel(path.clone()));
             })
-            .self_start(),
-        );
+            .self_start();
+        section = section.child(panels::section(k, "SSH / SFTP", Some(retry), [err]));
     } else {
-        section = section.child(super::super::loading(k));
+        section = section.child(panels::section(
+            k,
+            "SSH / SFTP",
+            None,
+            [super::super::loading(k)],
+        ));
     }
     section
 }
@@ -1551,23 +1559,11 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
     if crate::capabilities::ssh_deployment(s)
         && let Some(path) = crate::model::team_deployment_for(bot)
     {
-        page = page.child(
-            col()
-                .w_full()
-                .gap(5.0)
-                .child(heading("SSH / SFTP", k))
-                .child(ssh_card(s, k, bot, path)),
-        );
+        page = page.child(ssh_card(s, k, bot, path));
     }
 
     if let Some(readiness) = development_readiness(s, k, bot) {
-        page = page.child(
-            col()
-                .w_full()
-                .gap(5.0)
-                .child(heading("开发环境", k))
-                .child(readiness),
-        );
+        page = page.child(readiness);
     }
 
     if let Some(grants) = grants_card(s, k, bot) {

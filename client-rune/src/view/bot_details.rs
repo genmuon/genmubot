@@ -569,10 +569,6 @@ fn line(title: &str, k: &Kit) -> El {
 fn rows(k: &Kit, items: Vec<El>) -> El {
     super::panels::list(k, items).min_w(0.0)
 }
-/// SectionHeading: 12/500 ink-2 with a hairline running to the edge.
-fn heading(value: &str, k: &Kit) -> El {
-    super::panels::heading_with(k, value, None)
-}
 fn button(
     k: &Kit,
     key: impl rune::memo::IntoMemoKey,

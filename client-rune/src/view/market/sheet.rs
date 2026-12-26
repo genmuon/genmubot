@@ -3,7 +3,7 @@
 //! the same way.
 use super::*;
 use crate::model::{Action, TeamChange, TeamReply};
-use crate::view::panels::connections;
+use crate::view::panels::{self, connections};
 use genmubot_client_core::i18n::t;
 use rune::ScrollSpec;
 use rune_kit::Kit;
@@ -679,7 +679,7 @@ fn skills(s: &State, k: &Kit) -> El {
         .key("skill-list")
         .w_full()
         .gap(16.0)
-        .child(shared_skills_section(s, k, &shared_found).pt(4.0));
+        .child(shared_skills_section(s, k, &shared_found));
     if found.is_empty() {
         if shared_found.is_empty() {
             out = out.child(
@@ -699,36 +699,25 @@ fn skills(s: &State, k: &Kit) -> El {
     // The server returns each workspace contiguously. Preserve the server order.
     for mine in found.chunk_by(|a, b| a["bot"] == b["bot"]) {
         let name = str_at(mine[0], "bot_name").to_owned();
-        out = out.child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(
-                    row().w_full().min_h(24.0).gap(6.0).center_y().child(
-                        text(name)
-                            .role("heading")
-                            .font(crate::theme::font(k, 13.0, 600.0))
-                            .color(k.c.text_base),
-                    ),
-                )
-                .child(skill_rows(s, k, mine, true)),
-        );
+        out = out.child(panels::section_named(
+            k,
+            name,
+            None,
+            skill_rows(s, k, mine, true),
+        ));
     }
     out
 }
 
-fn skill_rows(s: &State, k: &Kit, mine: &[&Value], can_share: bool) -> El {
-    super::super::panels::list(
-        k,
-        mine.iter()
-            .map(|skill| {
-                row()
-                    .w_full()
-                    .pr(8.0)
-                    .child(skill_row(s, skill, k, can_share))
-            })
-            .collect(),
-    )
+fn skill_rows(s: &State, k: &Kit, mine: &[&Value], can_share: bool) -> Vec<El> {
+    mine.iter()
+        .map(|skill| {
+            row()
+                .w_full()
+                .pr(8.0)
+                .child(skill_row(s, skill, k, can_share))
+        })
+        .collect()
 }
 
 pub(crate) fn bot_skills_path(bot: &str) -> String {
@@ -746,33 +735,31 @@ pub(in crate::view) fn bot_skills(s: &State, k: &Kit, bot: &Value, path: &str) -
         return el();
     }
     let query = s.edits.get(BOT_SKILL_SEARCH).map_or("", |e| e.text.trim());
-    let items = if query.starts_with("https://github.com/") {
-        add_card(s, k, listed, query, Some(id))
-    } else {
-        let q = query.to_lowercase();
-        let found: Vec<_> = all
-            .iter()
-            .filter(|skill| skill["bot"] == id && matches_skill(skill, &q))
-            .collect();
-        if found.is_empty() {
-            super::super::empty_note(
-                k,
-                if q.is_empty() {
-                    "还没有技能"
-                } else {
-                    "没有找到"
-                },
-            )
+    let search = skill_tools(s, k, BOT_SKILL_SEARCH).px(10.0).py(6.0);
+    if query.starts_with("https://github.com/") {
+        return col()
+            .w_full()
+            .gap(8.0)
+            .child(panels::section(k, "技能", None, [search]))
+            .child(add_card(s, k, listed, query, Some(id)));
+    }
+    let q = query.to_lowercase();
+    let found: Vec<_> = all
+        .iter()
+        .filter(|skill| skill["bot"] == id && matches_skill(skill, &q))
+        .collect();
+    let mut items = vec![search];
+    if found.is_empty() {
+        let label = if q.is_empty() {
+            "还没有技能"
         } else {
-            skill_rows(s, k, &found, !bot["team"].is_object())
-        }
-    };
-    col()
-        .w_full()
-        .gap(6.0)
-        .child(super::super::panels::heading_with(k, "技能", None))
-        .child(skill_tools(s, k, BOT_SKILL_SEARCH))
-        .child(items)
+            "没有找到"
+        };
+        items.push(super::super::muted(tr(label), k).px(10.0).py(8.0));
+    } else {
+        items.extend(skill_rows(s, k, &found, !bot["team"].is_object()));
+    }
+    panels::section(k, "技能", None, items)
 }
 
 fn matches_skill(skill: &Value, query: &str) -> bool {
@@ -804,52 +791,36 @@ fn shared_skills_section(s: &State, k: &Kit, found: &[&Value]) -> El {
         super::super::icon_key::Look::accent()
     }
     .disabled(s.busy);
-    let mut section = col().key("shared-skills-section").w_full().gap(8.0).child(
-        super::super::panels::heading_with(
-            k,
-            "共享技能",
-            Some(
-                super::super::icon_key::icon_key(
-                    "shared-skill-new",
-                    toggle_label.clone(),
-                    toggle_glyph,
-                    super::super::panels::heading_key(s),
-                    k,
-                    toggle_look,
-                    move |s| {
-                        if creating {
-                            clear_shared_skill_draft(s);
-                        } else {
-                            s.error = None;
-                            s.edits.remove(SHARED_SKILL_DELETE);
-                            s.edits
-                                .insert(SHARED_SKILL_DRAFT.into(), rune::TextEdit::new("1"));
-                        }
-                    },
-                )
-                .help(if creating {
-                    toggle_label
-                } else {
-                    format!(
-                        "{toggle_label}\n{}",
-                        tr("所有 Bot 都会加载已启用的共享技能")
-                    )
-                }),
-            ),
-        )
-        .key("shared-skills-header"),
-    );
-    if creating {
-        section = section.child(shared_skill_form(s, k));
-    }
-    if found.is_empty() {
-        return section;
-    }
-    section.children(
-        found
-            .iter()
-            .map(|skill| row().w_full().child(shared_skill_row(s, skill, k))),
+    let add = super::super::icon_key::icon_key(
+        "shared-skill-new",
+        toggle_label.clone(),
+        toggle_glyph,
+        super::super::panels::heading_key(s),
+        k,
+        toggle_look,
+        move |s| {
+            if creating {
+                clear_shared_skill_draft(s);
+            } else {
+                s.error = None;
+                s.edits.remove(SHARED_SKILL_DELETE);
+                s.edits
+                    .insert(SHARED_SKILL_DRAFT.into(), rune::TextEdit::new("1"));
+            }
+        },
     )
+    .help(if creating {
+        toggle_label
+    } else {
+        format!(
+            "{toggle_label}\n{}",
+            tr("所有 Bot 都会加载已启用的共享技能")
+        )
+    });
+    let form = creating.then(|| shared_skill_form(s, k));
+    let rows = found.iter().map(|skill| shared_skill_row(s, skill, k));
+    panels::section(k, "共享技能", Some(add), form.into_iter().chain(rows))
+        .key("shared-skills-section")
 }
 
 fn shared_skill_form(s: &State, k: &Kit) -> El {
@@ -873,7 +844,7 @@ fn shared_skill_form(s: &State, k: &Kit) -> El {
             .build(k)
             .key("field-shared-skill-content"),
     );
-    crate::theme::card(k)
+    col()
         .key("shared-skill-form")
         .w_full()
         .padding(12.0)
@@ -1093,10 +1064,9 @@ fn shared_skill_row(s: &State, skill: &Value, k: &Kit) -> El {
             )
     });
     let (icon_box, body) = skill_lead(s, k, title, description, enabled);
-    crate::theme::card(k)
+    col()
         .key(format!("shared-skill-{name}"))
-        .grow(1.0)
-        .w(0.0)
+        .w_full()
         .min_w(0.0)
         .px(10.0)
         .py(8.0)
