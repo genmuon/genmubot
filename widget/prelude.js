@@ -355,9 +355,9 @@
   const isSq = (at) => Array.isArray(at) && at.length === 2 && at.every(Number.isInteger);
   const PENTAGON = [[0, -0.5], [0.36, -0.3], [0.44, 0.5], [-0.44, 0.5], [-0.36, -0.3]];
   function drawBoardPiece(out, x, y, cell, p) {
-    const r = cell * (Number.isFinite(p.scale) ? p.scale : 0.42), tone = BOARD_TONES[p.tone] ?? p.tone ?? BOARD_TONES.light;
-    if (p.shape === "x") { const d = r * 0.62, ink = { stroke: p.tone ?? "accent", width: cell * 0.1 }; return out.push({ line: [[x - d, y - d], [x + d, y + d]], ...ink }, { line: [[x - d, y + d], [x + d, y - d]], ...ink }); }
-    if (p.shape === "o") return out.push({ circle: [x, y, r * 0.68], stroke: p.tone ?? "text", width: cell * 0.1 });
+    const r = cell * (Number.isFinite(p.scale) ? p.scale : 0.42), named = BOARD_TONES[p.tone] ?? p.tone, tone = named ?? BOARD_TONES.light;
+    if (p.shape === "x") { const d = r * 0.62, ink = { stroke: named ?? "accent", width: cell * 0.1 }; return out.push({ line: [[x - d, y - d], [x + d, y + d]], ...ink }, { line: [[x - d, y + d], [x + d, y - d]], ...ink }); }
+    if (p.shape === "o") return out.push({ circle: [x, y, r * 0.68], stroke: named ?? "text", width: cell * 0.1 });
     const s = p.down ? -1 : 1, edge = { stroke: p.tone === "dark" || p.tone === "red" ? "#ffffff26" : "#00000029", width: 1 };
     if (p.shape === "pentagon") { const [w, h] = [r * 1.9, r * 2.15], at = (dy) => PENTAGON.map(([a, b]) => [x + a * w, y + s * b * h + dy]); out.push({ polygon: at(r * 0.1), fill: "#000000", opacity: 0.16 }, { polygon: at(0), fill: tone, ...edge }); }
     else { out.push({ circle: [x, y + r * 0.1, r], fill: "#000000", opacity: 0.18 }, { circle: [x, y, r], fill: tone, ...edge }); if (p.ring) out.push({ circle: [x, y, r * 0.8], stroke: p.ring, width: 1, opacity: 0.55 }); }

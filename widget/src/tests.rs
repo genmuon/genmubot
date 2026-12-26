@@ -877,6 +877,25 @@ widget({
 }
 
 #[test]
+fn board_crosses_and_rings_take_the_colors_the_other_pieces_do() {
+    for (piece, stroke) in [
+        ("shape: 'x', tone: 'red'", "#ef4765"),
+        ("shape: 'o', tone: 'dark'", "#2a2933"),
+        ("shape: 'o', tone: 'danger'", "danger"),
+        ("shape: 'x'", "accent"),
+        ("shape: 'o'", "text"),
+    ] {
+        let board = format!(
+            "board({{ rows: 1, cols: 1, grid: 'none', pieces: [{{ at: [0, 0], {piece} }}] }})"
+        );
+        let w = Widget::load(&format!("widget({{ view: () => {board} }})")).unwrap();
+        let tree = w.render().unwrap();
+        let drawn = tree["p"]["shapes"].as_array().unwrap().last().unwrap();
+        assert_eq!(drawn["stroke"], stroke, "{piece}");
+    }
+}
+
+#[test]
 fn unlocked_vip_props_on_card_rows_and_row_are_validated() {
     let w = Widget::load(
         r#"widget({
