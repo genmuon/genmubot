@@ -878,7 +878,7 @@ async fn fetch_checked(
         .into_iter()
         .flatten()
         .any(|(_, v)| v.as_str().is_some_and(|v| v.contains("{secret:")));
-    let allow_http = cfg!(test) || a.hooks.test().is_some_and(|t| t.allow_loopback_http());
+    let allow_http = cfg!(test) || a.hooks.test();
     let mut req = client(uses_secret, allow_http).request(method, url);
     for (key, value) in hdrs.into_iter().flatten() {
         let mut val = value.as_str().unwrap_or("").to_owned();
@@ -1188,7 +1188,7 @@ pub async fn image(
     Ok(Json(fetched))
 }
 async fn image_bytes(a: &App, url: &str) -> Result<Value, ApiError> {
-    let allow_http = cfg!(test) || a.hooks.test().is_some_and(|t| t.allow_loopback_http());
+    let allow_http = cfg!(test) || a.hooks.test();
     let bytes = send_capped(client(false, allow_http).get(url), 4 << 20, "图片超过 4 MB").await?;
     use base64::Engine;
     Ok(Value::String(

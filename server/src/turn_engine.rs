@@ -2655,7 +2655,7 @@ async fn start_turn_checkpoints(
         && !meta.background
         && prepared.computer.is_none()
         && !cfg!(test)
-        && !a.hooks.test().is_some_and(|t| t.skip_checkpoints()))
+        && !a.hooks.test())
     .then(|| {
         let root = std::path::PathBuf::from(&meta.project);
         (checkpoints::store(data, &root), root)

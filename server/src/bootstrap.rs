@@ -45,9 +45,6 @@ pub fn app_with_bundle(c: Connection, bundle: ServerBundle) -> App {
         tool_provider,
         space_ext,
     } = bundle;
-    let hook_test_connectors = hooks
-        .test()
-        .is_some_and(|t| t.allow_connector_test_overrides());
     App {
         db: Arc::new(Mutex::new(c)),
         read_db,
@@ -83,7 +80,7 @@ pub fn app_with_bundle(c: Connection, bundle: ServerBundle) -> App {
         drain_lock: Default::default(),
         connectors: Arc::new(connectors::Hub::new_for_app(
             credentials::Store::memory(),
-            hook_test_connectors,
+            hooks.test(),
         )),
         channels,
         tool_provider,
@@ -360,13 +357,9 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
     // Headless hosts serve desktop clients too; nothing connects until the owner shares it.
     let hooks = a.hooks.clone();
     hooks.lifecycle().configure_remote_host(&mut a);
-    let hook_test = a
-        .hooks
-        .test()
-        .is_some_and(|t| t.allow_connector_test_overrides());
     a.connectors = Arc::new(connectors::Hub::new_for_app(
         credentials::Store::open(data.join("credentials.json"))?,
-        hook_test,
+        a.hooks.test(),
     ));
     if desktop {
         // Node keys stay with the machine, separately from a primary backup or migration.

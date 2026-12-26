@@ -241,7 +241,7 @@ pub fn updates(a: &App) -> Vec<Value> {
     let stale = at.is_none_or(|at| at.elapsed() > CHECK_EVERY);
     if stale
         && !cfg!(test)
-        && !a.hooks.test().is_some_and(|t| t.skip_external_network())
+        && !a.hooks.test()
         && !last
             .checking
             .swap(true, std::sync::atomic::Ordering::SeqCst)

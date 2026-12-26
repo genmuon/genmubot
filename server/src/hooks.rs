@@ -656,39 +656,6 @@ pub enum CentralThreadLookup<'a> {
     ForTask { db: &'a Connection, task: &'a str },
 }
 
-/// Test-only runtime overrides. Never implemented in production or debug builds (`NoopServerHooks`
-/// and release/debug `EnterpriseServerHooks` return `None`); only `#[cfg(test)]` test harnesses
-/// in downstream crates may provide an implementation.
-pub trait TestHooks: Send + Sync {
-    fn allow_loopback_http(&self) -> bool {
-        false
-    }
-
-    fn allow_connector_test_overrides(&self) -> bool {
-        false
-    }
-
-    fn skip_external_network(&self) -> bool {
-        false
-    }
-
-    fn skip_checkpoints(&self) -> bool {
-        false
-    }
-
-    fn skip_engine_launch(&self) -> bool {
-        false
-    }
-
-    fn skip_cli_discovery_dir(&self) -> bool {
-        false
-    }
-
-    fn skip_team_opencode_sandbox(&self) -> bool {
-        false
-    }
-}
-
 pub trait TelemetryHooks: Send + Sync {
     fn enabled(&self, _a: &App) -> bool {
         false
@@ -817,8 +784,11 @@ pub trait ServerHooks: Any + Send + Sync + 'static {
     fn telemetry(&self) -> &dyn TelemetryHooks {
         &NoopTelemetryHooks
     }
-    fn test(&self) -> Option<&dyn TestHooks> {
-        None
+    /// Whether a downstream crate's tests are running: they link this crate built without
+    /// `cfg(test)`. Override it only under `#[cfg(test)]`. It keeps engines and the network off
+    /// and allows plain HTTP to the loopback.
+    fn test(&self) -> bool {
+        false
     }
     fn fork_fresh(&self) -> Arc<dyn ServerHooks>;
 }

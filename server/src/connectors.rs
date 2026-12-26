@@ -604,11 +604,7 @@ pub struct Hub {
 }
 impl Hub {
     pub fn new(store: Store) -> Self {
-        let hook_test_mode = crate::active_bundle()
-            .hooks
-            .test()
-            .is_some_and(|t| t.allow_connector_test_overrides());
-        Self::new_for_app(store, hook_test_mode)
+        Self::new_for_app(store, crate::active_bundle().hooks.test())
     }
 
     pub(crate) fn new_for_app(store: Store, hook_test_mode: bool) -> Self {
@@ -650,10 +646,7 @@ impl Hub {
         }
     }
     fn allow_test(&self, a: &crate::App) -> bool {
-        self.test_mode
-            || a.hooks
-                .test()
-                .is_some_and(|t| t.allow_connector_test_overrides())
+        self.test_mode || a.hooks.test()
     }
     /// Shared pooled HTTPS/no-redirect client for connector calls (lazy; avoids eager TLS init).
     fn http_client(&self) -> &'static reqwest::Client {
