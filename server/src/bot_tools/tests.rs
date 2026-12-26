@@ -103,7 +103,10 @@ async fn a_picture_from_a_connected_vendor_lands_in_the_chat() {
     let (a, run) = fixture(Access::Workspace, None);
     let d = tempfile::tempdir().unwrap();
     a.db()
-        .execute("UPDATE bots SET project=?1", [d.path().to_str().unwrap()])
+        .execute(
+            "UPDATE bots SET project=?1,provider='claude'",
+            [d.path().to_str().unwrap()],
+        )
         .unwrap();
     let ask = |asked: Value| run(crate::pictures::TOOL.into(), asked);
     // Nothing connected can draw, so the tool is neither offered nor of use.
@@ -140,6 +143,8 @@ async fn a_picture_from_a_connected_vendor_lands_in_the_chat() {
         json!([id])
     );
 
+    let missing_source = ask(json!({"prompt":"a cat","model":"gpt-image-2"})).await;
+    assert!(missing_source.unwrap_err().contains("from"));
     let sent = ask(json!({"prompt":"a cat"})).await.unwrap();
     assert_eq!(
         (&sent["status"], &sent["model"]),
@@ -158,6 +163,9 @@ async fn a_picture_from_a_connected_vendor_lands_in_the_chat() {
         )
         .unwrap();
     assert_eq!(shown, 1);
+    ask(json!({"prompt":"a cat","model":"gpt-image-2","from":id}))
+        .await
+        .unwrap();
     // An edit reads only what the Bot itself may send.
     assert!(ask(json!({"prompt":"a hat","references":["../x.png"]}))
         .await

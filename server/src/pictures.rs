@@ -65,18 +65,19 @@ struct Source {
 
 /// What can draw for this Bot now, its own source first. A team's models are its company's list,
 /// which names no picture model, so nothing is offered there.
-fn sources(a: &App, c: &Connection, bot: &str) -> rusqlite::Result<Vec<Source>> {
+fn sources(a: &App, c: &Connection, bot: &str) -> rusqlite::Result<(Vec<Source>, bool)> {
     let policy = a.hooks.policy();
     if policy.company_models(a)
         || policy.shared(a)
         || policy.in_team(a)
         || policy.member(a).is_some()
     {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     let provider: String =
         c.query_row("SELECT provider FROM bots WHERE id=?1", [bot], |r| r.get(0))?;
-    let own = bot_config::model_choice(c, bot).vendor.unwrap_or(provider);
+    let choice = bot_config::model_choice(c, bot);
+    let own = choice.vendor.as_deref().unwrap_or(&provider);
     let mut found: Vec<Source> = ["codex", "antigravity"]
         .into_iter()
         .filter(|id| {
@@ -107,20 +108,17 @@ fn sources(a: &App, c: &Connection, bot: &str) -> rusqlite::Result<Vec<Source>> 
         }
     }
     found.sort_by_key(|source| source.id != own);
-    Ok(found)
-}
-
-/// The tool as this Bot sees it, or none when nothing connected can draw.
-pub(crate) fn definition(a: &App, c: &Connection, bot: &str) -> Option<Value> {
-    let mut found = sources(a, c, bot).ok()?;
-    let provider: String = c
-        .query_row("SELECT provider FROM bots WHERE id=?1", [bot], |r| r.get(0))
-        .ok()?;
     // Codex draws by itself, and its pictures already go in the chat.
     let draws_itself = provider == "codex" && found.first().is_some_and(|s| s.id == "codex");
     if draws_itself {
         found.remove(0);
     }
+    Ok((found, draws_itself))
+}
+
+/// The tool as this Bot sees it, or none when nothing connected can draw.
+pub(crate) fn definition(a: &App, c: &Connection, bot: &str) -> Option<Value> {
+    let (found, draws_itself) = sources(a, c, bot).ok()?;
     if found.is_empty() {
         return None;
     }
@@ -129,23 +127,31 @@ pub(crate) fn definition(a: &App, c: &Connection, bot: &str) -> Option<Value> {
         .map(|s| format!("{}={}", s.id, s.name))
         .collect::<Vec<_>>()
         .join("，");
-    let when = if draws_itself {
-        "你自带生图；用户点名下面的供应商时才用它。"
+    let (when, which, required) = if draws_itself {
+        (
+            "你自带生图；用户点名下面的供应商时才用它。",
+            "用户点名的供应商",
+            json!(["prompt", "from"]),
+        )
     } else {
-        "用户要图片、插画、海报或改图时用它。"
+        (
+            "用户要图片、插画、海报或改图时用它。",
+            "用哪家，默认第一个",
+            json!(["prompt"]),
+        )
     };
     Some(bot_tools::tool(
         TOOL,
         &format!("画一张图，或按参考图改图。{when}画好会直接显示在对话里，不用再发。失败不要自动重试，多半按张计费。"),
         json!({
             "type":"object",
-            "required":["prompt"],
+            "required":required,
             "additionalProperties":false,
             "properties":{
                 "prompt":{"type":"string","description":"画面描述：主体、风格、构图，要出现的文字原样写"},
                 "references":{"type":"array","items":{"type":"string"},"description":"参考图或要改的图，工作目录内路径"},
                 "shape":{"type":"string","enum":["square","landscape","portrait"]},
-                "from":{"type":"string","enum":found.iter().map(|s| &s.id).collect::<Vec<_>>(),"description":format!("用哪家，默认第一个：{names}")},
+                "from":{"type":"string","enum":found.iter().map(|s| &s.id).collect::<Vec<_>>(),"description":format!("{which}：{names}")},
                 "model":{"type":"string","description":"用户点名的生图模型 ID，要连同 from 一起给；一般不填"}
             }
         }),
@@ -184,6 +190,26 @@ pub(crate) async fn draw(a: &App, bot: &str, task: &str, asked: &Value) -> Resul
     if crate::chat_secrets::contains(prompt.as_bytes()) {
         return Err(crate::chat_secrets::REJECTED.into());
     }
+    let (mut found, draws_itself) = sources(a, &a.db(), bot).map_err(|e| e.to_string())?;
+    let named = asked["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+    if let Some(from) = asked.get("from") {
+        found.retain(|source| Some(source.id.as_str()) == from.as_str());
+        if found.is_empty() {
+            return Err("Choose a connected picture source in `from`.".into());
+        }
+    } else if draws_itself || named.is_some() {
+        return Err("Give the picture source in `from`.".into());
+    }
+    if named.is_some() {
+        // A CLI draws with its own model, so it cannot follow a named one.
+        found.retain(|source| source.api.is_some());
+    }
+    if found.is_empty() {
+        return Err("Nothing connected can draw this. The owner can sign in to Codex or Antigravity, or add an API key for a vendor with a picture model in Settings.".into());
+    }
     let shape = asked["shape"].as_str();
     let mut references = Vec::new();
     let mut room = REFERENCE_BYTES;
@@ -201,21 +227,6 @@ pub(crate) async fn draw(a: &App, bot: &str, task: &str, asked: &Value) -> Resul
             mime,
             bytes,
         });
-    }
-    let mut found = sources(a, &a.db(), bot).map_err(|e| e.to_string())?;
-    if let Some(from) = asked["from"].as_str() {
-        found.retain(|source| source.id == from);
-    }
-    let named = asked["model"]
-        .as_str()
-        .map(str::trim)
-        .filter(|m| !m.is_empty());
-    if named.is_some() {
-        // A CLI draws with its own model, so it cannot follow a named one.
-        found.retain(|source| source.api.is_some());
-    }
-    if found.is_empty() {
-        return Err("Nothing connected can draw this. The owner can sign in to Codex or Antigravity, or add an API key for a vendor with a picture model in Settings.".into());
     }
     found.retain(|source| references.len() <= source.references);
     if found.is_empty() {
