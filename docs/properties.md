@@ -11,6 +11,7 @@ Run Rust tests by name with `cargo test --manifest-path <crate>/Cargo.toml <name
 
 | Source | Invariant | How it holds | Test |
 |---|---|---|---|
+| Bot packages | Copy only portable definitions. Reports, one-offs, watches, private memory and grants stay local. A failed install must leave neither a Bot nor a workspace. | Counterexample | `portable_copy_excludes_private_recipes_and_commits_as_one_bot` |
 | Window state | Every reader's inline sheet and native window use the same menu and sizing rules. An attachment preview cannot resize the remote screen. | Counterexample | `resizing_a_preview_never_repositions_the_remote_screen`, `all_readers_share_window_and_menu_rules_at_every_size` |
 | Message acknowledgements | Retrying an accepted send reads its existing task and current queue state, scoped to the same author, Bot and thread. | Counterexample | `lost_receipts_recover_three_inputs_across_one_checkpoint` |
 | Conversation sync | A late acknowledgement cannot reopen a settled task. A pending question must refresh when another device answers it. | Counterexample | `an_older_send_ack_never_reopens_a_finished_or_waiting_turn`, `a_recovered_queue_uses_the_server_target_and_flags` |
