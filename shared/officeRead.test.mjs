@@ -450,6 +450,10 @@ test("a number shows as Excel rounds, scales and splits it", () => {
     ["0%", 0.285, "29%"],
     ["0.00", 1.005, "1.01"],
     ["0", -2.5, "-3"],
+    // Which section a condition picks is not worked out.
+    ['[>=1000000]0.0,,"M";[>=1000]0.0,"K";0', 1500, "1500"],
+    ["aaa", 45992, "2025-12-01"],
+    ['[$-411]ggge"年"', 45992, "2025-12-01"],
   ];
   assert.deepEqual(
     cases.map(([format, value]) => [format, value, shownNumber(value, format)]),

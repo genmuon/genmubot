@@ -434,12 +434,12 @@ export const formatOf = (id: number, custom: Map<number, string>) =>
 /** A stored number as its cell shows it: dates, percent, separators and decimals. */
 export function shownNumber(value: number, format: string, from1904 = false) {
   const code = format.split(";")[0].replace(/"[^"]*"|\[[^\]]*\]|\\./g, "");
-  if (/[ymdhs]/i.test(code) && !/general/i.test(code) && value >= 0 && value < 2958466)
+  if (/[ymdhs]|aaa|gg/i.test(code) && !/general/i.test(code) && value >= 0 && value < 2958466)
     return excelDate(value + (from1904 ? 1462 : 0));
   // Fifteen digits is all Excel keeps, so 0.1 + 0.2 is 0.3 and 28.499999999999996% is 28.5%.
   const kept = (number: number) => Number(number.toPrecision(15));
-  // Fractions (`# ?/?`) come as the plain number.
-  if (!/[0#]/.test(code) || /e[+-]|[0#?] *\/ *[\d#?]/i.test(code)) return String(kept(value));
+  // Fractions (`# ?/?`) and sections under a condition (`[>100]`) come as the plain number.
+  if (!/[0#]/.test(code) || /e[+-]|[0#?] *\/ *[\d#?]/i.test(code) || /\[[<>=]/.test(format)) return String(kept(value));
   const percent = code.includes("%");
   const places = /\.([0#?]+)/.exec(code)?.[1] ?? "";
   // Each comma after the last digit before the point, or at the end, is a thousand.
