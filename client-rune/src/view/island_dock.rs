@@ -33,6 +33,10 @@ pub(crate) use resize::PanelBox;
 pub(super) use resize::{CHAT_WIDTH, OWNER_WIDTH};
 pub(crate) const COLLAB: &str = "collaboration";
 pub(crate) const USAGE: &str = "usage";
+/// The primary refuses a longer order, and every other setting saved with it.
+const ORDER_LIMIT: usize = 160;
+/// Primaries up to 1.0.22 neither take a longer order nor open a workbench that has one.
+const OLD_ORDER_LIMIT: usize = 26;
 const RAIL: f32 = 48.0;
 pub(super) const TOP_SCROLL: ScrollSpec = ScrollSpec {
     stick_bottom: false,
@@ -221,7 +225,6 @@ impl DockState {
             .iter()
             .filter_map(Value::as_str)
             .filter(|id| !id.is_empty() && id.len() <= 200)
-            .take(160)
             .map(str::to_owned)
             .collect();
         if !self.order.is_empty() && !self.order.iter().any(|id| id == COLLAB) {
@@ -232,6 +235,7 @@ impl DockState {
                 .map_or(0, |i| i + 1);
             self.order.insert(next, COLLAB.to_owned());
         }
+        self.order.truncate(ORDER_LIMIT);
     }
 
     pub(crate) fn restore_layouts(&mut self, saved: &Value) {
@@ -1779,11 +1783,14 @@ fn move_bookmark(s: &mut State, id: &str, offset: isize) {
     if pinned_space(s, SPACE) && !order.iter().any(|id| id == SPACE) {
         order.push(SPACE.into());
     }
+    let on_rail = order.len();
     for old in &s.island_dock.order {
         if !order.iter().any(|id| id == old) {
             order.push(old.clone());
         }
     }
+    // What is not on the rail never makes the order longer than every primary takes.
+    order.truncate(on_rail.clamp(OLD_ORDER_LIMIT, ORDER_LIMIT));
     s.island_dock.order = order;
 }
 
@@ -4688,6 +4695,28 @@ mod tests {
         assert_eq!(dock.order, [BOT, SPACE, COLLAB]);
         dock.restore_order(&json!([]));
         assert!(dock.order.is_empty());
+    }
+
+    #[test]
+    fn the_order_never_outgrows_what_the_primary_takes_and_drops_what_is_gone_first() {
+        let mut s = workbench();
+        let gone: Vec<_> = (0..200).map(|n| format!("gone-{n}")).collect();
+        s.island_dock.restore_order(&json!(gone));
+        assert_eq!(s.island_dock.order.len(), 160);
+        move_bookmark(&mut s, "two", -1);
+        let order = &s.island_dock.order;
+        assert_eq!(order.len(), 26);
+        assert_eq!(
+            &order[..7],
+            ["pinned", COLLAB, BOT, SPACE, "two", "one", "gone-0"]
+        );
+        // A rail that is longer itself keeps the whole of its order.
+        let more = (0..30).map(|n| json!({"id":format!("more-{n}"),"name":"More"}));
+        s.islands.extend(more);
+        move_bookmark(&mut s, "more-29", -1);
+        let order = &s.island_dock.order;
+        assert_eq!(order.len(), 36);
+        assert_eq!(&order[33..], ["more-27", "more-29", "more-28"]);
     }
 
     #[test]

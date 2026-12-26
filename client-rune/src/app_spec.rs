@@ -165,11 +165,7 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
             // Shared by the process: a test's own window must not take it from the test of it.
             if !cfg!(test) {
                 crate::art::set_wake(Some(std::sync::Arc::clone(&wake)));
-                let formula_wake = std::sync::Arc::clone(&wake);
-                crate::view::markdown::wake_for_formulas(std::sync::Arc::new(move || {
-                    let _ = crate::view::markdown::poll_formulas();
-                    formula_wake();
-                }));
+                crate::view::markdown::wake_for_formulas(std::sync::Arc::clone(&wake));
             }
             state.images = Some(rune::ImageCache::new(wake));
         }),

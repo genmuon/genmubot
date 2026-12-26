@@ -1205,6 +1205,16 @@ fn telegram_operations_validate_secret_and_confirmed_bot_without_sending() {
 }
 
 #[test]
+fn the_telegram_picture_is_stale_after_a_change_to_or_from_a_meme() {
+    let look = |material| telegram_look(&json!({"name":"Bot","avatar_material":material}));
+    let robot = telegram_look(&json!({"name":"Bot"}));
+    assert_ne!(look("meme-man"), robot);
+    assert_ne!(look("meme-man"), look("milk-frog"));
+    // The picture is the robot's in every other material, so a Bot synced before stays synced.
+    assert_eq!(look("felt"), robot);
+}
+
+#[test]
 fn background_file_limit_matches_the_server() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("background.png");

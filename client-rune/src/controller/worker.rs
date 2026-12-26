@@ -2037,6 +2037,11 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 Duration::from_millis(500)
             };
         }
+        // Nothing is read while an update is being installed, however long it has been due.
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        if self.install_session.is_some() {
+            return Duration::from_millis(500);
+        }
         if self.refresh_providers && self.cli_watch.pending.is_none() {
             return Duration::ZERO;
         }
@@ -2059,8 +2064,11 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         if let Some(retry_at) = self.sync_wait_retry_at {
             clamp(&mut timeout, retry_at);
         }
+        // The old backend is not asked while a message is on its way to it; the reply ends the wait.
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
-        if let Some(pending) = &self.retirement {
+        if let Some(pending) = &self.retirement
+            && self.sending.is_none()
+        {
             clamp(&mut timeout, pending.check_at);
         }
         timeout
@@ -4986,10 +4994,14 @@ fn preference_failure_shown(failures: &mut u32) -> bool {
 
 fn sync_preferences(
     session: u32,
-    remote: Value,
+    mut remote: Value,
     shared: &mut Value,
     baseline: Option<&Value>,
 ) -> Option<Event> {
+    // The gap below the panel has two names; the same panel under the other one is not news.
+    if let Some(panel) = remote.get_mut("dockPanel") {
+        *panel = json!(crate::view::island_dock::PanelBox::restore(panel));
+    }
     let event = baseline
         .filter(|expected| {
             remote.as_object().is_some_and(|values| {
@@ -5081,6 +5093,14 @@ fn save_preferences(
         });
         if shared.get("colourTheme").is_none() {
             changes.remove("colourTheme");
+        }
+        // Primaries up to 1.0.22 refuse `bottomGap`, and the whole save with it. As `bottom`, 72
+        // is read as the room of the former bar, so that gap goes a hair smaller.
+        if let Some(panel) = changes.get_mut("dockPanel").and_then(Value::as_object_mut)
+            && let Some(gap) = panel.remove("bottomGap")
+        {
+            let gap = if gap == 72.0 { json!(71.99) } else { gap };
+            panel.insert("bottom".into(), gap);
         }
     }
     if delta.as_object().is_some_and(|delta| !delta.is_empty()) {
@@ -6538,6 +6558,51 @@ mod etag_tests {
         assert!(worker.cli_watch.next(Instant::now()).is_none());
         server.quit();
         thread.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_the_worker_will_not_read_yet_does_not_keep_it_running() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (_home, server, session, api) = ready_test_api(listener.local_addr().unwrap().port());
+        let (mut worker, _events) = test_worker();
+        worker.backend = server.clone();
+        worker.api = Some(api.clone());
+        let later = worker.next_lists;
+        let waits = Duration::from_millis(100);
+
+        // Overdue reads, while an update is being installed in place of the backend.
+        worker.next_lists = Instant::now();
+        worker.next_chat = worker.next_lists;
+        worker.refresh_providers = true;
+        assert_eq!(worker.idle_wait_timeout(), Duration::ZERO);
+        worker.install_session = Some(session);
+        assert!(worker.idle_wait_timeout() >= waits);
+
+        // An overdue question to the old backend, while a message is on its way to it.
+        worker.install_session = None;
+        worker.refresh_providers = false;
+        (worker.next_lists, worker.next_chat) = (later, later);
+        worker.retirement = Some(PendingRetirement {
+            intent: Retirement::Install,
+            client: api,
+            check_at: Instant::now(),
+            taking_work: false,
+        });
+        assert_eq!(worker.idle_wait_timeout(), Duration::ZERO);
+        let (_reply, reply) = mpsc::channel();
+        worker.sending = Some(SendPoll {
+            request_id: None,
+            scope: Scope::new(session, "alpha", None),
+            origin: SendOrigin::Composer,
+            snapshot: None,
+            operation: 1,
+            sent: None,
+            unsent: None,
+            reply,
+        });
+        assert!(worker.idle_wait_timeout() >= waits);
+        server.quit();
     }
 
     #[cfg(unix)]

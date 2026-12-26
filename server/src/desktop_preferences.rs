@@ -48,22 +48,6 @@ fn ids(value: &Value, limit: usize) -> bool {
     })
 }
 
-fn repository(repo: &str) -> bool {
-    let Some((owner, name)) = repo.split_once('/') else {
-        return false;
-    };
-    repo.len() <= 140
-        && !owner.is_empty()
-        && !name.is_empty()
-        && !matches!(name, "." | "..")
-        && owner
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-}
-
 pub fn repository_selection(value: &Value) -> bool {
     let Some(repos) = value
         .as_array()
@@ -73,8 +57,9 @@ pub fn repository_selection(value: &Value) -> bool {
     };
     let mut seen = HashSet::new();
     repos.iter().all(|repo| {
-        repo.as_str()
-            .is_some_and(|repo| repository(repo) && seen.insert(repo.to_ascii_lowercase()))
+        repo.as_str().is_some_and(|repo| {
+            crate::bot_config::valid_repo(repo) && seen.insert(repo.to_ascii_lowercase())
+        })
     })
 }
 
@@ -118,7 +103,7 @@ fn valid(key: &str, value: &Value) -> bool {
         "fontSize" => number(value, 12.0, 18.0),
         "uiSize" => number(value, 80.0, 130.0),
         "composerHeight" => value.is_null() || number(value, 34.0, 4000.0),
-        "islandOrder" => ids(value, 26),
+        "islandOrder" => ids(value, 160),
         "dockColumns" => {
             let Some(columns) = value.as_array().filter(|columns| columns.len() <= 2) else {
                 return false;
@@ -133,10 +118,11 @@ fn valid(key: &str, value: &Value) -> bool {
             ids(&Value::Array(all), 25)
         }
         "dockPanel" => value.as_object().is_some_and(|panel| {
+            let side = |key: &&str| number(&value[*key], 0.0, 1_000_000.0);
             panel.len() == 4
-                && ["left", "right", "top", "bottom"]
-                    .iter()
-                    .all(|key| number(&value[key], 0.0, 1_000_000.0))
+                && ["left", "right", "top"].iter().all(side)
+                // Apps from 1.0.13 to 1.0.22 name the gap below the panel `bottomGap`.
+                && ["bottom", "bottomGap"].iter().any(side)
                 && value["right"].as_f64() > value["left"].as_f64()
         }),
         "dockSecondWidth" => value.is_null() || number(value, 230.0, 440.0),
@@ -292,6 +278,14 @@ pub async fn patch(State(a): State<App>, Json(changes): Json<Value>) -> ApiResul
     let mut preferences = stored(&transaction)?;
     let prev_developer = preferences.get("developerMode").cloned();
     let mut changes = changes.as_object().unwrap().clone();
+    // Kept by the name that every release reads, since an older primary may take over this data.
+    // Under it 72 means the room of the former bar, so that gap is kept a hair smaller.
+    if let Some(panel) = changes.get_mut("dockPanel").and_then(Value::as_object_mut) {
+        if let Some(gap) = panel.remove("bottomGap") {
+            let gap = if gap == 72.0 { json!(71.99) } else { gap };
+            panel.insert("bottom".into(), gap);
+        }
+    }
     let touched_dev = changes.contains_key("developerMode");
     if let Some(language) = changes.remove("language") {
         settings::set_language(&transaction, language.as_str().unwrap())?;
@@ -508,12 +502,53 @@ mod tests {
         validate(&json!({"glassClay":"wisteria"})).unwrap();
         assert!(validate(&json!({"glassClay":"lavender"})).is_err());
         assert!(validate(&json!({"islandOrder":["x".repeat(LIMIT)]})).is_err());
+        let order = |count| (0..count).map(|n| format!("reply-{n}")).collect::<Vec<_>>();
+        validate(&json!({"islandOrder":order(160)})).unwrap();
+        assert!(validate(&json!({"islandOrder":order(161)})).is_err());
         assert!(repository_selection(&json!([
             "o/r1", "o/r2", "o/r3", "o/r4", "o/r5", "o/r6", "o/r7", "o/r8"
         ])));
         assert!(!repository_selection(&json!([
             "o/r1", "o/r2", "o/r3", "o/r4", "o/r5", "o/r6", "o/r7", "o/r8", "o/r9"
         ])));
+    }
+
+    #[tokio::test]
+    async fn a_docked_panel_gives_the_gap_below_it_once_by_either_name() {
+        let panel = |name: &str, gap: f64| json!({"left":10,"right":286,"top":10,name:gap});
+        for (name, gap, kept) in [
+            ("bottom", 72.0, 72.0),
+            ("bottomGap", 40.0, 40.0),
+            ("bottomGap", 72.0, 71.99),
+        ] {
+            let sent = json!({"dockPanel":panel(name, gap)});
+            let reply = patch(State(fixture()), Json(sent)).await.unwrap().0;
+            assert_eq!(reply["preferences"]["dockPanel"], panel("bottom", kept));
+        }
+        for panel in [
+            json!({"left":10,"right":286,"top":10}),
+            json!({"left":10,"right":286,"top":10,"bottomGap":-1}),
+            json!({"left":10,"right":286,"bottom":10,"bottomGap":10}),
+            json!({"left":10,"right":286,"top":10,"bottom":10,"bottomGap":10}),
+        ] {
+            assert!(validate(&json!({"dockPanel":panel})).is_err(), "{panel}");
+        }
+    }
+
+    /// The app's own test sends exactly this file, so neither side can rename a setting or change
+    /// its values alone.
+    #[tokio::test]
+    async fn every_setting_the_app_sends_is_accepted_and_returned() {
+        let mut sent: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/workbench-preferences.json"
+        ))
+        .unwrap();
+        let reply = patch(State(fixture()), Json(sent.clone())).await.unwrap().0;
+        let theme = sent.as_object_mut().unwrap().remove("colourTheme");
+        assert_eq!(
+            reply,
+            json!({"preferences":sent,"flowPalette":"auto","colourTheme":theme})
+        );
     }
 
     #[tokio::test]

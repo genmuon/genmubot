@@ -2236,11 +2236,17 @@ fn array(value: &Value, key: &str) -> Vec<Value> {
     value[key].as_array().cloned().unwrap_or_default()
 }
 
-fn saved(state: &State) -> Value {
+/// Every unsent message as it stands, the one in the composer too.
+fn live_drafts(state: &State) -> HashMap<String, String> {
     let mut drafts = state.drafts.clone();
     if !state.draft_key().is_empty() {
         drafts.insert(state.draft_key(), state.composer.text.clone());
     }
+    drafts
+}
+
+fn saved(state: &State) -> Value {
+    let mut drafts = live_drafts(state);
     drafts.retain(|k, v| {
         k.len() <= 200
             && !v.is_empty()
@@ -2851,9 +2857,10 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
             } else {
                 // A reconnect may read an older on-disk snapshot than the current
-                // editor. Keep the live drafts, including the selected composer.
+                // editor. Keep the live drafts, including the selected composer and
+                // those that are never written to disk.
                 let current = saved(state);
-                value["drafts"] = current["drafts"].clone();
+                value["drafts"] = json!(live_drafts(state));
                 // A card changed while the connection was down is as live as a draft. Cards
                 // nothing has touched since they were emptied take what was saved.
                 if state.replies.revision != 0 {
