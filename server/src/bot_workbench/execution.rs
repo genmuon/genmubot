@@ -39,10 +39,12 @@ pub(super) fn settled_empty_sql(t: &str, m: &str) -> String {
 pub(super) fn active_follow_up_sql(m: &str) -> String {
     format!("COALESCE({m}.continuation_reason,'')='follow_up' AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=json_extract({m}.payload,'$.follow_up'))")
 }
-/// SQL expression returning a turn's `display_content` override when non-empty, else `prompt`.
-pub(super) fn display_prompt_sql(t: &str, m: &str) -> String {
-    format!("COALESCE(NULLIF(TRIM(json_extract({m}.payload,'$.display_content')),''),{t}.prompt)")
-}
+// An explicit display override is authoritative, including an empty label on a saved turn.
+pub(super) const DISPLAY_PROMPT: &str =
+    "COALESCE(TRIM(json_extract(bm.payload,'$.display_content')),t.prompt)";
+pub(crate) const DISPLAY_ENTRY: &str =
+    "COALESCE(json_extract(bm.payload,'$.display_content'),ce.content)";
+
 /// Shared SQL predicate filtering hidden and blank-notice user entries in chat views.
 pub(super) const VISIBLE_USER_ENTRY_SQL: &str = "(ce.kind <> 'user_message'
     OR ((COALESCE(bm.origin, 'user') <> 'notice' OR COALESCE(ce.content, '') <> '')
@@ -101,16 +103,6 @@ pub(super) fn extract_output_text(data: &str) -> Option<OutputText> {
             .then(|| OutputText::ResultFallback(crate::search::readable_reply(text)));
     }
     None
-}
-
-/// Resolve a user chat entry's display text from its payload override or fallback content.
-pub(super) fn user_message_text(payload: Option<&str>, content: Option<String>) -> String {
-    payload
-        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-        .and_then(|v| v["display_content"].as_str().map(str::to_owned))
-        .filter(|s| !s.trim().is_empty())
-        .or(content)
-        .unwrap_or_default()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

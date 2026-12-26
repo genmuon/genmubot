@@ -1,5 +1,6 @@
 //! Observed bot presentation metadata and server-owned default workspaces.
 use super::*;
+use crate::bot_workbench::preview::{message_line, preview_text_line, PREVIEW_ROWS, VISIBLE};
 use std::path::{Path as FsPath, PathBuf};
 #[cfg(not(windows))]
 use std::process::Stdio;
@@ -468,66 +469,71 @@ struct Activity {
     visible_tabs: std::collections::HashSet<String>,
 }
 
-enum BatchedLastChat {
-    Resolved {
-        preview: String,
-        failed: bool,
-        message_at: Option<String>,
-        routine_alert: Option<bool>,
-    },
-    NeedsScan,
+#[derive(Default)]
+struct LastChat {
+    preview: String,
+    // None means the list needs a different row (a file, a failure, or a private origin).
+    message: Option<String>,
+    failed: bool,
+    message_at: Option<String>,
+    routine_alert: Option<bool>,
 }
 
-fn parse_last_chat_row(
-    kind: &str,
-    content: Option<String>,
-    event_kind: Option<&str>,
-    data: Option<String>,
-    time: String,
-) -> Option<(String, bool, String, Option<bool>)> {
-    if kind == "user_message" {
-        let text = content.filter(|s| !s.is_empty())?;
-        let preview = text
-            .replace(['\r', '\n'], " ")
-            .chars()
-            .take(160)
-            .collect::<String>();
-        return Some((preview, false, time, None));
-    }
-    let value = if matches!(event_kind, Some("output" | "failed")) {
-        data.and_then(|s| serde_json::from_str::<Value>(&s).ok())
-    } else {
-        None
+const STATUS_EVENT: &str = "(ce.kind='user_message' OR e.kind='failed'
+      OR (e.kind='output' AND json_extract(e.data,'$.type') IS NOT 'stream_event'))";
+const STATUS_COLUMNS: &str = "ce.created_at, CASE WHEN ce.kind='user_message'
+        THEN COALESCE(json_extract(m.payload,'$.display_content'), ce.content) END,
+        e.kind, e.data, COALESCE(m.origin,'user')";
+
+fn last_chat(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<LastChat>> {
+    let Some(time) = row.get(0)? else {
+        return Ok(Some(LastChat {
+            message: Some(String::new()),
+            ..Default::default()
+        }));
     };
-    match (event_kind, value) {
-        (Some("output"), Some(v)) => {
-            let text = display_text(&v)
-                .map(|text| plain_reply(&text))
-                .filter(|s| !s.is_empty())?;
-            let preview = text
-                .replace(['\r', '\n'], " ")
-                .chars()
-                .take(160)
-                .collect::<String>();
-            Some((preview, false, time, None))
+    let short = |text: &str| {
+        text.chars()
+            .take(160)
+            .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
+            .collect()
+    };
+    let mut last = LastChat {
+        message_at: Some(time),
+        ..Default::default()
+    };
+    if let Some(content) = row.get_ref(1)?.as_str_or_null()? {
+        last.preview = short(content.trim());
+        if matches!(row.get_ref(4)?.as_str()?, "user" | "notice" | "room") {
+            last.message = preview_text_line(content);
         }
-        // The runner's own words mean nothing to the owner; the page says it in theirs.
-        (Some("failed"), Some(v)) => {
-            if let Some(alert) = v["routine_alert"].as_bool() {
-                let preview = v["message"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .replace(['\r', '\n'], " ")
-                    .chars()
-                    .take(160)
-                    .collect::<String>();
-                Some((preview, true, time, Some(alert)))
-            } else {
-                Some((String::new(), true, time, None))
+    } else {
+        let Some(v) = row
+            .get_ref(3)?
+            .as_str_or_null()?
+            .and_then(|data| serde_json::from_str::<Value>(data).ok())
+        else {
+            return Ok(None);
+        };
+        if row.get_ref(2)?.as_str_or_null()? == Some("failed") {
+            // Only a routine alert has owner-facing failure text.
+            last.failed = true;
+            last.routine_alert = v["routine_alert"].as_bool();
+            if last.routine_alert.is_some() {
+                last.preview = short(v["message"].as_str().unwrap_or_default());
             }
+        } else if let Some(line) = message_line(&v) {
+            // The notification includes every text block; the list shows the latest.
+            last.preview = match v["message"]["content"].as_array() {
+                Some(blocks) if blocks.len() > 1 => {
+                    short(&plain_reply(&display_text(&v).unwrap_or_default()))
+                }
+                _ => line.clone(),
+            };
+            last.message = Some(line);
         }
-        _ => None,
     }
+    Ok((last.failed || !last.preview.is_empty()).then_some(last))
 }
 
 /// Request-local projections shared by the Bot list and task context.
@@ -550,7 +556,7 @@ pub struct BatchData {
     room_members: HashMap<String, Vec<String>>,
     cleaning_up_bots: std::collections::HashSet<String>,
     team_model_prefs: Option<hooks::ModelBatch>,
-    last_chats: Option<HashMap<String, BatchedLastChat>>,
+    last_chats: HashMap<String, LastChat>,
 }
 
 impl BatchData {
@@ -645,63 +651,28 @@ impl BatchData {
             set
         };
         let team_model_prefs = a.hooks.enrichment().load_model_batch(a, c)?;
-        // Batch the latest chat preview across all active bots in one index-seeking query
-        // instead of issuing one SQL query per bot inside `enrich_batched`.
-        let last_chats = if !a.hooks.policy().shared(a) {
-            let mut map = HashMap::new();
-            let mut stmt = c.prepare_cached(
-                "SELECT b.id, ce.kind, ce.content, e.kind, e.data, ce.created_at
-                 FROM bots b
-                 LEFT JOIN bot_metadata m ON m.bot_id = b.id
+        let mut last_chats = HashMap::new();
+        if !a.hooks.policy().shared(a) {
+            let mut stmt = c.prepare_cached(&format!(
+                "SELECT {STATUS_COLUMNS}, b.id FROM bots b
+                 LEFT JOIN bot_metadata meta ON meta.bot_id=b.id
                  LEFT JOIN bot_chat_entries ce ON ce.id = (
-                     SELECT ce2.id FROM bot_chat_entries ce2
-                     LEFT JOIN events e2 ON e2.id = ce2.event_id
-                     WHERE ce2.bot_id = b.id
-                       AND (ce2.kind = 'user_message' OR e2.kind IN ('output', 'failed'))
-                       AND json_extract(e2.data, '$.type') IS NOT 'stream_event'
-                       AND NOT EXISTS(SELECT 1 FROM delegations d
-                           WHERE d.task_id=ce2.task_id AND d.from_bot<>ce2.bot_id)
-                     ORDER BY ce2.id DESC LIMIT 1
+                     SELECT ce.id {PREVIEW_ROWS}
+                     WHERE ce.bot_id=b.id AND {VISIBLE} AND ({STATUS_EVENT} OR e.kind='bot_file')
+                     ORDER BY ce.id DESC LIMIT 1
                  )
-                 LEFT JOIN events e ON e.id = ce.event_id
-                 WHERE m.deleted_at IS NULL",
-            )?;
+                 LEFT JOIN bot_messages m ON m.task_id=ce.task_id
+                 LEFT JOIN events e ON e.id=ce.event_id
+                 WHERE meta.deleted_at IS NULL"
+            ))?;
             let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let bot_id: String = r.get(0)?;
-                let kind: Option<String> = r.get(1)?;
-                let entry = match kind {
-                    None => BatchedLastChat::Resolved {
-                        preview: String::new(),
-                        failed: false,
-                        message_at: None,
-                        routine_alert: None,
-                    },
-                    Some(kind) => {
-                        let content: Option<String> = r.get(2)?;
-                        let event_kind: Option<String> = r.get(3)?;
-                        let data: Option<String> = r.get(4)?;
-                        let time: String = r.get(5)?;
-                        match parse_last_chat_row(&kind, content, event_kind.as_deref(), data, time)
-                        {
-                            Some((preview, failed, message_at, routine_alert)) => {
-                                BatchedLastChat::Resolved {
-                                    preview,
-                                    failed,
-                                    message_at: Some(message_at),
-                                    routine_alert,
-                                }
-                            }
-                            None => BatchedLastChat::NeedsScan,
-                        }
-                    }
-                };
-                map.insert(bot_id, entry);
+            while let Some(row) = rows.next()? {
+                // A tool or an empty reply requires looking further back.
+                if let Some(last) = last_chat(row)? {
+                    last_chats.insert(row.get(5)?, last);
+                }
             }
-            Some(map)
-        } else {
-            None
-        };
+        }
         Ok(Self {
             activity,
             pending_actions,
@@ -723,6 +694,10 @@ impl BatchData {
             team_model_prefs,
             last_chats,
         })
+    }
+
+    pub(crate) fn last_message(&mut self, bot: &str) -> Option<String> {
+        self.last_chats.get_mut(bot)?.message.take()
     }
 
     pub fn chosen_computer(&self, bot: &str) -> Option<&str> {
@@ -868,9 +843,6 @@ pub(crate) fn enrich_batched(
         Some(b) => json!(b.pending_actions.get(&id).copied().unwrap_or(0)),
         None => json!(approvals::pending_count(c, &id)?),
     };
-    bot["last_preview"] = json!("");
-    bot["last_failed"] = json!(false);
-    bot["last_message_at"] = Value::Null;
     if bot["provider"] == rooms::PROVIDER {
         bot["members"] = match batch {
             Some(b) => json!(b.room_members.get(&id).map(Vec::as_slice).unwrap_or(&[])),
@@ -880,54 +852,35 @@ pub(crate) fn enrich_batched(
                 .collect::<Vec<_>>()),
         };
     }
-    if shared_main.is_none() {
-        if let Some(BatchedLastChat::Resolved {
-            preview,
-            failed,
-            message_at,
-            routine_alert,
-        }) = batch
-            .and_then(|b| b.last_chats.as_ref())
-            .and_then(|map| map.get(&id))
-        {
-            bot["last_preview"] = json!(preview);
-            bot["last_failed"] = json!(failed);
-            bot["last_message_at"] = json!(message_at);
-            if let Some(alert) = routine_alert {
-                bot["routine_alert"] = json!(alert);
+    let fallback;
+    let last = if let Some(last) = batch
+        .filter(|_| shared_main.is_none())
+        .and_then(|b| b.last_chats.get(&id))
+    {
+        last
+    } else {
+        let mut q = c.prepare_cached(&format!(
+            "SELECT {STATUS_COLUMNS} {PREVIEW_ROWS}
+             WHERE ce.bot_id=?1 AND (?2 IS NULL OR COALESCE(x.thread_id,'')=?2)
+               AND {VISIBLE} AND {STATUS_EVENT}
+             ORDER BY ce.id DESC"
+        ))?;
+        let mut rows = q.query(params![id, shared_main])?;
+        fallback = loop {
+            let Some(row) = rows.next()? else {
+                break LastChat::default();
+            };
+            if let Some(last) = last_chat(row)? {
+                break last;
             }
-            return Ok(bot);
-        }
-    }
-    let mut q = c.prepare_cached(
-            "SELECT ce.kind,ce.content,e.kind,e.data,ce.created_at FROM bot_chat_entries ce
-             LEFT JOIN events e ON e.id=ce.event_id
-             WHERE ce.bot_id=?1 AND (?2 IS NULL OR COALESCE((SELECT tt.thread_id FROM thread_tasks tt WHERE tt.task_id=ce.task_id),'')=?2)
-             AND json_extract(e.data,'$.type') IS NOT 'stream_event'
-             AND NOT EXISTS(SELECT 1 FROM delegations d WHERE d.task_id=ce.task_id AND d.from_bot<>ce.bot_id)
-             ORDER BY ce.id DESC LIMIT 50",
-        )?;
-    for row in q.query_map(params![id, shared_main], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, Option<String>>(1)?,
-            r.get::<_, Option<String>>(2)?,
-            r.get::<_, Option<String>>(3)?,
-            r.get::<_, String>(4)?,
-        ))
-    })? {
-        let (kind, content, event_kind, data, time) = row?;
-        if let Some((preview, failed, message_at, routine_alert)) =
-            parse_last_chat_row(&kind, content, event_kind.as_deref(), data, time)
-        {
-            bot["last_preview"] = json!(preview);
-            bot["last_failed"] = json!(failed);
-            bot["last_message_at"] = json!(message_at);
-            if let Some(alert) = routine_alert {
-                bot["routine_alert"] = json!(alert);
-            }
-            break;
-        }
+        };
+        &fallback
+    };
+    bot["last_preview"] = json!(last.preview);
+    bot["last_failed"] = last.failed.into();
+    bot["last_message_at"] = json!(last.message_at);
+    if let Some(alert) = last.routine_alert {
+        bot["routine_alert"] = alert.into();
     }
     Ok(bot)
 }
@@ -974,7 +927,8 @@ pub fn plain_reply(text: &str) -> String {
 // Known limit: a single `*` stays, it may be multiplication; a real parser if italics show up.
 pub fn plain(text: &str) -> String {
     let stripped = strip_cat_actions(text);
-    let mut words = Vec::new();
+    let mut words = String::with_capacity(stripped.len().min(4096));
+    let mut first = true;
     for line in stripped.lines().map(str::trim) {
         let ruler = line.contains('-') && line.chars().all(|c| "|-: ".contains(c));
         if line.is_empty() || line.starts_with("```") || ruler {
@@ -988,28 +942,56 @@ pub fn plain(text: &str) -> String {
             .iter()
             .find_map(|mark| line.strip_prefix(mark))
             .unwrap_or(line);
+        let table;
         let mut line = if line.starts_with('|') {
-            let cells = line.split('|').map(str::trim);
-            cells
-                .filter(|cell| !cell.is_empty())
+            table = line
+                .split('|')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
-                .join(" ")
+                .join(" ");
+            table.as_str()
         } else {
-            line.to_string()
+            line
         };
-        // [words](url) and ![words](url) keep the words.
-        while let Some(middle) = line.find("](") {
-            let (Some(open), Some(close)) = (line[..middle].rfind('['), line[middle..].find(')'))
-            else {
+        if !first {
+            words.push(' ');
+        }
+        first = false;
+        let start = words.len();
+        let mut nested;
+        // Keep each label, skipping the URL without shifting the unconsumed tail.
+        while let Some((label, link)) = line.split_once("](") {
+            let Some((_, rest)) = link.split_once(')') else {
                 break;
             };
-            let start = open - usize::from(line[..open].ends_with('!'));
-            line.replace_range(middle..=middle + close, "");
-            line.replace_range(start..=open, "");
+            words.push_str(label);
+            line = &line[label.len()..];
+            let Some(open) = words[start..].rfind('[') else {
+                break;
+            };
+            let open = start + open;
+            let bang = usize::from(words[..open].ends_with('!'));
+            let left = open - bang;
+            words.replace_range(left..=open, "");
+            // A nested label can expose another ]( at either join.
+            if words[..left].ends_with(']') || words.ends_with(']') {
+                let mut tail = words.split_off(start);
+                tail.push_str(rest);
+                nested = tail;
+                line = &nested;
+            } else {
+                line = rest;
+            }
         }
-        words.push(line.replace("**", "").replace("~~", "").replace('`', ""));
+        words.push_str(line);
     }
-    words.join(" ")
+    for mark in ["**", "~~", "`"] {
+        if words.contains(mark) {
+            words = words.replace(mark, "");
+        }
+    }
+    words
 }
 fn private_dir(path: &FsPath) -> std::io::Result<()> {
     crate::service::private_dir(&mut std::fs::DirBuilder::new()).create(path)
@@ -2898,6 +2880,15 @@ mod plain_and_display_tests {
         let projected = plain_reply(&extracted);
         assert_eq!(projected, "Conclusion above card. Summary 42 items");
         assert!(!projected.contains("genmubot-card"));
+    }
+
+    #[test]
+    fn plain_keeps_nested_labels_and_unfinished_links_on_their_own_line() {
+        assert_eq!(plain("![α [β](two) γ](one) [next](./x)"), "α β γ next");
+        assert_eq!(plain("前缀 [A][](url)(target)"), "前缀 A");
+        assert_eq!(plain("[]](x)(y)"), "](y)");
+        assert_eq!(plain("[dangling\nfoo](url)"), "[dangling foo](url)");
+        assert_eq!(plain("**[A](url)** | [open](…"), "A | [open](…");
     }
 
     #[test]

@@ -153,6 +153,63 @@ async fn the_bot_list_updates_its_preview_while_the_output_writer_is_open() {
 }
 
 #[tokio::test]
+async fn bot_status_preview_uses_the_visible_prompt_in_the_list_and_detail() {
+    let (a, _d) = fixture();
+    let check = || async {
+        let Json(list) = list(State(a.clone())).await.unwrap();
+        let entry = &list["bots"][0];
+        assert_eq!(entry["last_message_preview"], "Visible title");
+        assert_eq!(entry["last_preview"], "Visible title");
+        assert_eq!(
+            bot(&a, &a.db(), "b").unwrap()["last_preview"],
+            "Visible title"
+        );
+    };
+    let add = |key, prompt, payload| {
+        insert_from(&a, &a.db(), "b", key, prompt, "", payload, "user").unwrap()
+    };
+    let main = add(
+        "visible",
+        "internal template",
+        r#"{"display_content":"Visible title"}"#,
+    );
+    check().await;
+    add("blank", "private template", r#"{"display_content":" "}"#);
+    check().await;
+    add("hidden", "invisible prompt", r#"{"hidden":true}"#);
+    check().await;
+    let job = add("job", "background job", "{}");
+    a.db()
+        .execute("INSERT INTO thread_tasks VALUES(?1,'bg:job')", [&job])
+        .unwrap();
+    check().await;
+    let old = add("old", "old tab", "{}");
+    threads::place(&a.db(), "b", "old-tab", &old).unwrap();
+    a.db()
+        .execute("INSERT INTO closed_bot_threads VALUES('old-tab')", [])
+        .unwrap();
+    check().await;
+    event(
+        &a.db(),
+        &main,
+        "output",
+        json!({"type":"item.completed",
+        "item":{"type":"reasoning","text":"private notes"}}),
+    )
+    .unwrap();
+    check().await;
+    event(
+        &a.db(),
+        &main,
+        "output",
+        json!({"type":"result",
+        "is_error":true,"result":"internal error"}),
+    )
+    .unwrap();
+    check().await;
+}
+
+#[tokio::test]
 async fn the_list_uses_visible_chat_messages_across_open_tabs() {
     let (a, _d) = fixture();
     let task = {

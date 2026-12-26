@@ -22,7 +22,7 @@ pub use execution::plan_start;
 pub use execution::plan_without_cli_session;
 pub use execution::{clip, drain, handoff, last_reply, resume_waiting};
 pub(crate) use execution::{
-    ready_bot, recovery, retry_sources, unconfirmed, HANDOFF_HEADER, READY,
+    ready_bot, recovery, retry_sources, unconfirmed, DISPLAY_ENTRY, HANDOFF_HEADER, READY,
 };
 pub use messages::{
     cancel_queued, edit_queued, enqueue, enqueue_approval_result, enqueue_greeting, enqueue_in,
@@ -256,14 +256,9 @@ fn list_for_sync(a: &App, reader: Option<String>, reader_admin: Option<bool>) ->
     // Only the entry's own read names a reader; a person's request never reaches this list.
     let shared = a.hooks.policy().shared(a);
     let reader = reader.filter(|_| shared);
-    let batch = bot_config::BatchData::load(a, &c)?;
+    let mut batch = bot_config::BatchData::load(a, &c)?;
     let rows = all_inner(a, &c, &batch)?;
     let mut previews = a.live_previews.snapshot(a, &c)?;
-    let mut batched_previews = if !shared {
-        previews.latest_messages_all(&c)?
-    } else {
-        HashMap::new()
-    };
     // What its widgets' schedules have to tell the owner, for a desktop client's notifications.
     let mut reminders = HashMap::<String, Vec<Value>>::new();
     for reminder in a.reminders.fresh(crate::time_util::now()) {
@@ -309,7 +304,12 @@ fn list_for_sync(a: &App, reader: Option<String>, reader_admin: Option<bool>) ->
             .unwrap_or_default();
         let own: Vec<&str> = own.iter().map(String::as_str).collect();
         if !shared {
-            bot["last_message_preview"] = batched_previews.remove(&id).unwrap_or_default().into();
+            // A live delta can be newer than the persisted notification.
+            bot["last_message_preview"] = match batch.last_message(&id) {
+                Some(line) if !previews.working.contains_key(&id) => line,
+                _ => previews.latest_message(&c, &id, None, None)?,
+            }
+            .into();
         } else if let (Some(reader), Some(admin)) = (&reader, reader_admin) {
             bot["last_message_preview"] = previews
                 .latest_message(&c, &id, Some(&[main]), None)?

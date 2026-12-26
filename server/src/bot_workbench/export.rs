@@ -116,11 +116,10 @@ pub fn render_thread_markdown(
     let sql = format!(
         "SELECT ce.task_id,
                 ce.kind,
-                ce.content,
+                CASE WHEN ce.kind='user_message' THEN {} END,
                 COALESCE(strftime('%Y-%m-%d %H:%M', ce.created_at), replace(substr(ce.created_at, 1, 16), 'T', ' ')),
                 e.kind,
                 e.data,
-                bm.payload,
                 tb.name
          FROM bot_chat_entries ce
          LEFT JOIN events e ON e.id = ce.event_id
@@ -132,6 +131,7 @@ pub fn render_thread_markdown(
            AND {}
            AND (e.kind IS NOT 'output' OR json_extract(e.data, '$.type') IS NOT 'stream_event')
          ORDER BY ce.id ASC",
+        execution::DISPLAY_ENTRY,
         threads::entry_shown("ce.task_id", "ce.bot_id"),
         execution::VISIBLE_USER_ENTRY_SQL
     );
@@ -145,7 +145,6 @@ pub fn render_thread_markdown(
             r.get::<_, Option<String>>(4)?,
             r.get::<_, Option<String>>(5)?,
             r.get::<_, Option<String>>(6)?,
-            r.get::<_, Option<String>>(7)?,
         ))
     })?;
 
@@ -158,10 +157,9 @@ pub fn render_thread_markdown(
             truncated = true;
             break;
         }
-        let (task_id, kind, content, ts, event_kind, event_data, payload, speaker_name) = row?;
+        let (task_id, kind, content, ts, event_kind, event_data, speaker_name) = row?;
         if kind == "user_message" {
-            let body = execution::user_message_text(payload.as_deref(), content);
-            let body = body.trim();
+            let body = content.as_deref().unwrap_or_default().trim();
             if !body.is_empty() {
                 let body = crate::upgrade::without_secrets(body);
                 collected += body.len();
@@ -401,12 +399,13 @@ mod tests {
             c.execute(
                 "INSERT INTO bot_messages(id, bot_id, request_id, task_id, payload, continuation, continuation_reason)
                  VALUES('m1','b','r1','t1',?1,'new',''),
-                       ('m2','b','r2','t2','{}','new',''),
+                       ('m2','b','r2','t2',?3,'new',''),
                        ('m3','b','r3','t3','{}','handoff',''),
                        ('m4','b','r4','t4',?2,'new','')",
                 params![
                     json!({ "display_content": "帮我看看这个 PR" }).to_string(),
                     json!({ "hidden": true }).to_string(),
+                    json!({ "display_content": " " }).to_string(),
                 ],
             )
             .unwrap();
@@ -414,7 +413,8 @@ mod tests {
             // User message for t1
             c.execute(
                 "INSERT INTO bot_chat_entries(bot_id, task_id, source_key, kind, content, created_at)
-                 VALUES('b','t1','prompt:t1','user_message','raw turn one','2026-05-01T08:15:00.000Z')",
+                 VALUES('b','t1','prompt:t1','user_message','raw turn one','2026-05-01T08:15:00.000Z'),
+                       ('b','t2','prompt:t2','user_message','private template','2026-05-01T08:19:00.000Z')",
                 [],
             )
             .unwrap();
@@ -534,6 +534,7 @@ mod tests {
         assert!(markdown.contains("## Dev / Bot: v1 · 2026-05-01 08:25\n\n续接摘要内容"));
         assert!(!markdown.contains("DELTA_NOISE"));
         assert!(!markdown.contains("secret hidden"));
+        assert!(!markdown.contains("private template"));
 
         // POST /export-space writes first file and notifies space.live
         let Json(first) = export_to_space(
