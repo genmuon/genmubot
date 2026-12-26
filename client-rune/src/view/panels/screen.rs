@@ -2888,6 +2888,7 @@ fn picture(s: &State, k: &Kit, held: bool) -> El {
         k,
         rune::text_input(&s.screen.keyboard, crate::theme::font(k, 13.0, 400.0))
             .key("screen-keyboard")
+            .label(format!("{}, {}", tr("远程屏幕"), tr("键盘")))
             .without_field_menu()
             .w_full()
             .color(rune::Color::TRANSPARENT)
