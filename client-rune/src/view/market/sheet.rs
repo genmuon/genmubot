@@ -564,15 +564,26 @@ fn template_row_with_face(
                 .wrap_anywhere(),
         )
     };
+    // Keep the face and the description together. Reserve a dozen letters beside the
+    // 32 pt face before letting translated actions share the line.
+    let details = row()
+        .grow(1.0)
+        .flex_basis(40.0 + 12.0 * crate::theme::line(k, 13.0))
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(face)
+        .child(words);
     row()
         .key(key)
         .w_full()
         .min_h(32.0)
         .py(4.0)
-        .gap(8.0)
+        .gaps(4.0, 8.0)
+        .flex_wrap()
+        .justify_end()
         .center_y()
-        .child(face)
-        .child(words)
+        .child(details)
         .child(keys)
 }
 
@@ -1535,6 +1546,41 @@ mod tests {
         let key = rt.presented("go").unwrap().0;
         assert!(words[0] + words[2] <= key[0], "{words:?} {key:?}");
         assert!(words[3] > 24.0, "on two lines: {words:?}");
+    }
+
+    #[test]
+    fn narrow_templates_keep_the_name_and_summary_together_above_wide_actions() {
+        let mut rt = Runtime::new(
+            State::default(),
+            |_, _| {
+                rune::col().w_full().child(template_row_with_face(
+                    &crate::theme::kit(false),
+                    "row".into(),
+                    el().size(32.0, 32.0),
+                    "Recherche- und Analyseassistent",
+                    "Sammelt Informationen und vergleicht Optionen".into(),
+                    el().key("action").size(96.0, 32.0),
+                ))
+            },
+            (240.0, 740.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let [x, y, w, _] = rt.presented("action").unwrap().0;
+        let elements = rt.elements();
+        let summary = elements
+            .iter()
+            .find(|e| e.text.as_deref().is_some_and(|s| s.starts_with("Sammelt")))
+            .unwrap();
+        let [_, top, width, height] = summary.rect;
+        assert!(
+            width >= 195.0 && top + height <= y,
+            "{:?}, {y}",
+            summary.rect
+        );
+        assert!((x + w - 240.0).abs() < 0.5);
     }
 
     #[test]

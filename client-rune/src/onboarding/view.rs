@@ -923,7 +923,7 @@ pub(super) fn choice_card(
                 .child({
                     let name = text(name).font(title).color(ink).grow(1.0).min_w(0.0);
                     if server {
-                        name.wrap_anywhere().max_lines(2)
+                        name.wrap_anywhere().max_lines(3)
                     } else {
                         name.max_lines(1).truncate()
                     }

@@ -1023,7 +1023,8 @@ fn list_row(
                     } else {
                         k.c.text_muted
                     })
-                    .truncate()
+                    .wrap_anywhere()
+                    .max_lines(2)
                     .shrink()
                     .min_w(0.0),
             )

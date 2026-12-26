@@ -4430,11 +4430,21 @@ mod localization_tests {
 
     #[test]
     #[ignore = "changes the process language; run localization_tests serially"]
-    fn narrow_storage_and_approval_labels_never_run_into_the_value() {
+    fn narrow_labels_leave_room_for_the_value_and_keep_their_words() {
         let _guard = LanguageGuard;
+        let providers = |s: &mut State| {
+            settings(s);
+            s.panel = Some("providers".into());
+            ed(s, "settings-mobile-reading", "on");
+        };
         for (lang, root, setup) in [
             ("de", "usage-storage-chats", usage_storage as fn(&mut State)),
             ("fr", "approval-payload", bot_list),
+            ("fr", "onboarding-host-nas", setup_servers),
+            ("ru", "onboarding-host-home", setup_servers_offline),
+            ("it", "provider-toggle-claude", providers),
+            ("ru", "provider-toggle-opencode", providers),
+            ("ru", "main-bot-starter-", connect_service),
         ] {
             genmubot_client_core::i18n::set_language(lang);
             let mut s = State {
@@ -4452,7 +4462,7 @@ mod localization_tests {
                     && let Some([width, _]) = el.text_size
                 {
                     assert!(
-                        el.wrap || width <= el.rect[2] + 1.0,
+                        !el.text_cut && (el.wrap || width <= el.rect[2] + 1.0),
                         "{lang} {root} {:?}",
                         el.text
                     );
