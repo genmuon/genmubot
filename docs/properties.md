@@ -11,6 +11,8 @@ Run Rust tests by name with `cargo test --manifest-path <crate>/Cargo.toml <name
 
 | Source | Invariant | How it holds | Test |
 |---|---|---|---|
+| Message acknowledgements | Retrying an accepted send reads its existing task and current queue state, scoped to the same author, Bot and thread. | Counterexample | `lost_receipts_recover_three_inputs_across_one_checkpoint` |
+| Conversation sync | A late acknowledgement cannot reopen a settled task. A pending question must refresh when another device answers it. | Counterexample | `an_older_send_ack_never_reopens_a_finished_or_waiting_turn`, `a_recovered_queue_uses_the_server_target_and_flags` |
 | Device models | A blocked CLI or a rejected login cannot supply a model even when subscription discovery found one. | Counterexample | `a_machine_subscription_cannot_override_a_bot_block_or_a_failed_login` |
 | Model source | Device, workspace and effective policy select one model list for display and dispatch. | Exhaustive | `model_source_changes_only_with_the_effective_device_and_policy` |
 | Turn errors | Key rejection, CLI sign-in, model access and temporary outages have distinct recovery paths. A takeover replaces the previous attempt's failure. | Counterexample | `key_refusal_is_not_an_expired_cli_session`, `vendor_model_denial_does_not_tell_the_user_to_replace_a_key` |
