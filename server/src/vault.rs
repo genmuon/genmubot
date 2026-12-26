@@ -1852,7 +1852,7 @@ mod tests {
             serde_json::from_str::<Value>(&keys["MAIL"]).unwrap(),
             fields
         );
-        let redactions = a.hooks.execution().vault_tokens(&keys);
+        let redactions = vault_tokens(keys.values().map(String::as_str));
         assert!(redactions.contains(&keys["MAIL"]));
         assert!(redactions.iter().any(|secret| secret == VALUE));
     }

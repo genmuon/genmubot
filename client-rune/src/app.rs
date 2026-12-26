@@ -34,7 +34,6 @@ fn can_defer_business_poll(state: &State, time: f64, motion_changed: bool) -> bo
         || state.island_dock.has_mail_window(&state.islands)
         || state.island_dock.has_pending_window_work()
         || state.waiting_retry.is_some_and(|(at, _)| now >= at)
-        || state.old_data_due.is_some_and(|due| now >= due)
     {
         return false;
     }

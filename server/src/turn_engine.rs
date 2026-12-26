@@ -2655,7 +2655,7 @@ async fn start_turn_checkpoints(
         && !meta.background
         && prepared.computer.is_none()
         && !cfg!(test)
-        && !a.hooks.test().is_some_and(|t| t.skip_checkpoints()))
+        && !a.hooks.test())
     .then(|| {
         let root = std::path::PathBuf::from(&meta.project);
         (checkpoints::store(data, &root), root)
@@ -3340,7 +3340,7 @@ async fn execute_prepared_turn(
         permission_prompt: lease.as_ref().is_some_and(|l| l.has_permission_prompt()),
         redact: kept
             .into_iter()
-            .chain(a.hooks.execution().vault_tokens(&vault_keys))
+            .chain(vault::vault_tokens(vault_keys.values().map(String::as_str)))
             .chain(lease.as_ref().map(|l| l.config().token.clone()))
             .collect(),
         vault_keys,

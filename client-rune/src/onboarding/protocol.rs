@@ -71,9 +71,6 @@ pub(crate) enum Call {
     },
     /// Asked once signed in: a primary set up before opens straight away.
     Session,
-    /// The primary is gone: this computer takes over from a backup or with nothing (`None`
-    /// asks how far it is).
-    Move(Option<Value>),
     Team {
         company: String,
         user: String,
@@ -127,7 +124,6 @@ pub(crate) enum Kind {
     SelectOwnedTeam,
     RetryTeamDeletion,
     Session,
-    Move,
     Team,
     TeamResume,
     Providers,
@@ -219,16 +215,6 @@ impl Call {
                 });
                 (Kind::Hosts, hosts)
             }
-            Self::Move(body) => (
-                Kind::Move,
-                match hooks.policy().primary_server_path {
-                    Some(path) => match body {
-                        Some(body) => api.post_slow(path, body, 65),
-                        None => api.get(path),
-                    },
-                    None => Err(String::new()),
-                },
-            ),
             Self::Select(host) => {
                 let result = match host {
                     Some(id) => api.post_slow("/desktop-setup/connect", json!({"id":id}), 65),

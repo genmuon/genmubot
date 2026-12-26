@@ -1487,7 +1487,7 @@ fn no_press_around_a_chat_takes_the_keyboard_from_the_message_box() {
             }}),
         ];
     }
-    let scenes: [fn(&mut State); 29] = [
+    let scenes: [fn(&mut State); 28] = [
         fixtures::chat,
         fixtures::questions,
         fixtures::reply_cards,
@@ -1526,7 +1526,6 @@ fn no_press_around_a_chat_takes_the_keyboard_from_the_message_box() {
         },
         fixtures::widgets,
         fixtures::update_ready,
-        fixtures::old_data,
         fixtures::chat_dev_corner,
     ];
     let press_all = |scenes: &[fn(&mut State)]| {

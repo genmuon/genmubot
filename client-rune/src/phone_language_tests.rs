@@ -13,7 +13,6 @@ type Scene = (String, Box<dyn Fn(&mut State) + Sync>);
 /// A phone never draws these, by the nearest key: only a long error in them is checked.
 const DESKTOP_ONLY: &[&str] = &[
     "onboarding-local",
-    "onboarding-replace",
     "update-",
     "desktop-update-",
     "startup-update",

@@ -365,7 +365,7 @@ pub fn rates(a: &App, c: &Connection) -> Value {
         .is_some_and(|kept| now.saturating_sub(kept["at"].as_u64().unwrap_or(0)) < 86_400);
     if !fresh
         && !cfg!(test)
-        && !a.hooks.test().is_some_and(|t| t.skip_external_network())
+        && !a.hooks.test()
         && !a
             .rates_refreshing
             .swap(true, std::sync::atomic::Ordering::SeqCst)

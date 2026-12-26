@@ -303,7 +303,6 @@ pub struct App {
     pub desktop_origin: Option<String>,
     pub desktop_primary: Option<desktop_setup::LocalPrimary>,
     pub space: Arc<space::Hub>,
-    pub primary_replacement: bool,
     pub cached_language: CachedLanguage,
 }
 pub type CachedLanguage = Arc<std::sync::RwLock<Option<(u64, Option<&'static str>)>>>;

@@ -45,10 +45,6 @@ pub fn app_with_bundle(c: Connection, bundle: ServerBundle) -> App {
         tool_provider,
         space_ext,
     } = bundle;
-    let hook_test_connectors = hooks
-        .test()
-        .is_some_and(|t| t.allow_connector_test_overrides());
-    let primary_replacement = hooks.lifecycle().primary_replacement_default();
     App {
         db: Arc::new(Mutex::new(c)),
         read_db,
@@ -70,7 +66,6 @@ pub fn app_with_bundle(c: Connection, bundle: ServerBundle) -> App {
             std::path::PathBuf::from("data/Genmubot"),
             std::path::PathBuf::from(hooks::TEAM_FILES),
         )),
-        primary_replacement,
         bot_creation: Default::default(),
         plan_reads: Default::default(),
         csrf: Uuid::new_v4().to_string(),
@@ -85,7 +80,7 @@ pub fn app_with_bundle(c: Connection, bundle: ServerBundle) -> App {
         drain_lock: Default::default(),
         connectors: Arc::new(connectors::Hub::new_for_app(
             credentials::Store::memory(),
-            hook_test_connectors,
+            hooks.test(),
         )),
         channels,
         tool_provider,
@@ -362,13 +357,9 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
     // Headless hosts serve desktop clients too; nothing connects until the owner shares it.
     let hooks = a.hooks.clone();
     hooks.lifecycle().configure_remote_host(&mut a);
-    let hook_test = a
-        .hooks
-        .test()
-        .is_some_and(|t| t.allow_connector_test_overrides());
     a.connectors = Arc::new(connectors::Hub::new_for_app(
         credentials::Store::open(data.join("credentials.json"))?,
-        hook_test,
+        a.hooks.test(),
     ));
     if desktop {
         // Node keys stay with the machine, separately from a primary backup or migration.
@@ -492,7 +483,7 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
         islands::spawn_scheduler(a.clone());
         channels::spawn_all(&a);
         node::take_back(&a);
-        a.hooks.lifecycle().start_background_tasks(&a, false)?;
+        a.hooks.lifecycle().start_background_tasks(&a)?;
     } else {
         drop(preopened_db);
     }

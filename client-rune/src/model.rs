@@ -1072,7 +1072,6 @@ pub enum Action {
     /// Adds the connector's own widget (`github`, `notion`, `calendar`), or finds the one there is.
     CreateConnectorIsland(String),
     SaveSettings(Value),
-    OldData(bool),
     MoveSpace(String),
     SaveUsageBudget {
         daily_usd: Option<f64>,
@@ -1224,7 +1223,6 @@ impl Action {
                 | Self::DeleteIsland(_)
                 | Self::CreateConnectorIsland(_)
                 | Self::SaveSettings(_)
-                | Self::OldData(_)
                 | Self::MoveSpace(_)
                 | Self::SaveUsageBudget { .. }
                 | Self::CreateBackup { .. }
@@ -1403,8 +1401,6 @@ pub struct State {
     pub waiting_retry: Option<(Instant, u32)>,
     /// Frozen batch confirmation snapshot for the desktop waiting tray: `(decision, items)`.
     pub(crate) waiting_batch_confirm: Option<(String, Vec<BatchActionItem>)>,
-    /// When to ask again how importing the old primary's data is going.
-    pub old_data_due: Option<Instant>,
     /// While the providers page shows: when to read its list again.
     pub providers_due: Option<Instant>,
     pub bots_loaded: bool,
@@ -1786,7 +1782,6 @@ impl Default for State {
             waiting_batch_confirm: None,
             review: None,
             review_done_until: None,
-            old_data_due: None,
             providers_due: None,
             bots_loaded: false,
             snapshot_preview: false,

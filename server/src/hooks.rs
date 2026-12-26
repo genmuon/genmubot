@@ -591,11 +591,6 @@ pub enum GenmuSetupStep {
     Verify,
 }
 
-pub enum PrimaryMoveAction {
-    Progress,
-    Start { headers: HeaderMap, body: Value },
-}
-
 #[derive(Clone, Copy, Default)]
 pub struct CentralHeaders<'a> {
     pub bot: Option<&'a str>,
@@ -659,39 +654,6 @@ pub enum CentralReadQuery<'a> {
 pub enum CentralThreadLookup<'a> {
     MainForBot { app: &'a App, bot: &'a str },
     ForTask { db: &'a Connection, task: &'a str },
-}
-
-/// Test-only runtime overrides. Never implemented in production or debug builds (`NoopServerHooks`
-/// and release/debug `EnterpriseServerHooks` return `None`); only `#[cfg(test)]` test harnesses
-/// in downstream crates may provide an implementation.
-pub trait TestHooks: Send + Sync {
-    fn allow_loopback_http(&self) -> bool {
-        false
-    }
-
-    fn allow_connector_test_overrides(&self) -> bool {
-        false
-    }
-
-    fn skip_external_network(&self) -> bool {
-        false
-    }
-
-    fn skip_checkpoints(&self) -> bool {
-        false
-    }
-
-    fn skip_engine_launch(&self) -> bool {
-        false
-    }
-
-    fn skip_cli_discovery_dir(&self) -> bool {
-        false
-    }
-
-    fn skip_team_opencode_sandbox(&self) -> bool {
-        false
-    }
 }
 
 pub trait TelemetryHooks: Send + Sync {
@@ -822,8 +784,11 @@ pub trait ServerHooks: Any + Send + Sync + 'static {
     fn telemetry(&self) -> &dyn TelemetryHooks {
         &NoopTelemetryHooks
     }
-    fn test(&self) -> Option<&dyn TestHooks> {
-        None
+    /// Whether a downstream crate's tests are running: they link this crate built without
+    /// `cfg(test)`. Override it only under `#[cfg(test)]`. It keeps engines and the network off
+    /// and allows plain HTTP to the loopback.
+    fn test(&self) -> bool {
+        false
     }
     fn fork_fresh(&self) -> Arc<dyn ServerHooks>;
 }
@@ -1026,10 +991,6 @@ pub trait LifecycleHooks: Send + Sync {
         true
     }
 
-    fn primary_replacement_default(&self) -> bool {
-        false
-    }
-
     fn init_db(&self, _c: &Connection) -> rusqlite::Result<()> {
         Ok(())
     }
@@ -1053,7 +1014,7 @@ pub trait LifecycleHooks: Send + Sync {
         })
     }
 
-    fn start_background_tasks(&self, _a: &App, _replaced: bool) -> rusqlite::Result<()> {
+    fn start_background_tasks(&self, _a: &App) -> rusqlite::Result<()> {
         Ok(())
     }
 
@@ -1073,30 +1034,6 @@ pub trait LifecycleHooks: Send + Sync {
 
     fn remote_session_check(&self, _a: &App) -> Box<dyn Fn() -> bool + Send + Sync + 'static> {
         Box::new(|| false)
-    }
-
-    fn primary_move<'a>(
-        &'a self,
-        a: &'a App,
-        action: PrimaryMoveAction,
-    ) -> BoxFuture<'a, ApiResult> {
-        match action {
-            PrimaryMoveAction::Progress => Box::pin(async move {
-                let here = if !a.desktop {
-                    Value::Null
-                } else {
-                    json!(a.desktop_primary.is_some())
-                };
-                Ok(Json(json!({
-                    "state": "idle",
-                    "here": here,
-                    "supports_replace": false,
-                })))
-            }),
-            PrimaryMoveAction::Start { .. } => {
-                Box::pin(async { Err(ApiError(StatusCode::NOT_FOUND, "没有找到".into())) })
-            }
-        }
     }
 
     fn genmu_access<'a>(&'a self, _a: &'a App) -> BoxFuture<'a, Result<Option<String>, ApiError>> {
@@ -2058,10 +1995,6 @@ pub trait ExecutionHooks: Send + Sync {
 
     fn vault_redactions(&self, _input: &FsPath) -> io::Result<Vec<String>> {
         Ok(Vec::new())
-    }
-
-    fn vault_tokens(&self, keys: &BTreeMap<String, String>) -> Vec<String> {
-        crate::vault::vault_tokens(keys.values().map(String::as_str))
     }
 
     #[cfg(unix)]

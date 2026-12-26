@@ -150,7 +150,7 @@ async fn account(a: &crate::App, hub: &Hub, id: &str) -> Result<Account, String>
     authenticate(a, hub, id, saved(&hub.store, id)?).await
 }
 fn allow_loopback_plain(a: &App) -> bool {
-    cfg!(test) || a.hooks.test().is_some_and(|t| t.allow_loopback_http())
+    cfg!(test) || a.hooks.test()
 }
 async fn authenticate(a: &App, hub: &Hub, id: &str, mut acct: Account) -> Result<Account, String> {
     acct.allow_loopback_plain = allow_loopback_plain(a);

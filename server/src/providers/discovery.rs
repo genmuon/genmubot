@@ -13,7 +13,7 @@ pub(super) const CLAUDE_INIT: &[u8] =
 /// Without a private data folder nothing starts.
 fn own_folder(a: &App) -> Option<PathBuf> {
     // Tests never touch the real data folder.
-    if cfg!(test) || a.hooks.test().is_some_and(|t| t.skip_cli_discovery_dir()) {
+    if cfg!(test) || a.hooks.test() {
         return Some(std::env::temp_dir());
     }
     let data = if cfg!(windows) {

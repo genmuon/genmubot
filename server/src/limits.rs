@@ -64,11 +64,7 @@ impl Limits {
         a: &App,
         provider: &'static str,
     ) -> Option<tokio::task::JoinHandle<()>> {
-        if cfg!(test)
-            || a.hooks.test().is_some_and(|t| t.skip_external_network())
-            || !crate::runner::ENABLED
-            || a.cli.upgrading(provider)
-        {
+        if cfg!(test) || a.hooks.test() || !crate::runner::ENABLED || a.cli.upgrading(provider) {
             return None;
         }
         let now = crate::time_util::now();

@@ -699,11 +699,6 @@ pub fn step_back(s: &mut State) -> bool {
             return true;
         }
     }
-    if s.panel.as_deref() == Some(storage::PAGE)
-        && s.with_hooks(|h, s| h.navigation().primary_server_step_back(s))
-    {
-        return true;
-    }
     if s.backup_delete_confirm.is_some()
         || s.backup_import_confirm.is_some()
         || s.backup_export_confirm.is_some()
@@ -736,7 +731,6 @@ fn leave_settings_page(s: &mut State, next_panel: Option<&str>) {
         storage::clear_transfer(s);
         s.edits.remove(storage::PICKED);
         s.backup_delete_confirm = None;
-        s.with_hooks(|h, s| h.navigation().primary_server_clear(s));
     }
     // The company's own providers page has no panel: what opens over it leaves its form alone.
     if s.panel.as_deref() == Some("providers") && next_panel != Some("providers") {

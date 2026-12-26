@@ -1,6 +1,6 @@
 //! Copies of the data in ~/.genmubot/backups: one a day, and one before the data is upgraded.
-//! They live outside the data folder, so replacing that folder keeps them. A daily copy, or the
-//! one an old primary hands over, is what a new primary is set up from (`restore`).
+//! They live outside the data folder, so replacing that folder keeps them. A daily copy, or one
+//! made by hand, is what another computer is set up from (`restore`).
 use crate::attachments::workspace_files as workspace_fs;
 use crate::service;
 use rusqlite::Connection;
@@ -52,7 +52,7 @@ const IMPORTING: &str = ".import-";
 /// In the data folder until an import is over (`Import`).
 const UNFINISHED: &str = "import-unfinished";
 
-/// Usage records: a moved primary keeps them, a daily copy can do without.
+/// Usage records: a full copy made by hand keeps them, a daily copy can do without.
 const USAGE: &str = "usage.sqlite3";
 const WORKSPACES: &str = "bot-workspaces";
 const CREDENTIALS: &str = "credentials.json";
@@ -93,7 +93,7 @@ pub enum Scope<'a> {
     Daily,
     /// Before replacing local data: keep the usage records too. Restore sets the space aside.
     BeforeMove,
-    /// Handing the primary over: all of it, with the usage records and this space folder.
+    /// A full copy made by hand: all of it, with the usage records and this space folder.
     Move(&'a Path),
 }
 
@@ -272,8 +272,7 @@ fn take_locked(
             fs::create_dir(partial.join(WORKSPACES))?;
         }
         // The Bots' folders on the owner's other desktops, as last fetched (work computers): in
-        // the daily backup, to a primary taking this one's place, and kept before a move replaces
-        // them.
+        // daily and manual copies, and kept before an import replaces them.
         let elsewhere = WORK_ELSEWHERE;
         if matches!(scope, Scope::BeforeMove) && data.join(elsewhere).exists() {
             copy_tree(&data.join(elsewhere), &partial.join(elsewhere))?;
@@ -908,7 +907,7 @@ fn stage(
         _ => {}
     }
     copy_tree(&from.join(WORKSPACES), &folders)?;
-    // A copy fetched from the old primary has its folders made anew; Bots need them private.
+    // A copy unpacked from an archive has its folders made anew; Bots need them private.
     #[cfg(unix)]
     if folders.exists() {
         use std::os::unix::fs::PermissionsExt;

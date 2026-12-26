@@ -1350,13 +1350,7 @@ fn checked_policy(
     if !model_allowed(launch, team_opencode, team_policy.as_deref()) {
         return Err(crate::providers::COMPANY_MODEL_REQUIRED);
     }
-    if cfg!(test)
-        || launch
-            .app
-            .hooks
-            .test()
-            .is_some_and(|t| t.skip_engine_launch())
-    {
+    if cfg!(test) || launch.app.hooks.test() {
         return Err("Engines never start in unit tests");
     }
     Ok(team_policy)

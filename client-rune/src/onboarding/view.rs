@@ -1966,71 +1966,20 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                         &tr("先在电脑上打开 Genmubot，用同一账号登录并保持在线，再回到这里刷新。"),
                     ));
                 }
-                card = card.child(list.child(sign_out()));
-                if let Some(hint) = offline_hint(o) {
-                    card = card.child(label(k, &hint));
-                }
-            } else {
-                if !o.workbenches() && o.primary.is_none() {
-                    list = list.child(choice(
-                        k,
-                        "onboarding-local",
-                        &crate::view::icons::MONITOR_BOLD,
-                        tr("使用本设备"),
-                        None,
-                        busy || o.moving["state"] == "working",
-                        |s| s.onboarding.select(None),
-                    ));
-                } else if o.can_take_over() {
-                    // Not a second primary: the relay hands this one's role over, and the old
-                    // one stops taking work if it ever comes back (`view::panels::primary_server`).
-                    list = list.child(choice(
-                        k,
-                        "onboarding-replace",
-                        &crate::view::icons::MONITOR_BOLD,
-                        tr("换成这台电脑"),
-                        None,
-                        busy || o.moving["state"] == "working",
-                        |s| {
-                            let onboarding = &mut s.onboarding;
-                            if onboarding.recovering.take().is_none() {
-                                onboarding.recovering = onboarding.primary.clone();
-                            }
-                        },
-                    ));
-                }
-                card = card.child(list.child(sign_out()));
-                if let Some(hint) = offline_hint(o) {
-                    card = card.child(label(k, &hint));
-                }
-                if let Some(words) = s.hooks.navigation().primary_server_words(&o.moving) {
-                    card = card.child(label(k, &words));
-                } else if o.recovering.is_some() && o.can_take_over() {
-                    card = card
-                        .child(label(
-                            k,
-                            &tr("原来的主服务器会被换下，以后开机也不再接活。Bot、对话和文件从它的备份文件夹恢复；没有备份就从空开始。"),
-                        ))
-                        .child(actions([
-                            crate::theme::Button::new(tr("从备份恢复"))
-                                .variant(ButtonVariant::Neutral)
-                                .control_size(ControlSize::Large)
-                                .disabled(busy)
-                                .on_press_tx(|s: &mut State, tx: &mut rune::Tx| {
-                                    crate::view::panels::pick_folder(
-                                        s,
-                                        tx,
-                                        "选择备份文件夹",
-                                        |s, folder| s.onboarding.take_over(json!({"from": folder})),
-                                    )
-                                })
-                                .build(k)
-                                .key("onboarding-move-backup"),
-                            button(k, "onboarding-move-empty", &tr("从空开始"), busy, |s| {
-                                s.onboarding.take_over(json!({"empty": true}))
-                            }),
-                        ]));
-                }
+            } else if !o.workbenches() && o.primary.is_none() {
+                list = list.child(choice(
+                    k,
+                    "onboarding-local",
+                    &crate::view::icons::MONITOR_BOLD,
+                    tr("使用本设备"),
+                    None,
+                    busy,
+                    |s| s.onboarding.select(None),
+                ));
+            }
+            card = card.child(list.child(sign_out()));
+            if let Some(hint) = offline_hint(o) {
+                card = card.child(label(k, &hint));
             }
         }
         Phase::Models if o.job.is_some() => {
