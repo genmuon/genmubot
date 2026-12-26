@@ -41,8 +41,8 @@ pub fn pack(file: impl AsRef<Path>) {
     pack_bytes(name, &fs::read(file).unwrap());
 }
 
-/// For build.rs: deflates `file` into `OUT_DIR`, skipping re-compression when the cached output
-/// is already newer than both the source file and `build.rs` for the same build profile.
+/// For build.rs: deflates `file` into `OUT_DIR`, skipping re-compression when that was last done
+/// after the latest change to both the source file and `build.rs`, for the same build profile.
 pub fn pack_cached(file: impl AsRef<Path>) {
     let src = file.as_ref();
     println!("cargo:rerun-if-changed={}", src.display());
@@ -51,19 +51,19 @@ pub fn pack_cached(file: impl AsRef<Path>) {
     let out = out_dir.join(name.as_ref());
     let stamp = out_dir.join(format!("{name}.profile"));
     let profile = env::var("PROFILE").unwrap_or_default();
-    let fresh = fs::read_to_string(&stamp).ok().as_deref() == Some(profile.as_str())
+    let fresh = out.exists()
+        && fs::read_to_string(&stamp).ok().as_deref() == Some(profile.as_str())
         && (|| -> Option<bool> {
-            let out_mtime = fs::metadata(&out).ok()?.modified().ok()?;
+            let stamp_mtime = fs::metadata(&stamp).ok()?.modified().ok()?;
             let src_mtime = fs::metadata(src).ok()?.modified().ok()?;
             let build_mtime = fs::metadata("build.rs").ok()?.modified().ok()?;
-            Some(out_mtime >= src_mtime && out_mtime >= build_mtime)
+            Some(stamp_mtime >= src_mtime && stamp_mtime >= build_mtime)
         })()
         .unwrap_or(false);
     if !fresh {
         pack(src);
-        if fs::read(&stamp).ok().as_deref() != Some(profile.as_bytes()) {
-            fs::write(&stamp, profile.as_bytes()).unwrap();
-        }
+        // Every time: output that comes out the same is not written, and keeps its old mtime.
+        fs::write(&stamp, profile).unwrap();
     }
 }
 
@@ -271,4 +271,37 @@ macro_rules! packed {
     ($name:literal) => {
         $crate::packed::open(include_bytes!(concat!(env!("OUT_DIR"), "/", $name)))
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn a_file_touched_without_a_change_is_packed_once_more_and_then_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, out) = (dir.path().join("source/words"), dir.path().join("words"));
+        fs::create_dir(dir.path().join("source")).unwrap();
+        fs::write(&src, "words").unwrap();
+        // Nothing else reads this one while tests run.
+        env::set_var("OUT_DIR", dir.path());
+        let age = |path: &Path| {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(86_400);
+            file.set_modified(long_ago).unwrap();
+        };
+        pack_cached(&src);
+        age(&out);
+        age(&dir.path().join("words.profile"));
+        // Newer than what was packed, but it packs to the same bytes, which are not written again.
+        pack_cached(&src);
+        fs::write(&out, "left alone").unwrap();
+        age(&out);
+        pack_cached(&src);
+        assert_eq!(fs::read(&out).unwrap(), b"left alone");
+        fs::remove_file(&out).unwrap();
+        pack_cached(&src);
+        assert_eq!(bytes(&fs::read(&out).unwrap()), b"words");
+    }
 }
