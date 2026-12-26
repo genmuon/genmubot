@@ -15,6 +15,28 @@ fn fixture() -> App {
     }
     app(c)
 }
+#[test]
+fn widgets_cannot_read_a_bot_limited_reporting_connection() {
+    let a = fixture();
+    let request = connector_get_request(
+        crate::bot_resources::ADS,
+        "/customers:listAccessibleCustomers",
+    )
+    .unwrap();
+    assert!(permit(&a, "a", &request).is_ok());
+    a.db()
+        .execute(
+            "INSERT INTO bot_resource_limits VALUES('a','google_ads','[]',1)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        permit(&a, "a", &request).unwrap_err().0,
+        StatusCode::FORBIDDEN
+    );
+    assert!(permit(&a, "b", &request).is_ok());
+}
+
 fn code_with(view: &str) -> String {
     format!("widget({{ view: () => {view} }})")
 }

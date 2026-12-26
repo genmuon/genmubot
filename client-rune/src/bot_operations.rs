@@ -280,6 +280,16 @@ pub enum BotAction {
         bot: String,
         repos: Option<Vec<String>>,
     },
+    ReadResourceOptions {
+        bot: String,
+        source: &'static str,
+    },
+    SetResourceLimit {
+        bot: String,
+        source: &'static str,
+        revision: i64,
+        targets: Vec<Value>,
+    },
     ReadComputers {
         bot: String,
     },
@@ -332,6 +342,7 @@ impl BotAction {
                 }
                 | Self::ReadMailboxes { .. }
                 | Self::ReadProcesses { .. }
+                | Self::ReadResourceOptions { .. }
                 | Self::ReadComputers { .. }
         )
     }
@@ -349,6 +360,7 @@ pub enum Resource {
     LibraryFiles(String),
     LibraryFolder { bot: String, path: String },
     Mailboxes(String),
+    ResourceOptions(String, &'static str),
     ComputerGrants(String),
     Routines(String),
     Processes(String),
@@ -370,6 +382,9 @@ impl Resource {
                 crate::composition::encode(path)
             ),
             Self::Mailboxes(bot) => format!("/bots/{bot}/mailboxes"),
+            Self::ResourceOptions(bot, source) => {
+                format!("/bots/{bot}/resource-options?source={source}")
+            }
             Self::ComputerGrants(bot) => format!("/bots/{bot}/computer-grants"),
             Self::Routines(bot) => format!("/bots/{bot}/routines"),
             Self::Processes(bot) => format!("/bots/{bot}/processes"),
@@ -532,6 +547,9 @@ pub fn execute(api: &Api, action: &BotAction) -> Result<BotResult, BotError> {
             ));
         }
         BotAction::ReadGroups => return read(api, Resource::Groups),
+        BotAction::ReadResourceOptions { bot, source } => {
+            return read(api, Resource::ResourceOptions(bot.clone(), source));
+        }
         BotAction::ReadLibraryFiles { bot } => {
             return read(api, Resource::LibraryFiles(bot.clone()));
         }
@@ -658,6 +676,18 @@ pub fn execute(api: &Api, action: &BotAction) -> Result<BotResult, BotError> {
         } => patch(json!({"approval_operation":{"operation":operation,"mode":mode}})),
         BotAction::SetFollowPulls { enabled, .. } => patch(json!({"follow_pulls":enabled})),
         BotAction::SetGithubRepos { repos, .. } => patch(json!({"github_repos":repos})),
+        BotAction::SetResourceLimit {
+            source,
+            revision,
+            targets,
+            ..
+        } => {
+            let resource = Resource::ResourceOptions(bot_id.into(), source);
+            let value=patch(json!({"resource_limit":{"source":source,"base_revision":revision,"targets":targets}})).run(api)?;
+            let mut done = result(resource.clone(), value, Effect::Updated, false);
+            done.readback = Some(api.get(&resource.path()));
+            return Ok(done);
+        }
         BotAction::ReadComputers { .. } => return read(api, Resource::Computers),
         BotAction::SetComputerControl { .. } | BotAction::RequestComputerPermissions { .. } => {
             let computers = api.get("/computers").map_err(BotError::read)?;
@@ -715,6 +745,7 @@ pub fn execute(api: &Api, action: &BotAction) -> Result<BotResult, BotError> {
             };
         }
         BotAction::SetBackground { .. }
+        | BotAction::ReadResourceOptions { .. }
         | BotAction::ReadGroups
         | BotAction::ReadLibraryFiles { .. }
         | BotAction::ReadLibraryFolder { .. }
@@ -939,6 +970,8 @@ fn bot_id(action: &BotAction) -> Option<&str> {
         | BotAction::SetOperationApproval { bot, .. }
         | BotAction::SetFollowPulls { bot, .. }
         | BotAction::SetGithubRepos { bot, .. }
+        | BotAction::ReadResourceOptions { bot, .. }
+        | BotAction::SetResourceLimit { bot, .. }
         | BotAction::ReadComputers { bot }
         | BotAction::SetComputerControl { bot, .. }
         | BotAction::RequestComputerPermissions { bot, .. }
@@ -956,6 +989,12 @@ fn validate_action(action: &BotAction) -> Result<(), BotError> {
         checked_id(bot)?;
     }
     match action {
+        BotAction::ReadResourceOptions { source, .. }
+        | BotAction::SetResourceLimit { source, .. }
+            if !matches!(*source, "files" | "company" | "google_ads") =>
+        {
+            return Err(BotError::validation("这个 Bot 没有此项设置。"));
+        }
         BotAction::ReadLibraryFolder { path, .. }
             if !crate::composition::workspace_path(path, true) =>
         {
@@ -1130,6 +1169,7 @@ fn validate_bot(action: &BotAction, bot: &Value) -> Result<(), BotError> {
         | BotAction::SetOperationApproval { .. }
         | BotAction::SetFollowPulls { .. }
         | BotAction::SetGithubRepos { .. }
+        | BotAction::SetResourceLimit { .. }
         | BotAction::RevokeComputerGrant { .. }
         | BotAction::RevokeToolGrant { .. }
         | BotAction::ReadComputers { .. }

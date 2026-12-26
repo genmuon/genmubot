@@ -790,6 +790,11 @@ fn permit(a: &App, bot: &str, request: &connectors::Request) -> Result<Option<Va
     let c = a.read_db();
     let allowed = bot_config::connector_selection(a, bot_config::run_settings(&c, bot)?.1);
     bot_tools::permitted(a, allowed.as_deref(), &request.connector).map_err(forbidden)?;
+    if request.connector == crate::bot_resources::ADS
+        && crate::bot_resources::limited(&c, bot, &request.connector)?
+    {
+        return Err(forbidden(crate::bot_resources::PRIVATE));
+    }
     bot_tools::bot_repos_open(&c, bot, request).map_err(forbidden)?;
     if request.connector != mail::CONNECTOR {
         return Ok(None);
@@ -853,6 +858,9 @@ async fn fetch_checked(
             }
             None => a.connectors.request(a, &req).await.map_err(bad)?,
         };
+        if req.connector == crate::bot_resources::ADS {
+            permit(a, bot, &req)?;
+        }
         let status = reply["status"].as_u64().unwrap_or(0);
         if !(200..300).contains(&status) {
             return Err(bad(format!("HTTP {status}")));
@@ -1293,6 +1301,9 @@ pub async fn request(
         }
         None => a.connectors.request(&a, &req).await.map_err(bad)?,
     };
+    if req.connector == crate::bot_resources::ADS {
+        permit(&a, &s.bot, &req)?;
+    }
     Ok(Json(json!({"reply": reply})))
 }
 

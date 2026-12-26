@@ -5287,3 +5287,164 @@ fn a_failure_is_told_on_the_app_page_by_what_can_be_done_about_it() {
         assert_eq!(plain_error(c, keyed, error), told, "{error}");
     }
 }
+
+#[tokio::test]
+async fn scoped_google_ads_reports_use_the_selected_client_and_only_verified_metrics() {
+    use crate::bot_resources::{Target, ADS};
+    let a = crate::solo_app();
+    let hub = hub();
+    signed_in(&hub, ADS);
+    hub.store
+        .update(ADS, |entry| {
+            entry.fields.insert("scope".into(), c(ADS).into());
+            entry.verified_at = Some("verified".into());
+        })
+        .unwrap();
+    let manager = "1000000001";
+    let first = "2000000002";
+    let other = "3000000003";
+    let account =
+        |id: &str| json!({"customerClient":{"id":id,"descriptiveName":"Example","manager":false}});
+    let report = |id: &str| {
+        json!({"results":[{
+            "customer":{"id":id,"currencyCode":"USD","timeZone":"America/New_York","descriptiveName":"Example"},
+            "metrics":{"costMicros":"11250000","clicks":"3","impressions":"210"},
+            "segments":{"date":"2026-01-12"},"irrelevant":"not report data"
+        }]})
+    };
+    let mut seen = mock(
+        &hub,
+        vec![
+            (
+                "200 OK",
+                json!({"resourceNames":[format!("customers/{manager}")]}).to_string(),
+            ),
+            (
+                "200 OK",
+                json!({"results":[{"customer":{"id":manager,"manager":true}}]}).to_string(),
+            ),
+            (
+                "200 OK",
+                json!({"results":[account(first)],"nextPageToken":"page2"}).to_string(),
+            ),
+            ("200 OK", json!({"results":[account(other)]}).to_string()),
+            ("200 OK", json!({"results":[{"customer":{"id":first,"manager":false,"descriptiveName":"Shop"}}]}).to_string()),
+            ("200 OK", json!({"results":[{"customer":{"id":other,"manager":false,"descriptiveName":"Studio"}}]}).to_string()),
+            ("200 OK", report(first).to_string()),
+            ("200 OK", report(other).to_string()),
+            ("403 Forbidden", report(first).to_string()),
+            ("200 OK", json!({"results":[]}).to_string()),
+        ],
+    )
+    .await;
+    let targets: Vec<_> = google_ads::accounts(&a, &hub)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|o| o.target)
+        .collect();
+    assert_eq!(targets.len(), 2);
+    assert_eq!(
+        targets[0],
+        Target::Account {
+            customer_id: first.into(),
+            login_customer_id: Some(manager.into())
+        }
+    );
+    let allowed = &targets[..1];
+    for bad in [
+        json!({"customer_id":other}),
+        json!({"login_customer_id":other}),
+        json!({"query":"SELECT campaign.id FROM campaign"}),
+        json!({"period":"unknown"}),
+    ] {
+        assert!(google_ads::report(&a, &hub, allowed, bad).await.is_err());
+    }
+    assert_eq!(
+        google_ads::report(&a, &hub, &targets, json!({}))
+            .await
+            .unwrap()["choose_customer"],
+        json!([{"customer_id":first,"name":"Shop"},{"customer_id":other,"name":"Studio"}])
+    );
+    let data = google_ads::report(&a, &hub, allowed, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(data["account"]["currency"], "USD");
+    assert_eq!(data["account"]["time_zone"], "America/New_York");
+    assert_eq!(data["rows"][0]["cost_micros"], 11250000);
+    assert!(!data.to_string().contains("irrelevant"));
+    assert!(google_ads::report(&a, &hub, allowed, json!({}))
+        .await
+        .is_err());
+    assert!(google_ads::report(&a, &hub, allowed, json!({}))
+        .await
+        .is_err());
+    assert_eq!(
+        google_ads::report(&a, &hub, allowed, json!({}))
+            .await
+            .unwrap()["rows"],
+        json!([])
+    );
+    for _ in 0..3 {
+        seen.recv().await.unwrap();
+    }
+    assert!(seen.recv().await.unwrap().contains("page2"));
+    for customer in [first, other] {
+        let choice = seen.recv().await.unwrap();
+        assert!(choice.starts_with(&format!("POST /customers/{customer}/googleAds:search ")));
+        assert!(choice.contains("customer.manager"));
+    }
+    let query = seen.recv().await.unwrap();
+    assert!(query.starts_with(&format!("POST /customers/{first}/googleAds:search ")));
+    assert!(query
+        .to_lowercase()
+        .contains(&format!("login-customer-id: {manager}")));
+    assert!(query.contains("YESTERDAY"));
+    assert!(!query.contains(other));
+
+    let mut campaign = report(first);
+    campaign["results"][0]["campaign"] = json!({"id":"71","name":"Spring",
+        "resourceName":format!("customers/{first}/campaigns/71")});
+    let mut foreign = campaign.clone();
+    foreign["results"][0]["campaign"]["resourceName"] =
+        format!("customers/{other}/campaigns/71").into();
+    let row = &campaign["results"][0];
+    let mut replies = mock(
+        &hub,
+        vec![
+            ("200 OK", campaign.to_string()),
+            ("200 OK", foreign.to_string()),
+            ("200 OK", json!({"results":[row, row]}).to_string()),
+            (
+                "200 OK",
+                json!({"results":[row], "nextPageToken":"more"}).to_string(),
+            ),
+            (
+                "503 Service Unavailable",
+                json!({"error":"retry later"}).to_string(),
+            ),
+        ],
+    )
+    .await;
+    let input = json!({"period":"LAST_7_DAYS","campaigns":true});
+    let grouped = google_ads::report(&a, &hub, allowed, input.clone())
+        .await
+        .unwrap();
+    assert_eq!(grouped["rows"][0]["campaign_name"], "Spring");
+    assert!(replies
+        .recv()
+        .await
+        .unwrap()
+        .contains("FROM campaign WHERE segments.date DURING LAST_7_DAYS"));
+    for _ in 0..3 {
+        assert!(google_ads::report(&a, &hub, allowed, input.clone())
+            .await
+            .is_err());
+    }
+    hub.store
+        .update(ADS, |entry| entry.verified_at = None)
+        .unwrap();
+    assert!(google_ads::report(&a, &hub, allowed, json!({}))
+        .await
+        .is_err());
+}

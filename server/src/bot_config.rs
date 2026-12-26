@@ -445,6 +445,7 @@ pub(crate) fn bot_row(a: &App, r: &rusqlite::Row) -> rusqlite::Result<Value> {
         "used": r.get::<_,i64>("used")?,
         "sleeping": false,
         "github_repos": text("github_repos")?.and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok()),
+        "resource_limits_supported": a.hooks.policy().shared(a),
         "follow_pulls": r.get::<_, bool>("follow_pulls")?,
         "background": text("background_version")?,
     });
@@ -2251,6 +2252,7 @@ const PATCHABLE_FIELDS: &[&str] = &[
     "approval_operation",
     "follow_pulls",
     "github_repos",
+    "resource_limit",
     "backups",
     "daily_tokens",
     "main",
@@ -2538,6 +2540,7 @@ fn apply_patch_field(
             crate::bot_pulls::follow::set(tx, id, on)?;
         }
         "github_repos" => apply_github_repos_field(tx, id, v)?,
+        "resource_limit" => {} // Prepared before the transaction and saved once below.
         "pinned" | "unread" | "hidden" | "computer_use" => {
             if !v.is_boolean() {
                 return Err(bad("元数据开关必须是布尔值"));
@@ -2723,7 +2726,7 @@ fn persist_patched_bot(
         }
     }
     if a.hooks.policy().shared(a)
-        && ["access", "connectors", "github_repos"]
+        && ["access", "connectors", "github_repos", "resource_limit"]
             .iter()
             .any(|field| fields.contains_key(*field))
     {
@@ -2743,6 +2746,10 @@ pub async fn patch(
         .iter()
         .any(|key| fields.contains_key(*key));
     let validated = prevalidate_model_selection(&a, &id, fields).await?;
+    let limit = match fields.get("resource_limit") {
+        Some(value) => Some(crate::bot_resources::prepare(&a, &id, value).await?),
+        None => None,
+    };
     let mut c = a.db.lock().unwrap();
     let tx = c.transaction()?;
     let mut bot = bot_workbench::bot(&a, &tx, &id)?;
@@ -2761,8 +2768,15 @@ pub async fn patch(
         return Err(bad("协作没有引擎，不能当主 Bot"));
     }
     let (provider_before, vendor_before) = (bot["provider"].clone(), bot["vendor"].clone());
+    let before = bot["connectors"].clone();
     for (k, v) in fields {
         apply_patch_field(&a, &tx, &id, &mut bot, fields, k, v)?;
+    }
+    if let Some(change) = limit {
+        crate::bot_resources::save(&a, &tx, &id, change)?;
+    }
+    if a.hooks.policy().shared(&a) && fields.contains_key("connectors") {
+        crate::bot_resources::newly_enabled(&tx, &id, &before, &bot["connectors"])?;
     }
     let transition = apply_model_and_policy_checks(
         &a,

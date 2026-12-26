@@ -31,6 +31,12 @@ The list looks like the mail widget's message list (`space::listed`): rows sit d
 
 Icons are colored by format (`space/marks.rs`): a file is a sheet of paper whose color and white symbol follow the format. PDF is red, Word-like files blue, spreadsheets green, presentations orange, images cyan, audio purple, video pink, archives brown, text and code blue-grey, and anything unrecognized a blank light-grey sheet. Genmubot's own documents and tables are indigo, folders amber, and the trash stays a grey line icon. The server only tells folders, documents, tables, PDFs and images apart; the client decides the rest from the file extension. The list, search results, trash, file cards on phones and the small card dragged into chat all use the same set. The shapes are drawn in-house and use no other company's trademarks.
 
+## Choosing folders for a shared Bot
+
+When the server supports folder selection, an administrator opens **Permissions & apps → Available resources** in the Bot's settings. The selection limits the Bot. A member's own folder permissions still apply. Leaving a source unconfigured preserves existing access. Turning off the last selected folder disables the source, including for a queued turn.
+
+In a private chat, ask for a file by name. Company files return metadata and an original link. For files over 200 MiB, the link opens the containing folder. A search stops after 5,000 entries or 50 matches. Narrow the directory or search term when the result is incomplete. Company space documents keep their edit permissions and approvals. A successful save receipt opens the document through Space.
+
 ## File types
 
 By file name: `.md`, `.markdown` and `.txt` are `page`, `.table` is `table`, `.pdf` is `pdf`, `.png`, `.jpg`, `.jpeg`, `.gif` and `.webp` are `image`, everything else is `file`, and folders are `folder`.

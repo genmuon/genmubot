@@ -118,6 +118,58 @@ impl Search {
         }
     }
 
+    /// Shared originals: match names only. Inspect entries lazily, including in huge folders.
+    /// No file is opened and no content snippet is constructed.
+    pub fn names(&mut self, dir: &FsPath, prefix: &str) -> Result<(), ApiError> {
+        self.scan_names(dir, prefix, true)
+    }
+
+    pub fn list_names(dir: &FsPath, prefix: &str) -> Result<(Vec<Value>, bool), ApiError> {
+        let mut listing = Self {
+            words: String::new(),
+            found: Vec::new(),
+            looks: 0,
+        };
+        listing.scan_names(dir, prefix, false)?;
+        let truncated = listing.truncated();
+        let mut items = listing.found();
+        items.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        Ok((items, truncated))
+    }
+
+    fn scan_names(&mut self, dir: &FsPath, prefix: &str, recursive: bool) -> Result<(), ApiError> {
+        use crate::attachments::workspace_files as fs;
+        if self.full() || prefix.split('/').count() >= DEPTH {
+            return Ok(());
+        }
+        let pinned = fs::PinnedPath::directory(dir).map_err(|_| not_found())?;
+        for entry in std::fs::read_dir(pinned.as_path()).map_err(|_| not_found())? {
+            if self.full() {
+                break;
+            }
+            let entry = entry.map_err(|_| not_found())?;
+            let Some(name) = entry.file_name().into_string().ok().filter(|s| segment(s)) else {
+                self.looks += 1;
+                continue;
+            };
+            let metadata = std::fs::symlink_metadata(entry.path()).map_err(|_| not_found())?;
+            if fs::is_link(&metadata) || fs::is_special(metadata.file_type()) {
+                self.looks += 1;
+                continue;
+            }
+            let path = join(prefix, &name);
+            self.text(super::item(&path, &name, &metadata), None, false);
+            if recursive && metadata.is_dir() {
+                self.names(&dir.join(name), &path)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn truncated(&self) -> bool {
+        self.full()
+    }
+
     pub fn found(self) -> Vec<Value> {
         self.found
     }
@@ -130,6 +182,38 @@ fn can_search_contents(kind: Option<Kind>, metadata: &std::fs::Metadata) -> bool
         None => return false,
     };
     metadata.is_file() && metadata.len() <= limit as u64
+}
+
+#[test]
+fn shared_originals_are_bounded_and_match_names_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::create_dir(root.join("photos")).unwrap();
+    std::fs::write(root.join("notes.md"), "release").unwrap();
+    std::fs::write(root.join("photos/release.png"), "picture").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("photos"), root.join("release-link")).unwrap();
+    let mut search = Search::new("RELEASE").unwrap();
+    search.names(root, "top").unwrap();
+    let items = search.found();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["path"], "top/photos/release.png");
+    assert!(items[0].get("snippet").is_none());
+    let (items, truncated) = Search::list_names(root, "top").unwrap();
+    assert!(!truncated);
+    assert_eq!(items.len(), 2);
+    assert!(Search::list_names(&root.join("missing"), "top/missing").is_err());
+    for i in 0..=RESULTS {
+        std::fs::write(root.join(format!("release-{i}")), "").unwrap();
+    }
+    let (items, truncated) = Search::list_names(root, "top").unwrap();
+    assert!(truncated);
+    assert_eq!(items.len(), RESULTS);
+    let mut search = Search::new("absent").unwrap();
+    search.looks = LOOKS - 1;
+    search.names(root, "top").unwrap();
+    assert!(search.truncated());
+    assert!(search.found().is_empty());
 }
 
 #[test]

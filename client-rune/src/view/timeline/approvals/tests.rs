@@ -26,6 +26,27 @@ fn runtime_in(mut state: State, action: Value) -> Runtime<State> {
 }
 
 #[test]
+fn only_a_completed_company_save_opens_the_original() {
+    for (status, path, opens) in [
+        ("executed", "/space/write", true),
+        ("executed", "/space/table", true),
+        ("pending", "/space/write", false),
+        ("failed", "/space/write", false),
+        ("executed", "/space/delete", false),
+    ] {
+        let mut rt = runtime(
+            json!({"id":"a","connector":COMPANY_SPACE,"status":status,"payload_hash":"hash",
+            "request":{"method":"POST","path":path,"body":{"path":"Campaign/Weekly report.md"}}}),
+        );
+        tap(&mut rt, "approval-target");
+        assert_eq!(
+            rt.state.space.going(),
+            opens.then_some("company/Campaign/Weekly report.md")
+        );
+    }
+}
+
+#[test]
 fn company_space_approval_shows_the_move_target_without_an_editor() {
     let action = json!({
         "id":"a","connector":COMPANY_SPACE,"status":"pending","can_decide":true,

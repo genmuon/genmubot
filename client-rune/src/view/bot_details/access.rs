@@ -6,6 +6,9 @@ use crate::view::{icons, menu, panels, vault};
 use serde_json::json;
 use std::rc::Rc;
 
+#[path = "access/resources.rs"]
+mod resources;
+
 const MAX_VISIBLE_DISABLED_CONNECTORS: usize = 6;
 
 const APPROVALS: [(&str, &str, &str, &rune::Icon); 3] = [
@@ -1559,6 +1562,9 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
     }
 
     if !room {
+        if resources::admin(bot) {
+            page = page.child(resources::folders(s, k, &id));
+        }
         page = page.child(connectors(s, k, bot, connector_selection(s, bot)));
     }
 
@@ -2144,8 +2150,18 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
             .self_start(),
         );
     }
+    let offline_ads = resources::admin(bot)
+        && !loading
+        && connector_enabled(bot, "google_ads")
+        && !enabled_connectors
+            .iter()
+            .any(|entry| entry["id"] == "google_ads");
+    if offline_ads {
+        items.push(line_raw("Google Ads", k).child(muted(tr("不可用"), k)));
+        items.extend(resources::choices(s, k, &id, "google_ads", "报表账户"));
+    }
     if total_count == 0 {
-        if !failed {
+        if !failed && !offline_ads {
             items.push(if loading {
                 super::super::loading(k)
             } else {
@@ -2239,6 +2255,9 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
                     )
                 },
             ));
+        }
+        if cid == "google_ads" && active && resources::admin(bot) {
+            items.extend(resources::choices(s, k, &id, "google_ads", "报表账户"));
         }
         if cid == "github" && active && crate::capabilities::github_repos_config(s) {
             items.extend(repositories(s, k, bot, disabled));

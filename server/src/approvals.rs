@@ -1339,6 +1339,8 @@ fn create_record(
     files: &[AttachedFile],
     card: bool,
 ) -> rusqlite::Result<Value> {
+    crate::bot_resources::write_allowed(a, c, task, request)
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
     let attached = (!files.is_empty()).then(|| {
         let mut map = serde_json::Map::new();
         for file in files {

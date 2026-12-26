@@ -1262,6 +1262,24 @@ async fn send_as(
             },
         )?;
         super::threads::place(&tx, &bot_id, &m.thread, &task)?;
+        if a.hooks.policy().shared(&a) {
+            for old in [
+                m.retry_of.as_deref(),
+                m.answer_of.as_deref(),
+                halted.as_deref(),
+                m.supplement.as_deref(),
+                payload["follow_up"].as_str(),
+                match &answered {
+                    approvals::ChatQuestion::Answered(previous) => Some(previous.as_str()),
+                    _ => None,
+                },
+            ]
+            .into_iter()
+            .flatten()
+            {
+                crate::bot_resources::continue_in(&tx, old, &task)?;
+            }
+        }
         // A turn sent with files stays, as it did when the app deleted the old turn itself.
         if let Some(old) = m
             .retry_of

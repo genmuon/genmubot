@@ -8,6 +8,7 @@ mod bootstrap;
 pub mod bot_config;
 pub mod bot_package;
 pub mod bot_pulls;
+pub mod bot_resources;
 pub mod bot_tools;
 pub mod bot_workbench;
 pub mod bridge_extras;
@@ -545,6 +546,7 @@ CREATE INDEX IF NOT EXISTS idx_events_bot_file_bot ON events(json_extract(data,'
     c.execute_batch(schema::EVENT_INDEXES)?;
     task_context::init(c)?;
     bot_config::init(c)?;
+    bot_resources::init(c)?;
     rooms::init(c)?;
     bot_workbench::init(c)?;
     search::init(c)?;

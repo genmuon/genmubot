@@ -1231,11 +1231,25 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
                 );
             }
         }
+        let target = value(change, "path");
+        let mut detail = label(target, k).key("approval-target");
+        // A successful save can open the original through Space's normal reader checks.
+        // Pending writes may not exist yet and a move's old path can point elsewhere.
+        if action["status"] == "executed"
+            && matches!(path, "/space/write" | "/space/table")
+            && let Some(original) =
+                super::super::space::valid_link_path(&format!("company/{target}"))
+        {
+            detail = super::super::text_link(k, "approval-target", target, move |s| {
+                super::super::space::go_to(s, &original)
+            })
+            .help(target.to_owned());
+        }
         return rows.icon(
             k,
             &super::super::panels::icons::BUILDINGS,
             format!("{}\u{2003}{}", tr("公司空间"), tr(operation)),
-            Some(label(value(change, "path"), k).key("approval-target")),
+            Some(detail),
         );
     }
     if id == SSH_DEPLOY {

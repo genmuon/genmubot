@@ -304,6 +304,7 @@ pub async fn turn_tools(
             company_write = company_writable_turn;
             bot_tools::describe_company_space_tools(&mut tools, company_write);
         }
+        crate::bot_resources::describe(a, bot, id, &mut tools, effective_connectors.as_deref());
         let tools = tools.as_array_mut().unwrap();
         tools.extend(bot_tools::deployment::setup_definition(a));
         if on_server && access != runner::Access::ReadOnly {
