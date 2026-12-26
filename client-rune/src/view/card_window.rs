@@ -440,6 +440,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn new_bot_sheets_keep_the_dialog_title_in_a_native_window() {
+        let mut s = State::default();
+        let title = |s: &State| super::super::sheet_title(s, "new-bot");
+        assert_eq!(title(&s), tr("新建 Bot"));
+        s.edits
+            .insert(panels::TEAM_BOT.into(), rune::TextEdit::new("on"));
+        assert_eq!(title(&s), tr("新建团队 Bot"));
+    }
+
+    #[test]
     fn a_card_is_a_share_of_the_window_and_keeps_a_pulled_size_as_one() {
         let mut s = State::default();
         let small = [1180.0, 800.0];

@@ -2431,6 +2431,8 @@ fn sheet_title(s: &State, panel: &str) -> String {
     let bot_delete = panel == "bot-menu" && s.bot_menu.deleting;
     if bot_delete {
         bot_menu::delete_title(s)
+    } else if panel == "new-bot" {
+        panels::new_bot_title(s)
     } else if panel == "content"
         && let Some(source) = &s.source_preview
     {

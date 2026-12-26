@@ -1826,6 +1826,14 @@ pub(in crate::view) const FORM_GAP: f32 = 4.5;
 
 /// The new-bot dialog: one card of fields, a link to start from local chats at its foot, and
 /// Cancel / Create on the footer shelf.
+pub(super) fn new_bot_title(s: &State) -> String {
+    tr(if team_bot(s) {
+        "新建团队 Bot"
+    } else {
+        "新建 Bot"
+    })
+}
+
 fn new_bot(s: &State, k: &Kit) -> El {
     let name = value(s, "new-bot-name", "");
     // Only an active import owns the draft. A different save still blocks submission.
@@ -2067,11 +2075,7 @@ fn new_bot(s: &State, k: &Kit) -> El {
         s,
         k,
         "new-bot-dialog",
-        &tr(if team {
-            "新建团队 Bot"
-        } else {
-            "新建 Bot"
-        }),
+        &new_bot_title(s),
         body,
         (!team && crate::capabilities::local_chat_import(s))
             .then(|| super::local_chats::picker_toggle(s, k))
