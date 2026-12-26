@@ -1180,6 +1180,13 @@ pub(super) fn chat(
                 .child(over_composer(narrow).justify_center().child(notice)),
         );
     }
+    if let Some(bar) = super::sidebar::review::bar(s, k) {
+        surface = surface.child(
+            composer_column(s, narrow, pad_left)
+                .pb(6.0)
+                .child(over_composer(narrow).child(bar)),
+        );
+    }
     surface = surface.child(composer);
     if (writable && s.files_over) || super::chat_drop::over(s) {
         // The drop veil while files, a widget card or a letter are carried.

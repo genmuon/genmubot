@@ -1090,6 +1090,7 @@ async fn create_route_creates_cron_once_and_watch_and_rejects_invalid_payloads()
         State(a.clone()),
         HeaderMap::new(),
         Json(CreateRoutine {
+            report: None,
             bot_id: "b".into(),
             name: "每日汇总".into(),
             schedule: Some("0 9 * * *".into()),
@@ -1115,6 +1116,7 @@ async fn create_route_creates_cron_once_and_watch_and_rejects_invalid_payloads()
         State(a.clone()),
         HeaderMap::new(),
         Json(CreateRoutine {
+            report: None,
             bot_id: "b".into(),
             name: "定时提醒".into(),
             schedule: Some("   ".into()),
@@ -1136,6 +1138,7 @@ async fn create_route_creates_cron_once_and_watch_and_rejects_invalid_payloads()
         State(a.clone()),
         HeaderMap::new(),
         Json(CreateRoutine {
+            report: None,
             bot_id: "b".into(),
             name: "盯个人资料".into(),
             schedule: None,
@@ -1158,6 +1161,7 @@ async fn create_route_creates_cron_once_and_watch_and_rejects_invalid_payloads()
     let invalid_cases = vec![
         // Missing all triggers
         CreateRoutine {
+            report: None,
             bot_id: "b".into(),
             name: "无触发".into(),
             schedule: None,
@@ -1169,6 +1173,7 @@ async fn create_route_creates_cron_once_and_watch_and_rejects_invalid_payloads()
         },
         // Multiple triggers
         CreateRoutine {
+            report: None,
             bot_id: "b".into(),
             name: "冲突触发".into(),
             schedule: Some("0 9 * * *".into()),
@@ -1180,6 +1185,7 @@ async fn create_route_creates_cron_once_and_watch_and_rejects_invalid_payloads()
         },
         // Bad cron
         CreateRoutine {
+            report: None,
             bot_id: "b".into(),
             name: "坏规则".into(),
             schedule: Some("not a cron".into()),
@@ -1191,6 +1197,7 @@ async fn create_route_creates_cron_once_and_watch_and_rejects_invalid_payloads()
         },
         // Impossible cron (Feb 31)
         CreateRoutine {
+            report: None,
             bot_id: "b".into(),
             name: "不可能日期".into(),
             schedule: Some("0 0 31 2 *".into()),
@@ -1202,6 +1209,7 @@ async fn create_route_creates_cron_once_and_watch_and_rejects_invalid_payloads()
         },
         // Past @once
         CreateRoutine {
+            report: None,
             bot_id: "b".into(),
             name: "过去时间".into(),
             schedule: None,
@@ -1213,6 +1221,7 @@ async fn create_route_creates_cron_once_and_watch_and_rejects_invalid_payloads()
         },
         // Disallowed watch prefixes (files/, other/, mine/bots, mine/Bot)
         CreateRoutine {
+            report: None,
             bot_id: "b".into(),
             name: "公司资料只读路径".into(),
             schedule: None,
@@ -1223,6 +1232,7 @@ async fn create_route_creates_cron_once_and_watch_and_rejects_invalid_payloads()
             now: false,
         },
         CreateRoutine {
+            report: None,
             bot_id: "b".into(),
             name: "越权路径".into(),
             schedule: None,
@@ -1233,6 +1243,7 @@ async fn create_route_creates_cron_once_and_watch_and_rejects_invalid_payloads()
             now: false,
         },
         CreateRoutine {
+            report: None,
             bot_id: "b".into(),
             name: "Bot目录小写".into(),
             schedule: None,
@@ -1243,6 +1254,7 @@ async fn create_route_creates_cron_once_and_watch_and_rejects_invalid_payloads()
             now: false,
         },
         CreateRoutine {
+            report: None,
             bot_id: "b".into(),
             name: "Bot目录".into(),
             schedule: None,
@@ -1254,6 +1266,7 @@ async fn create_route_creates_cron_once_and_watch_and_rejects_invalid_payloads()
         },
         // Empty name
         CreateRoutine {
+            report: None,
             bot_id: "b".into(),
             name: "  ".into(),
             schedule: Some("0 9 * * *".into()),
@@ -1265,6 +1278,7 @@ async fn create_route_creates_cron_once_and_watch_and_rejects_invalid_payloads()
         },
         // Empty prompt
         CreateRoutine {
+            report: None,
             bot_id: "b".into(),
             name: "空指令".into(),
             schedule: Some("0 9 * * *".into()),
@@ -1287,6 +1301,7 @@ async fn create_route_creates_cron_once_and_watch_and_rejects_invalid_payloads()
         State(a.clone()),
         HeaderMap::new(),
         Json(CreateRoutine {
+            report: None,
             bot_id: "no-such-bot".into(),
             name: "测试".into(),
             schedule: Some("0 9 * * *".into()),
@@ -1491,6 +1506,7 @@ async fn watch_rejects_files_bots_and_symlinks_while_allowing_mine() {
             State(a.clone()),
             HeaderMap::new(),
             Json(CreateRoutine {
+                report: None,
                 bot_id: "b".into(),
                 name: "拒绝路径".into(),
                 schedule: None,
@@ -1619,6 +1635,7 @@ async fn rooms_and_special_bots_are_rejected_and_filtered_out_of_all() {
             State(a.clone()),
             HeaderMap::new(),
             Json(CreateRoutine {
+                report: None,
                 bot_id: "room1".into(),
                 name: "群任务".into(),
                 schedule,
@@ -1884,6 +1901,7 @@ async fn retry_now_guards_disabled_running_once_and_same_second_dedupe() {
         State(a.clone()),
         HeaderMap::new(),
         Json(CreateRoutine {
+            report: None,
             bot_id: "b".into(),
             name: "一次性汇报".into(),
             schedule: None,
@@ -2476,4 +2494,99 @@ async fn quiet_routines_with_urls_keep_every_due_slot_even_after_a_silent_run() 
         assert!(next > at);
         at = next;
     }
+}
+
+#[test]
+fn report_history_keeps_complete_rows_but_no_hidden_payloads() {
+    let report = "## Sales\n| Category | Total |\n| --- | ---: |\n| A | 40 |";
+    assert_eq!(comparable_reply(report), Some(report));
+    for hidden in [
+        "A\n[B](https://example.test/private)",
+        "A\n```genmubot-plan\nx\n```",
+        "A\n<img>",
+    ] {
+        assert!(comparable_reply(hidden).is_none());
+    }
+    assert!(comparable_reply(&report.repeat(20)).is_none());
+}
+
+#[tokio::test]
+async fn report_routine_reuses_the_recipe_not_authority_or_a_previous_result() {
+    let a = fixture();
+    let body = json!({"bot_id":"b","name":"Weekly sales","schedule":"0 9 * * 1",
+        "prompt":"Summarize last week", "report":{"sources":"Sales","layout":"Revenue | Orders"}});
+    let Json(created) = create_route(
+        State(a.clone()),
+        HeaderMap::new(),
+        Json(serde_json::from_value(body.clone()).unwrap()),
+    )
+    .await
+    .unwrap();
+    let id = created["id"].as_str().unwrap();
+    assert_eq!(created["report"], body["report"]);
+    for sources in ["-----BEGIN PRIVATE KEY-----".to_string(), "x".repeat(2049)] {
+        let blocked = json!({"name":"Not saved","report":{"sources":sources,"layout":"Data"}});
+        assert!(set_enabled(
+            State(a.clone()),
+            HeaderMap::new(),
+            Path(id.to_string()),
+            Json(serde_json::from_value(blocked).unwrap())
+        )
+        .await
+        .is_err());
+    }
+    let thread;
+    {
+        let c = a.db();
+        assert_eq!(all(&a, &c).unwrap()["routines"][0]["name"], body["name"]);
+        assert_eq!(
+            all(&a, &c).unwrap()["routines"][0]["report"],
+            body["report"]
+        );
+        let now = crate::time_util::now();
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM tasks", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        fire_in(&a, &c, &created, now, 0).unwrap();
+        let (task, prompt): (String, String) = c
+            .query_row(
+                "SELECT task_id,prompt FROM task_execution_prompts",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(bot_workbench::turn_plan_mode(&c, &task));
+        assert!(bot_workbench::plan_instruction(&c, &task).contains("本轮只读"));
+        assert!(prompt.contains("Revenue | Orders") && prompt.contains("Sales"));
+        thread = bot_workbench::thread_of(&c, &task).unwrap();
+        assert!(!thread.is_empty());
+    }
+    let Json(chat) = bot_workbench::chat(
+        State(a.clone()),
+        Path("b".into()),
+        axum::extract::Query(serde_json::from_value(json!({"thread":thread})).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(chat["entries"][0]["routine_id"], id);
+    assert!(chat["entries"][0]["request_id"].is_null());
+    let Json(updated) = set_enabled(
+        State(a.clone()),
+        HeaderMap::new(),
+        Path(id.to_string()),
+        Json(serde_json::from_value(json!({"prompt":"Show units"})).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated["report"], body["report"]);
+    let c = a.db();
+    remove(&c, "b", id).unwrap();
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM routine_reports", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
 }

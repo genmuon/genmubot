@@ -135,6 +135,94 @@ pub fn groups(s: &mut State) {
     s.folded_groups.insert("home".into());
 }
 
+pub fn report(s: &mut State, form: bool) {
+    chat(s);
+    let prompt = loc(
+        s,
+        "汇总上周的营收、付费人数和退款，按渠道列出明细。",
+        "Summarize last week's revenue, paying customers and refunds by channel.",
+        "先週の売上、課金者数、返金をチャネル別にまとめて。",
+    );
+    let sales = loc(s, "营收明细", "Sales", "売上明細");
+    let mut result = json!({"id":"2","entry":2,"role":"assistant","task_id":"week1","task_status":"completed","text":"## 经营周报\n\n| 指标 | 本周 |\n| --- | ---: |\n| 总营收 | ¥379,700 |\n| 付费人数 | 610 |\n| 退款金额 | ¥2,400 |\n| 在营门店 | 4 |"});
+    if form {
+        s.messages = vec![
+            json!({"id":"1","entry":1,"role":"user","task_id":"week1","text":prompt,"mentions":{"widgets":[{"name":sales}]}}),
+            result,
+        ];
+        view::timeline::report_fixture(s, 2);
+    } else {
+        result["routine_id"] = json!("weekly");
+        s.messages = vec![
+            result,
+            json!({"id":"3","entry":3,"task_id":"week2","task_status":"completed","routine_id":"weekly","role":"assistant","text":"## 经营周报\n\n| 指标 | 本周 |\n| --- | ---: |\n| 总营收 | ¥426,800 |\n| 付费人数 | 675 |\n| 退款金额 | ¥3,200 |\n| 在营门店 | 4 |"}),
+        ];
+    }
+}
+
+pub fn review_queue(s: &mut State) {
+    chat(s);
+    let ask = |bot: &str, id: &str, q: &str, choices: [&str; 2]| json!({"id":id,"connector":"question","payload_hash":id,"bot_id":bot,"status":"pending","request":{"body":{"questions":[{"question":q,"options":choices,"multiple":false}]}}});
+    s.waiting = vec![
+        ask(
+            "fixture-main",
+            "week",
+            "周报使用哪个统计口径？",
+            ["按付款日期", "按到账日期"],
+        ),
+        ask(
+            "fixture-work",
+            "design",
+            "封面用哪个版本？",
+            ["松石青", "暖砂色"],
+        ),
+        ask(
+            "fixture-work",
+            "send",
+            "邮件保存在哪里？",
+            ["个人草稿", "团队草稿"],
+        ),
+    ];
+    s.messages = vec![
+        json!({"id":"1","entry":1,"role":"user","text":"准备周一例会要用的周报。"}),
+        json!({"id":"2","entry":2,"role":"question","text":"","action":s.waiting[0]}),
+    ];
+    view::sidebar::review::start(s, &mut rune::Tx::default(), false);
+}
+
+pub fn repair_return(s: &mut State) {
+    use view::notice::repair;
+    chat(s);
+    let mut request = crate::composition::SendSnapshot::capture(
+        s.composition_scope().unwrap(),
+        "整理本周例会记录。",
+        &[],
+        Default::default(),
+        Default::default(),
+    )
+    .unwrap();
+    request.source_entry = Some(1);
+    s.retry_sources.insert("sync".into(), request);
+    s.messages = vec![
+        json!({"id":"1","entry":1,"role":"user","task_id":"sync","task_status":"failed","text":"整理本周例会记录。"}),
+        json!({"id":"2","entry":2,"role":"assistant","task_id":"sync","failed":true,"retryable":true,"run":{"provider":"codex","execution_node":"server"},"text":"请检查 Codex 的登录状态。"}),
+    ];
+    s.panel = Some("providers".into());
+    s.edits
+        .insert("settings-mobile-reading".into(), TextEdit::new("on"));
+    s.edits
+        .insert("providers-open".into(), TextEdit::new("codex"));
+    s.panel_cache.insert("/providers".into(), providers());
+    s.repair = repair::capture(
+        s,
+        "sync",
+        repair::Target::Provider {
+            computer: None,
+            source: "codex".into(),
+        },
+    );
+}
+
 pub fn questions(s: &mut State) {
     chat(s);
     let ask = |id: &str, questions: Value| {

@@ -62,6 +62,7 @@ pub(crate) mod quick_action;
 pub mod quota;
 mod readable;
 mod reader;
+mod report;
 pub mod repositories;
 pub(crate) mod rich_links;
 pub(crate) mod room;

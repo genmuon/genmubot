@@ -2331,7 +2331,7 @@ pub(crate) fn claim_and_plan_turn(
         prompt = format!("{room}\n\n{prompt}");
     }
     if plan_mode {
-        prompt = format!("{}{prompt}", bot_workbench::PLAN_MODE_PROMPT);
+        prompt = format!("{}{prompt}", bot_workbench::plan_instruction(&c, id));
     }
     if !compact_mode && cat::is(&c, bot).unwrap_or(false) {
         if let Some(account) = a.hooks.policy().account(a) {

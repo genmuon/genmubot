@@ -1857,3 +1857,73 @@ fn narration_fold_rejects_reports_lists_math_and_tilde_fences_and_distinct_react
     assert!(rt.state.editing_current_turn());
     assert_eq!(rt.state.composer.focused, !super::quota::PHONE);
 }
+
+#[test]
+fn report_from_reply_uses_its_own_request_and_cannot_expose_a_private_thread() {
+    use serde_json::json;
+    let mut s = State {
+        ready: true,
+        backend_session: Some(1),
+        selected: Some("a".into()),
+        bots: vec![json!({"id":"a","name":"Analysis"})],
+        messages: vec![
+            json!({"id":1,"entry":1,"role":"user","task_id":"first","text":"Compare last week","mentions":{"widgets":[{"name":"Sales"}]}}),
+            json!({"id":2,"entry":2,"role":"assistant","task_id":"first","task_status":"completed","text":"# Summary\n| Region | Total |\n| --- | --- |\n| East | 1280 |\n[Sources](https://reports.example.org/items?session=never-copy)"}),
+            json!({"id":3,"entry":3,"role":"user","task_id":"next","text":"A different task"}),
+        ],
+        ..State::default()
+    };
+    s.composer = rune::TextEdit::new("Not part of the routine");
+    open_tools(&mut s, 2, None);
+    reuse::open(&mut s);
+    let form = s.routines.form.as_ref().unwrap();
+    let body = form.build_body().unwrap();
+    assert_eq!(body["bot_id"], "a");
+    assert_eq!(body["prompt"], "Compare last week");
+    assert_eq!(body["schedule"], "0 9 * * 1");
+    assert_eq!(body["report"]["sources"], "Sales, reports.example.org");
+    assert!(
+        body["report"]["layout"]
+            .as_str()
+            .unwrap()
+            .contains("Region | Total")
+    );
+    for old in ["1280", "never-copy", "Not part", "different task"] {
+        assert!(!body.to_string().contains(old));
+    }
+    assert!(s.actions.iter().all(|a| !a.is_mutation()));
+    assert_eq!(s.composer.text, "Not part of the routine");
+    assert_eq!(
+        crate::view::panels::routines::RoutineForm::from_routine(&body)
+            .build_body()
+            .unwrap()["report"],
+        body["report"]
+    );
+    for status in ["queued", "running", "stopped", "failed", ""] {
+        s.messages[1]["task_status"] = json!(status);
+        assert!(reuse::source(&s, &s.messages[1]).is_none());
+    }
+    s.messages[1]["task_status"] = json!("completed");
+    s.bots[0]["team"] = json!({"main_thread":"shared","role":"admin"});
+    s.thread = Some("private".into());
+    assert!(reuse::source(&s, &s.messages[1]).is_none());
+    s.thread = Some("shared".into());
+    assert!(reuse::source(&s, &s.messages[1]).is_some());
+    s.bots[0]["team"]["role"] = json!("member");
+    assert!(reuse::source(&s, &s.messages[1]).is_none());
+    s.bots[0]["team"]["role"] = json!("admin");
+    s.messages[0]["text"] = json!("Use [redacted]");
+    assert!(reuse::source(&s, &s.messages[1]).is_none());
+}
+
+#[test]
+fn cancelling_a_new_report_returns_to_the_conversation_with_its_draft() {
+    let mut s = State::default();
+    crate::fixtures::report(&mut s, true);
+    s.composer.text = "still typing".into();
+    assert!(s.routines.form.is_some());
+    assert!(crate::view::panels::routines::step_back(&mut s));
+    assert!(s.panel.is_none() && s.routines.form.is_none());
+    assert_eq!(s.composer.text, "still typing");
+    assert!(!s.actions.iter().any(Action::is_mutation));
+}

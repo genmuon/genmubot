@@ -4,6 +4,8 @@ use super::*;
 use crate::model::BotStatus;
 use std::rc::Rc;
 
+pub(crate) mod review;
+
 pub fn open_new_bot(s: &mut State) {
     s.error = None;
     open_panel(s, "new-bot", None);
@@ -1176,10 +1178,18 @@ fn contact_row(
         Contact::HiddenGroup { count, rooms } => hidden_group_row(s, *count, *rooms, k),
         Contact::Hidden(index) => hidden_row(s, &s.bots[*index], k),
         // SectionHeading: the shared 12/500 heading with its hairline.
-        Contact::Heading(_, name) => super::panels::heading_with(k, name, None)
-            .h(24.0)
-            .pl(HEADING_START)
-            .pr(HEADING_END),
+        Contact::Heading(id, name) => {
+            let start = match id.as_str() {
+                "waiting" => review::start_key(s, k, false),
+                "room-waiting" => review::start_key(s, k, true),
+                _ => None,
+            };
+            let height = if start.is_some() { 32.0 } else { 24.0 };
+            super::panels::heading_with(k, name, start)
+                .min_h(height)
+                .pl(HEADING_START)
+                .pr(HEADING_END)
+        }
         Contact::Group(id, name, news, approvals) => {
             let open = !s.folded_groups.contains(id);
             let id = id.clone();
@@ -2899,6 +2909,33 @@ mod tests {
         rt.frame(0.0);
         rt.settle_all();
         rt.frame(0.0);
+    }
+
+    #[test]
+    fn review_waits_for_confirm_on_a_phone_and_a_desktop() {
+        for size in [(390., 844.), (1180., 800.)] {
+            let mut s = State::default();
+            crate::fixtures::review_queue(&mut s);
+            let mut rt = Runtime::new(s, crate::fixtures::window, size, Env::new(false, 1.));
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            tap(&mut rt, "review-queue");
+            assert!(rt.find("review-jump-design").is_some());
+            tap(&mut rt, "review-queue");
+            tap(&mut rt, "question-option-week-0-0");
+            assert!(!rt.state.actions.iter().any(Action::is_mutation));
+            tap(&mut rt, "answer-submit-week");
+            assert_eq!(
+                rt.state
+                    .actions
+                    .iter()
+                    .filter(|a| matches!(a,Action::Answer{id,..} if id=="week"))
+                    .count(),
+                1
+            );
+            assert_eq!(rt.state.selected.as_deref(), Some("fixture-main"));
+        }
     }
 
     #[test]

@@ -178,12 +178,15 @@ pub fn providers(s: &State, k: &Kit, mobile: bool) -> El {
         s.providers_computer.is_some() && crate::model::node_catalogue_needs_api_upgrade(data);
     // Its owner manages its CLIs below, as on any computer; only an API-key Mac needs a word.
     let isolated = isolated_primary(s) && !machine_cli_subscriptions(data);
-    if tabs.is_none() && !needs_update && !isolated {
+    let repair =
+        crate::view::notice::repair::bar(s, k, crate::view::notice::repair::Page::Provider);
+    if tabs.is_none() && !needs_update && !isolated && repair.is_none() {
         return listing;
     }
     col()
         .w_full()
         .gap(14.0)
+        .children(repair)
         .children(tabs)
         .children(isolated.then(|| {
             crate::view::notice::caution(
@@ -420,6 +423,7 @@ fn choose_computer(s: &mut State, computer: Option<String>) {
 }
 
 pub fn clear_node_edits(s: &mut State) {
+    crate::view::notice::repair::clear(s, crate::view::notice::repair::Page::Provider);
     close_more_menu(s);
     // Draft keys and confirmations belong to the computer where the form was opened.
     s.edits.retain(|key, _| !node_edit(key));
@@ -1293,11 +1297,19 @@ pub(super) fn back_key(s: &State) -> Option<&'static str> {
     (!opened(s).is_empty()).then_some("providers-back")
 }
 
-fn opened(s: &State) -> &str {
+pub(in crate::view) fn opened(s: &State) -> &str {
     s.edits
         .get("providers-open")
         .map(|e| e.text.as_str())
         .unwrap_or("")
+}
+
+pub(in crate::view) fn repair_pending(s: &State, id: &str, vendor: bool) -> bool {
+    if vendor {
+        vendor::pending_changes(s, id)
+    } else {
+        cli_job(s, id).is_some_and(|job| cli_job_active(job) || job["stage"] == "failed")
+    }
 }
 
 pub fn field(s: &State, k: &Kit, key: String, label_text: &str, initial: &str, secure: bool) -> El {

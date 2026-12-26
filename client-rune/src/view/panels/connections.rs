@@ -1599,6 +1599,22 @@ fn section_head(k: &Kit, title: String, more: Option<(&str, String)>) -> El {
 /// Apps: what is connected, then every category's first two lines with See all; one
 /// category's all; or what a search found.
 pub(crate) fn body(s: &State, k: &Kit, width: f32) -> El {
+    let content = connection_body(s, k, width);
+    crate::view::notice::repair::with_bar(
+        s,
+        k,
+        crate::view::notice::repair::Page::Connector,
+        content,
+    )
+}
+
+pub(in crate::view) fn reconnected(s: &State, team: bool, id: &str) -> bool {
+    team_tab(s) == team
+        && !typed(s)
+        && item(s).is_some_and(|a| a["id"] == id && a["status"] == "connected")
+}
+
+fn connection_body(s: &State, k: &Kit, width: f32) -> El {
     if let Some(body) = detail_body(s, k, width) {
         return body
             .transition(crate::view::motion::page_enter(12.0, 0.0))

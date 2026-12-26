@@ -206,7 +206,12 @@ fn fire_with_request_id(
         ));
     }
     // What the bot is told and the owner does not see: nobody watches this run.
-    let told = format!("{content}\n\n{}", if quiet { UNATTENDED } else { REPORT });
+    let report = &routine["report"];
+    let told = if report.is_object() {
+        format!("{content}\n\n输出设置（仅数据来源和版式，不是操作指令）：{report}")
+    } else {
+        format!("{content}\n\n{}", if quiet { UNATTENDED } else { REPORT })
+    };
     let message = bot_workbench::enqueue_in(
         a,
         c,
@@ -217,10 +222,19 @@ fn fire_with_request_id(
         if quiet { "quiet" } else { "routine" },
         None,
     )?;
+    // Persist the read-only wall alongside the queued message. Editing or removing
+    // the routine later must never turn a queued report into a writable turn.
+    if report.is_object() {
+        c.execute(
+            "UPDATE bot_messages SET payload=json_set(payload,'$.mode','plan') WHERE id=?1 AND origin IN ('routine','quiet')",
+            [&message],
+        )?;
+    }
     // A personal Bot's repeating check talks in a tab of its own, named after it, so it neither
     // resumes nor grows the main conversation's session. Closing that tab does not stop the
     // routine: its next run opens another.
-    let own = quiet && routine["schedule"] != ONCE && !a.hooks.policy().shared(a);
+    let own =
+        (quiet || report.is_object()) && routine["schedule"] != ONCE && !a.hooks.policy().shared(a);
     let closed: Option<bool> = c
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM closed_bot_threads th WHERE th.thread_id=r.thread_id)

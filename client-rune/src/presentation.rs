@@ -895,6 +895,7 @@ fn base_row(entry: &Value, role: &str, text: &str, secrets: &[String]) -> Value 
             "created_at",
             "timestamp",
             "origin",
+            "routine_id",
             "from",
             "continuation",
             "continuation_reason",
@@ -1733,6 +1734,13 @@ pub(crate) fn dialogue_with_models_and_tasks(
             .map(|t| string(t, "status"))
             .filter(|s| !s.is_empty())
             .unwrap_or(artifacts.last_terminal);
+        if status == "completed" {
+            for &index in buf.by_task.get(task).into_iter().flatten() {
+                if buf.rows[index].2["role"] == "assistant" {
+                    buf.rows[index].2["task_status"] = json!(status);
+                }
+            }
+        }
         if let Some(changes) = changes {
             buf.rows[changes].2["task_status"] = json!(status);
         }

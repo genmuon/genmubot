@@ -1400,6 +1400,8 @@ pub struct State {
     pub bots: Vec<Value>,
     /// The Bot list has one inbox. Questions link to their conversation and are never batch actions.
     pub waiting: Vec<Value>,
+    pub(crate) review: Option<crate::view::sidebar::review::Review>,
+    pub(crate) review_done_until: Option<Instant>,
     /// After a failed read of them: when to ask again, and how many reads failed in a row.
     pub waiting_retry: Option<(Instant, u32)>,
     /// Frozen batch confirmation snapshot for the desktop waiting tray: `(decision, items)`.
@@ -1579,6 +1581,7 @@ pub struct State {
     pub panel_cache: PanelCache,
     pub routines: crate::view::panels::routines::RoutinesState,
     pub providers_computer: Option<String>,
+    pub(crate) repair: Option<crate::view::notice::repair::Return>,
     pub(crate) providers_computers_checked: Option<Instant>,
     /// `/settings` is asked for and not answered yet.
     pub(crate) settings_pending: bool,
@@ -1784,6 +1787,8 @@ impl Default for State {
             waiting: vec![],
             waiting_retry: None,
             waiting_batch_confirm: None,
+            review: None,
+            review_done_until: None,
             old_data_due: None,
             providers_due: None,
             bots_loaded: false,
@@ -1907,6 +1912,7 @@ impl Default for State {
             message_menu: None,
             panel_cache: PanelCache::new(),
             providers_computer: None,
+            repair: None,
             providers_computers_checked: None,
             settings_pending: false,
             edits: HashMap::new(),
@@ -3558,6 +3564,9 @@ impl State {
     }
 
     fn reset_active_chat(&mut self, clear_threads: bool) {
+        self.repair = None;
+        self.review = None;
+        self.review_done_until = None;
         self.collaboration_ui = Default::default();
         self.composer_drag_scroll.reset();
         self.search.find = Find::default();

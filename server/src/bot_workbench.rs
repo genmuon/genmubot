@@ -24,6 +24,7 @@ pub use execution::{clip, drain, handoff, last_reply, resume_waiting};
 pub(crate) use execution::{
     ready_bot, recovery, retry_sources, unconfirmed, DISPLAY_ENTRY, HANDOFF_HEADER, READY,
 };
+pub(crate) use messages::plan_instruction;
 pub use messages::{
     cancel_queued, edit_queued, enqueue, enqueue_approval_result, enqueue_greeting, enqueue_in,
     freeze_queued_prompt, go_first, insert_from, insert_from_as, insert_from_room, receipt, remark,
@@ -520,6 +521,19 @@ fn chat_entries(
             "origin": r.get_ref(12)?.as_str()?, "reply": payload.get("reply"),
             "from": payload.get("from"), "mentions": payload.get("mentions"), "event": null
         });
+        // Expose only the scheduling identity, never an arbitrary request id.
+        if matches!(entry["origin"].as_str(), Some("routine" | "quiet")) {
+            if let Some((id, _)) = r
+                .get_ref(16)?
+                .as_str()?
+                .strip_prefix("routine:")
+                .and_then(|value| value.split_once(':'))
+            {
+                if let Ok(id) = uuid::Uuid::parse_str(id) {
+                    entry["routine_id"] = json!(id.to_string());
+                }
+            }
+        }
         if let Some(event_id) = r.get::<_, Option<i64>>(5)? {
             let event_kind = r.get_ref(6)?.as_str_or_null()?;
             let data = r
