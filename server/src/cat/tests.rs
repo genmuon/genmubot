@@ -1619,16 +1619,28 @@ fn a_failed_turn_is_named_by_its_real_cause() {
             "网络超时",
             "network_or_proxy",
         ),
-        (crate::runner::KEY_REFUSED, "认证失效", "cli_auth_expired"),
+        (
+            crate::runner::KEY_REFUSED,
+            "检查 API Key",
+            "api_key_refused",
+        ),
+        ("invalid_api_key", "检查 API Key", "api_key_refused"),
+        ("执行节点不在线。", "执行节点不在线。", "node_offline"),
+        ("这个 CLI 还没有安装", "未安装 CLI", "cli_missing"),
+        (
+            "这个 Bot 未获授权使用 GitHub，请在权限和连接中检查。",
+            "权限不足",
+            "permission_denied",
+        ),
         (crate::runner::NOT_SIGNED_IN, "认证失效", "cli_auth_expired"),
         ("API Error: 401", "认证失效", "cli_auth_expired"),
         // Digits inside another number are no status.
-        ("line 14013 column 4290", "其他错误", "network_or_proxy"),
+        ("line 14013 column 4290", "其他错误", "other"),
     ] {
         let saved = json!({"message": said}).to_string();
         assert_eq!(failure_category(&saved), category, "{said}");
         assert_eq!(
-            crate::turn_engine::classify_blocked_error(said),
+            crate::turn_failure::TurnFailure::saved(&json!({"message":said})).category(),
             telemetry,
             "{said}"
         );

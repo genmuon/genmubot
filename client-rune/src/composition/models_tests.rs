@@ -1,6 +1,21 @@
 use super::*;
 
 #[test]
+fn a_machine_subscription_cannot_override_a_bot_block_or_a_failed_login() {
+    let mut row = json!({"id":"codex","machine_cli":true,"name":"Test","installed":true,
+        "enabled":true,"signed_in":true,"models":[model(Some("one"))]});
+    for (key, value) in [
+        ("bots_unavailable", json!("blocked")),
+        ("login_unconfirmed", json!(true)),
+    ] {
+        row[key] = value;
+        assert!(!crate::model::machine_cli_ready(&row), "{key}");
+        assert!(machine_groups(&json!({}), std::slice::from_ref(&row), &[]).is_empty());
+        row[key] = Value::Null;
+    }
+}
+
+#[test]
 fn a_machine_requires_explicit_antigravity_support_and_a_ready_cli() {
     for id in ["claude", "codex", "antigravity", "opencode", "cursor"] {
         for offered in [None, Some(false), Some(true)] {

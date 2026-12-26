@@ -49,20 +49,6 @@ pub enum Target {
     },
 }
 
-/// The cards a menu stands over rather than replaces.
-fn card(panel: &str) -> bool {
-    matches!(
-        panel,
-        "content"
-            | super::space::CARD
-            | super::mail::CARD
-            | super::connector_widget::pull::CARD
-            | super::connector_widget::notion::CARD
-            | super::connector_widget::calendar::CARD
-            | super::bot_exchange::CARD
-    )
-}
-
 /// Whether `panel` is the card on screen, also while a right-click menu stands over it: the
 /// preview under the menu keeps its page, and a document keeps its live link.
 pub(crate) fn shows(s: &State, panel: &str) -> bool {
@@ -72,23 +58,10 @@ pub(crate) fn shows(s: &State, panel: &str) -> bool {
 
 /// Right-click anywhere on an open card that has no menu of its own.
 pub(super) fn on_card(sheet: rune::El, panel: &str) -> rune::El {
-    let link = match panel {
-        super::connector_widget::pull::CARD => Some("在 GitHub 打开"),
-        super::connector_widget::notion::CARD => Some("在 Notion 打开"),
-        super::connector_widget::calendar::CARD => Some("在 Google 日历打开"),
-        _ => None,
-    };
+    let external = super::card_window::get(panel).and_then(|card| card.link);
     sheet.on_secondary_press(move |s: &mut State, at, tx| {
-        let url = match s.panel.as_deref() {
-            Some(super::connector_widget::pull::CARD) => super::connector_widget::pull::link(s),
-            Some(super::connector_widget::notion::CARD) => super::connector_widget::notion::link(s),
-            Some(super::connector_widget::calendar::CARD) => {
-                super::connector_widget::calendar::link(s)
-            }
-            _ => None,
-        };
+        let link = external.and_then(|(label, url)| url(s).map(|url| (url, label)));
         let selected = selection(tx);
-        let link = url.zip(link);
         if selected.is_some() || link.is_some() {
             open(s, Target::Card { selected, link }, at);
         }
@@ -98,7 +71,9 @@ pub(super) fn on_card(sheet: rune::El, panel: &str) -> rune::El {
 pub fn open(s: &mut State, target: Target, at: PointerPress) {
     s.text_menu = None;
     if s.panel.as_deref() != Some(PANEL) {
-        s.menu_over = s.panel.take().filter(|panel| card(panel));
+        s.menu_over = s.panel.take().filter(|panel| {
+            super::card_window::get(panel).is_some_and(|card| card.reader.is_some())
+        });
     }
     s.context_menu = Some(target);
     s.menu_at = Some([at.x, at.y]);

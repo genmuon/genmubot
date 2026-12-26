@@ -1209,7 +1209,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
         let [left, top, w, h] = bounds;
         let card = card.map(|_| bounds);
-        let pinned = matches!(panel, "content" | mail::CARD | space::CARD);
+        let pinned = card_window::get(panel).is_some_and(|card| card.pinned);
         let movable = !narrow && card.is_none();
         let centred = [left, top];
         let [left, top] = if movable {
@@ -2431,26 +2431,16 @@ fn sheet_title(s: &State, panel: &str) -> String {
     let bot_delete = panel == "bot-menu" && s.bot_menu.deleting;
     if bot_delete {
         bot_menu::delete_title(s)
+    } else if panel == "new-bot" {
+        panels::new_bot_title(s)
     } else if panel == "content"
         && let Some(source) = &s.source_preview
     {
         source.title()
+    } else if let Some(card) = card_window::get(panel) {
+        tr(card.title)
     } else {
-        tr(if panel == "content" {
-            "附件预览"
-        } else if panel == mail::CARD {
-            "邮件"
-        } else if panel == connector_widget::pull::CARD {
-            "PR"
-        } else if panel == bot_exchange::CARD {
-            "对话"
-        } else if panel == connector_widget::notion::CARD {
-            "Notion"
-        } else if panel == connector_widget::calendar::CARD {
-            "Google 日历"
-        } else if panel == space::CARD {
-            "资料空间"
-        } else if panel == "search" {
+        tr(if panel == "search" {
             "搜索"
         } else if panel == "room" {
             room::title(s)
@@ -2464,14 +2454,10 @@ fn sheet_title(s: &State, panel: &str) -> String {
             "用量"
         } else if panel == panels::routines::PAGE {
             "定时任务"
-        } else if panel == panels::screen::PAGE {
-            "远程屏幕"
         } else if panel == conversation::READINESS_PANEL {
             "检查开发环境"
         } else if panel == conversation::COMPUTER_GRANTS_PANEL {
             conversation::COMPUTER_GRANTS_TITLE
-        } else if panel == "bot-settings" {
-            "Bot 设置"
         } else {
             "设置"
         })
@@ -2480,23 +2466,10 @@ fn sheet_title(s: &State, panel: &str) -> String {
 
 fn sheet_body(s: &State, k: &Kit, panel: &str, w: f32, viewport: f32, narrow: bool) -> El {
     let bot_delete = panel == "bot-menu" && s.bot_menu.deleting;
-    let pinned = matches!(panel, "content" | mail::CARD | space::CARD);
-    let mut sheet = if panel == "content" {
-        content::panel(s, k)
-    } else if panel == space::CARD {
-        space::card(s, k)
-    } else if panel == mail::CARD {
-        mail::card(s, k, w)
-    } else if panel == connector_widget::pull::CARD {
-        connector_widget::pull::card(s, k)
-    } else if panel == bot_exchange::CARD {
-        bot_exchange::card(s, k)
-    } else if panel == connector_widget::notion::CARD {
-        connector_widget::notion::card(s, k)
-    } else if panel == connector_widget::calendar::CARD {
-        connector_widget::calendar::card(s, k)
-    } else {
-        panels::panel(s, k, viewport)
+    let reader = card_window::get(panel).and_then(|card| card.reader);
+    let mut sheet = match reader {
+        Some(render) => render(s, k, w),
+        None => panels::panel(s, k, viewport),
     };
     if panels::is_settings_page(panel)
         && let Some(notice) = update::content(s, k, (w - 24.0).max(0.0))
@@ -2549,7 +2522,7 @@ fn sheet_body(s: &State, k: &Kit, panel: &str, w: f32, viewport: f32, narrow: bo
     } else {
         sheet
     };
-    if pinned || panel == connector_widget::pull::CARD || panel == connector_widget::notion::CARD {
+    if reader.is_some() {
         context_menu::on_card(sheet, panel)
     } else {
         sheet
@@ -2560,11 +2533,7 @@ fn dismiss_sheet(s: &mut State) {
     if panels::step_back(s) {
         return;
     }
-    if s.panel.as_deref() == Some("content") {
-        content::close(s);
-    } else if s.panel.as_deref() == Some(connector_widget::calendar::CARD) {
-        connector_widget::calendar::close(s);
-    } else if s.panel.as_deref() == Some("bot-menu") && s.bot_menu.deleting {
+    if s.panel.as_deref() == Some("bot-menu") && s.bot_menu.deleting {
         bot_menu::cancel_delete(s);
     } else {
         panels::close(s);

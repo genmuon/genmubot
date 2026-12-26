@@ -95,11 +95,63 @@ pub(super) fn compose_prompt(
     }
     Ok(prompt)
 }
-fn message_result(c: &Connection, id: &str, queue: bool) -> ApiResult {
-    let mut message=c.query_row("SELECT bm.id,bm.bot_id,bm.request_id,bm.task_id,t.prompt,bm.continuation,bm.continuation_reason,bm.created_at,bm.origin FROM bot_messages bm JOIN tasks t ON t.id=bm.task_id WHERE bm.id=?1",[id],|r|Ok(json!({"id":r.get::<_,String>(0)?,"bot_id":r.get::<_,String>(1)?,"request_id":r.get::<_,String>(2)?,"task_id":r.get::<_,String>(3)?,"content":r.get::<_,String>(4)?,"continuation":r.get::<_,String>(5)?,"continuation_reason":r.get::<_,String>(6)?,"created_at":r.get::<_,String>(7)?,"origin":r.get::<_,String>(8)?})))?;
-    if queue {
+// Project the current queue, never the author's original queue hint. A late
+// acknowledgement may see a hold, a delivery in progress or a consumed input.
+// The lookup by request id returns only this metadata, never a prompt or a file.
+const IN_QUEUE: &str = "t.status='queued' AND m.continuation='queued'
+    AND json_type(m.payload,'$.queued_prompt')='object'
+    AND json_type(m.payload,'$.queued_prompt.takeover') IS NULL";
+
+fn queue_columns() -> String {
+    format!(
+        "m.continuation_reason AS reason,
+             json_extract(m.payload,'$.follow_up') AS parent, ({RECEIVING}) AS receiving"
+    )
+}
+
+fn delivery(row: &rusqlite::Row<'_>, message: &mut Value) -> rusqlite::Result<()> {
+    if row.get::<_, bool>("in_queue")? {
         message["queue"] = true.into();
+        return queue_flags(row, message);
     }
+    if row.get_ref("reason")?.as_str()? == "follow_up" {
+        if let Some(id) = row.get_ref("parent")?.as_str_or_null()? {
+            message["follow_up_to"] = id.into();
+        }
+    }
+    Ok(())
+}
+
+fn queue_flags(row: &rusqlite::Row<'_>, message: &mut Value) -> rusqlite::Result<()> {
+    if row.get::<_, bool>("receiving")? {
+        message["receiving"] = true.into();
+    } else if row.get_ref("reason")?.as_str()? == "held" {
+        message["held"] = true.into();
+    } else if let Some(id) = row.get_ref("parent")?.as_str_or_null()? {
+        message["follow_up"] = id.into();
+    }
+    Ok(())
+}
+
+fn message_result(c: &Connection, id: &str) -> ApiResult {
+    let mut message = c
+        .prepare_cached(&format!(
+            "SELECT m.id,m.bot_id,m.request_id,m.task_id,t.prompt,m.continuation,
+                m.continuation_reason,m.created_at,m.origin,({IN_QUEUE}) IS TRUE AS in_queue,{}
+         FROM bot_messages m JOIN tasks t ON t.id=m.task_id WHERE m.id=?1",
+            queue_columns()
+        ))?
+        .query_row([id], |r| {
+            let mut message = json!({
+                "id":r.get::<_,String>(0)?,"bot_id":r.get::<_,String>(1)?,
+                "request_id":r.get::<_,String>(2)?,"task_id":r.get::<_,String>(3)?,
+                "content":r.get::<_,String>(4)?,"continuation":r.get::<_,String>(5)?,
+                "continuation_reason":r.get::<_,String>(6)?,"created_at":r.get::<_,String>(7)?,
+                "origin":r.get::<_,String>(8)?
+            });
+            delivery(r, &mut message)?;
+            Ok(message)
+        })?;
     message["attachments"] = json!(attachments::for_task(
         c,
         message["task_id"].as_str().unwrap()
@@ -760,24 +812,33 @@ pub async fn receipt(
 ) -> ApiResult {
     let author = a.hooks.policy().author(&a, &headers).map(|(user, _)| user);
     let c = a.read_db();
-    let task: Option<(String, String)> = c
-        .prepare_cached(&format!(
-            "SELECT m.task_id, t.status FROM bot_messages m JOIN tasks t ON t.id=m.task_id
+    let mut receipt = json!({"request_id":q.request_id,"task_id":null});
+    let fields = if q.status {
+        format!(
+            ", t.status, ({IN_QUEUE}) IS TRUE AS in_queue, {}",
+            queue_columns()
+        )
+    } else {
+        String::new()
+    };
+    let mut statement = c.prepare_cached(&format!(
+        "SELECT m.task_id{fields} FROM bot_messages m JOIN tasks t ON t.id=m.task_id
          WHERE m.bot_id=?1 AND m.request_id=?2
          AND m.author IS ?3 AND m.origin='user' AND {}=?4",
-            threads::of("m.task_id")
-        ))?
-        .query_row(params![bot, q.request_id, author, q.thread], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .optional()?;
-    if let Some((task, _)) = task.as_ref() {
-        a.hooks.policy().central_same_bot(&c, &headers, task)?;
-    }
-    let (task, status) = task.unzip();
-    let mut receipt = json!({"request_id":q.request_id, "task_id":task});
-    if q.status {
-        receipt["status"] = json!(status);
+        threads::of("m.task_id")
+    ))?;
+    let mut rows = statement.query(params![bot, q.request_id, author, q.thread])?;
+    if let Some(row) = rows.next()? {
+        let task: String = row.get(0)?;
+        a.hooks.policy().central_same_bot(&c, &headers, &task)?;
+        receipt["task_id"] = task.into();
+        if q.status {
+            receipt["status"] = row.get::<_, String>(1)?.into();
+            receipt["message"] = json!({});
+            delivery(row, &mut receipt["message"])?;
+        }
+    } else if q.status {
+        receipt["status"] = Value::Null;
     }
     Ok(Json(receipt))
 }
@@ -1015,14 +1076,13 @@ async fn send_as(
         {
             // Server-resolved widget context is a snapshot, not part of the client's request.
             let mut previous: Value = serde_json::from_str(&previous).unwrap_or_default();
-            let queued = previous["queue"] == true;
             if let Some(fields) = previous.as_object_mut() {
                 strip_server_payload(fields);
             }
             if !same_sender || previous != payload || thread_of(&tx, &previous_task)? != m.thread {
                 return Err(conflict("这个请求 ID 已用于别的消息"));
             }
-            return message_result(&tx, &id, queued);
+            return message_result(&tx, &id);
         }
         checked?;
         if let Some(user) = personal_node_author {
@@ -1259,7 +1319,8 @@ async fn send_as(
         drain(&a, &bot_id);
     }
     let c = a.read_db();
-    message_result(&c, &message_id, m.queue)
+    let read = c.unchecked_transaction()?;
+    message_result(&read, &message_id)
 }
 
 /// Reserve the existing queue slot. Keep queued_prompt until the worker claims
@@ -1436,24 +1497,16 @@ pub(super) fn queued_in(
     // Prefer the few active rows over scanning this Bot's entire history in date order.
     c.prepare_cached(&format!(
         "SELECT t.id,t.prompt,coalesce(json_array_length(m.payload,'$.attachments'),0)>0,
-                m.continuation_reason='held',json_extract(m.payload,'$.follow_up'),({RECEIVING}),m.request_id
+                m.request_id, {}
          FROM tasks t INDEXED BY tasks_bot_status CROSS JOIN bot_messages m ON m.task_id=t.id
-         WHERE t.bot_id=?1 AND {}=?2 AND m.author IS ?3 AND t.status='queued'
-         AND m.continuation='queued' AND json_type(m.payload,'$.queued_prompt')='object'
-         AND json_type(m.payload,'$.queued_prompt.takeover') IS NULL
+         WHERE t.bot_id=?1 AND {}=?2 AND m.author IS ?3 AND {IN_QUEUE}
          ORDER BY t.created_at,t.rowid",
-        threads::of("t.id"),
+        queue_columns(), threads::of("t.id"),
     ))?
     .query_map(params![bot, thread, author], |row| {
         let mut item = json!({"task":row.get::<_,String>(0)?,"text":row.get::<_,String>(1)?,"has_attachments":row.get::<_,bool>(2)?});
-        super::attach_send_id(&mut item, row.get_ref(6)?.as_str()?);
-        if row.get::<_,bool>(5)? {
-            item["receiving"] = true.into();
-        } else if row.get::<_,bool>(3)? {
-            item["held"] = true.into();
-        } else if let Some(id) = row.get::<_,Option<String>>(4)? {
-            item["follow_up"] = id.into();
-        }
+        super::attach_send_id(&mut item, row.get_ref(3)?.as_str()?);
+        queue_flags(row, &mut item)?;
         Ok(item)
     })?
     .collect()

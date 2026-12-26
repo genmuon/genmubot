@@ -213,6 +213,9 @@ impl Reply<'_> {
                 ] {
                     message[dst] = ending[src].take();
                 }
+                if let Some(code) = ending.get_mut("failure_code") {
+                    message["failure_code"] = code.take();
+                }
                 if let Some(detail) = ending.get_mut("detail") {
                     message["end_detail"] = detail.take();
                 }

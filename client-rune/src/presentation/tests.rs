@@ -1505,6 +1505,33 @@ fn ending_notes_for_every_failed_stopped_interrupted_combination() {
 }
 
 #[test]
+fn failure_code_belongs_to_the_last_attempt_even_with_partial_output() {
+    for partial in [false, true] {
+        let mut entries = vec![
+            prompt(1, "t", "translate"),
+            event(2, "t", "running", json!({"provider":"codex"})),
+            event(3, "t", "fallback", json!({"from":"codex","to":"claude"})),
+        ];
+        if partial {
+            entries.push(output(
+                4,
+                "t",
+                json!({"type":"assistant","message":{"content":[{"type":"text","text":"draft"}]}}),
+            ));
+        }
+        entries.push(event(
+            5,
+            "t",
+            "failed",
+            json!({"message":"HTTP 401","failure_code":"api_key_refused"}),
+        ));
+        let rows = bubbles(&entries, &[]);
+        let row = rows.iter().find(|row| row["failed"] == true).unwrap();
+        assert_eq!(row["failure_code"], "api_key_refused");
+    }
+}
+
+#[test]
 fn a_failed_reply_remembers_its_execution_node_through_model_fallback() {
     for node in ["server", "studio"] {
         let rows = bubbles(
@@ -2713,6 +2740,35 @@ fn cli_authentication_errors_point_to_the_device_without_printing_the_response()
         assert!(reasons.contains(&expired), "{reasons:?}");
         assert!(!reasons.join(" ").contains("fixture-private-body"));
     }
+}
+
+#[test]
+fn vendor_model_denial_does_not_tell_the_user_to_replace_a_key() {
+    let entries = [
+        event(
+            1,
+            "t",
+            "running",
+            json!({"provider":"codex","vendor":"openai"}),
+        ),
+        output(
+            2,
+            "t",
+            json!({"type":"error","message":"unexpected status 403 Forbidden: fixture-private-body"}),
+        ),
+        event(
+            3,
+            "t",
+            "failed",
+            json!({"failure_code":"model_unavailable","message":crate::turn_failure::MODEL_ACCESS_DENIED}),
+        ),
+    ];
+    let ending = web_rules::ending(&entries.iter().collect::<Vec<_>>()).unwrap();
+    assert_eq!(
+        ending.reasons,
+        [t(crate::turn_failure::MODEL_ACCESS_DENIED, &[])]
+    );
+    assert!(ending.detail.contains(&"HTTP 403".to_owned()));
 }
 
 #[test]
