@@ -219,8 +219,9 @@ impl ToolLease {
         let (listener, host) = loopback().await?;
         let endpoint = format!("http://{host}");
         let (lease, app, revoked) = Self::new(tools, execute, host, endpoint, None, None);
+        let lease = lease.write(file, 0o600).await?;
         tokio::spawn(serve(listener, app, revoked));
-        lease.write(file, 0o600)
+        Ok(lease)
     }
 
     #[cfg(unix)]
@@ -244,7 +245,7 @@ impl ToolLease {
             .create(&calls)
             .map_err(|_| "Cannot keep tool calls")?;
         let endpoint = format!("{UNIX}{}", socket.display());
-        let (lease, app, revoked) = Self::new(
+        let (mut lease, app, revoked) = Self::new(
             tools,
             execute,
             "tools".into(),
@@ -252,9 +253,11 @@ impl ToolLease {
             at.token,
             Some(calls),
         );
-        tokio::spawn(serve(listener, app, revoked));
-        let mut lease = lease.write(Some(input.join(crate::hooks::TEAM_RUN_LEASE)), 0o640)?;
         lease.kept = true;
+        let lease = lease
+            .write(Some(input.join(crate::hooks::TEAM_RUN_LEASE)), 0o640)
+            .await?;
+        tokio::spawn(serve(listener, app, revoked));
         Ok(lease)
     }
 
@@ -286,12 +289,19 @@ impl ToolLease {
         (lease, app, revoked)
     }
 
-    fn write(mut self, file: Option<PathBuf>, mode: u32) -> Result<Self, String> {
-        if let Some(path) = &file {
-            write_lease(path, &self.config, mode)?;
-        }
-        self.file = file;
-        Ok(self)
+    async fn write(mut self, file: Option<PathBuf>, mode: u32) -> Result<Self, String> {
+        let Some(path) = file else {
+            return Ok(self);
+        };
+        // A slow volume must not stall other turns on the async worker.
+        // Move the guard too so cancellation still cleans up a completed write.
+        tokio::task::spawn_blocking(move || {
+            write_lease(&path, &self.config, mode)?;
+            self.file = Some(path);
+            Ok(self)
+        })
+        .await
+        .map_err(|_| "Cannot write capability lease")?
     }
 
     pub fn config(&self) -> &ProxyConfig {
@@ -1037,6 +1047,33 @@ pub(crate) mod tests {
         drop(lease);
         assert!(config.list().await.is_err());
     }
+    #[test]
+    fn a_cancelled_lease_write_does_not_block_or_leave_a_file() {
+        use futures_util::FutureExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("leases").join("turn.json");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let lease = fixture_lease(None).await;
+            // Keep the only disk worker busy while polling and dropping the write.
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let held = tokio::task::spawn_blocking(move || {
+                let _ = wait.recv();
+            });
+            let write = lease.write(Some(path.clone()), 0o600);
+            assert!(write.now_or_never().is_none());
+            drop(release);
+            held.await.unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+        });
+        assert!(path.parent().unwrap().is_dir());
+        assert!(!path.exists());
+    }
+
     #[tokio::test]
     async fn lease_file_is_private_and_removed_with_the_lease() {
         let d = tempfile::tempdir().unwrap();

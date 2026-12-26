@@ -3256,9 +3256,6 @@ async fn execute_prepared_turn(
             .unwrap()
             .extend(bot_tools::deployment::definition(a, bot));
     }
-    // A run on another desktop (or a local warm Codex turn) needs the turn's tool schema list.
-    let remote_tools =
-        (prepared.computer.is_some() || !a.hooks.policy().in_team(a)).then(|| tools.clone());
     // In a team the turn runs in its own sandbox, its tools beside it.
     let node = node::Node::of(
         a,
@@ -3284,19 +3281,30 @@ async fn execute_prepared_turn(
         drop(tx);
         return (Err(reason.into()), slot, false);
     }
+    let mut remote_tools = None;
     let lease = match (sandbox, slot.is_some()) {
         (_, false) => Err(runner::STOPPED.to_owned()),
         // An individual's edited rule does not push a new ceiling to this workbench.
         (_, true) if !actor_file_access(a, bot, id).is_ok_and(|live| live >= prepared.access) => {
             Err("等待期间文件权限变了，请重新发送。".to_owned())
         }
+        // Only the machine starting the CLI needs a listener and a lease file.
+        // The desktop forwards its tool calls to this turn's executor.
+        _ if prepared.computer.is_some() => {
+            remote_tools = Some(tools);
+            Ok(None)
+        }
         #[cfg(unix)]
         (Some(run), _) => sandbox_lease(a, Some(id), run, None, tools, execute.clone())
             .await
             .map(Some),
-        _ => tool_proxy::ToolLease::start(tools, execute.clone(), Some(lease_file(a)))
-            .await
-            .map(Some),
+        _ => {
+            // A local warm Codex turn still needs the tool schema.
+            remote_tools = (!a.hooks.policy().in_team(a)).then(|| tools.clone());
+            tool_proxy::ToolLease::start(tools, execute.clone(), Some(lease_file(a)))
+                .await
+                .map(Some)
+        }
     };
     let lease = match lease {
         Ok(lease) => lease,
@@ -4562,6 +4570,36 @@ mod tests {
         assert!(slot.is_none());
         assert!(!allow_compact_fallback);
         assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_remote_turn_does_not_need_a_local_tool_lease() {
+        let (mut a, dir) = fixture_bot_with_notes();
+        let data = tempfile::tempdir().unwrap();
+        a.data = Arc::new(data.path().to_path_buf());
+        // Local execution must fail closed. A remote turn should reach the
+        // desktop hook (the test app has no connected desktop).
+        std::fs::write(data.path().join("leases"), "").unwrap();
+        for (id, computer, expected) in [
+            ("local", None, "Cannot create lease directory"),
+            ("remote", Some("studio"), "not available"),
+        ] {
+            a.db()
+                .execute(
+                    "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+                     VALUES(?1,'b','hi','running',?1)",
+                    [id],
+                )
+                .unwrap();
+            let (mut meta, mut prepared) = fixture_prepared(dir.path());
+            prepared.claimed.computer = computer.map(str::to_owned);
+            let (_stop_tx, stop_rx) = watch::channel(false);
+            let (tx, _rx) = tokio::sync::mpsc::channel(16);
+            let (result, ..) =
+                execute_prepared_turn(&a, id, "b", &mut meta, Ok(prepared), &stop_rx, tx).await;
+            let error = result.unwrap_err().message;
+            assert!(error.ends_with(expected), "{id}: {error}");
+        }
     }
 
     #[cfg(unix)]
