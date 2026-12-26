@@ -4,7 +4,9 @@ use rune::{Cx, Env, Runtime};
 use serde_json::json;
 
 fn view(s: &State, _: &mut Cx<State>) -> El {
-    super::super::action_card(s, &s.messages[0], &crate::theme::kit(false))
+    let k = crate::theme::kit(false);
+    super::super::action_card(s, &s.messages[0], &k)
+        .children(editor_menu(s, &k).into_iter().flatten())
 }
 
 fn runtime(action: Value) -> Runtime<State> {
@@ -1320,6 +1322,126 @@ fn edit(rt: &mut Runtime<State>, id: &str) {
     tap(rt, &format!("edit-{id}"));
     rt.settle_all();
     rt.frame(0.0);
+}
+
+#[test]
+fn folder_and_flag_controls_keep_the_mail_ids_and_send_typed_changes() {
+    let mut s = State::default();
+    s.mail.boxes.insert(
+        "box".into(),
+        Mailbox {
+            folders: ["INBOX", "Ready", "Later"]
+                .map(|name| Folder {
+                    name: name.into(),
+                    label: if name == "Later" {
+                        "稍后".into()
+                    } else {
+                        name.into()
+                    },
+                    role: None,
+                })
+                .into(),
+            ..Mailbox::default()
+        },
+    );
+    let action = json!({"id":"m","connector":"mail","status":"pending","payload_hash":"h",
+        "request":{"method":"PATCH","path":"/box/messages/7,8","query":{"folder":"INBOX"},
+        "body":{"seen":true,"flagged":false,"move_to":"Ready"}}});
+    let mut rt = runtime_in(s, action.clone());
+    edit(&mut rt, "m");
+    let shown = words(&rt, "approval-editor");
+    for title in ["文件夹", "收件箱", "已读", "星标"] {
+        assert!(shown.iter().any(|t| t == title), "{shown:?}");
+    }
+    assert!(
+        shown
+            .iter()
+            .all(|t| !["folder", "INBOX", "seen", "flagged", "move_to"].contains(&t.as_str()))
+    );
+    assert!(rt.find("approval-field-/query/folder").is_none());
+    tap(&mut rt, "approval-field-/body/seen");
+    tap(&mut rt, "approval-edit-m/body/move_to-trigger");
+    tap(&mut rt, "option1");
+    assert!(words(&rt, "approval-editor").contains(&"稍后".to_owned()));
+    let edits = changes(&rt.state, &action, "m").unwrap();
+    assert_eq!(edits.len(), 2);
+    assert!(edits.contains(&json!({"at":"/body/move_to","value":"Later"})));
+    assert!(edits.contains(&json!({"at":"/body/seen","value":false})));
+}
+
+#[test]
+fn mail_move_without_an_alternate_folder_does_not_offer_an_empty_editor() {
+    let action = json!({"id":"m","connector":"mail","status":"pending","payload_hash":"h",
+        "request":{"method":"PATCH","path":"/box/messages/7","query":{"folder":"INBOX"},
+        "body":{"move_to":"Ready"}}});
+    let rt = runtime(action);
+    assert!(rt.find("approval-mail-change").is_some());
+    assert!(rt.find("edit-m").is_none());
+}
+
+#[test]
+fn a_waiting_card_can_choose_a_block_type_without_opening_the_chat() {
+    let action = json!({"id":"n","connector":"notion","status":"pending","payload_hash":"h",
+    "request":{"method":"TOOL","path":"/create_page","body":{"children":[
+        {"type":"paragraph","text":"Agenda"}
+    ]}}});
+    let state = State {
+        ready: true,
+        fixture: true,
+        waiting: vec![action.clone()],
+        ..Default::default()
+    };
+    let mut rt = Runtime::new(
+        state,
+        |s, _| {
+            let k = crate::theme::kit(false);
+            super::super::waiting_card(s, &s.waiting[0], None, &k)
+                .children(editor_menu(s, &k).into_iter().flatten())
+        },
+        (390., 844.),
+        Env::new(false, 1.),
+    );
+    rt.frame(0.);
+    rt.settle_all();
+    rt.frame(0.);
+    edit(&mut rt, "n");
+    tap(&mut rt, "approval-edit-n/body/children/0/type-trigger");
+    tap(&mut rt, "option1");
+    assert_eq!(
+        changes(&rt.state, &action, "n").unwrap(),
+        [json!({"at":"/body/children/0/type", "value":"heading_1"})]
+    );
+}
+
+#[test]
+fn notion_text_blocks_choose_a_localized_type_and_structured_blocks_keep_their_payload() {
+    let action = json!({"id":"n","connector":"notion","status":"pending","payload_hash":"h",
+    "request":{"method":"TOOL","path":"/create_page","body":{"children":[
+        {"type":"paragraph","text":"正文"},
+        {"object":"block","type":"paragraph","paragraph":{"rich_text":[{"type":"text","text":{"content":"另一段"}}]}}
+    ]}}});
+    let mut rt = runtime(action.clone());
+    edit(&mut rt, "n");
+    assert!(rt.find("approval-fixed-/body/children/1/type").is_some());
+    let shown = words(&rt, "approval-editor");
+    assert!(shown.contains(&"段落".to_owned()));
+    assert!(
+        shown
+            .iter()
+            .all(|t| !["paragraph", "rich text", "object", "block"]
+                .iter()
+                .any(|raw| t.contains(raw))),
+        "{shown:?}"
+    );
+    assert!(changes(&rt.state, &action, "n").unwrap().is_empty());
+    tap(&mut rt, "approval-edit-n/body/children/0/type-trigger");
+    tap(&mut rt, "option1");
+    assert_eq!(
+        changes(&rt.state, &action, "n").unwrap(),
+        [json!({"at":"/body/children/0/type", "value":"heading_1"})]
+    );
+    tap(&mut rt, "edit-cancel-n");
+    assert!(!editing(&rt.state, "n"));
 }
 
 #[test]

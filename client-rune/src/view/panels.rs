@@ -1528,20 +1528,18 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
             "appearance" => general::avatar_editor(s, k),
             _ => None,
         };
-        asking(
-            super::parts::dialog_scroll(
-                k,
-                col()
-                    .key("settings-page-scroll")
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(ScrollSpec {
-                        stick_bottom: false,
-                    })
-                    .child(body),
-            ),
-            question,
-        )
+        let mut scroll = col()
+            .key("settings-page-scroll")
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(body);
+        if page == routines::PAGE && s.routines.form.is_some() {
+            scroll = scroll.on_layout_tx(routines::reveal_missing);
+        }
+        asking(super::parts::dialog_scroll(k, scroll), question)
     }));
     let page_content = page_content.children(routine_footer.map(|actions| {
         col()

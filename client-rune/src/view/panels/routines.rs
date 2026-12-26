@@ -1,6 +1,7 @@
 //! Global Automation Center and reusable Visual Schedule Builder.
 use crate::model::JsonExt;
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use chrono::{Local, NaiveDate, TimeZone};
 use genmubot_client_core::i18n::{t, t_server};
@@ -115,6 +116,7 @@ pub struct RoutinesState {
     pub filter: Filter,
     pub runs: HashSet<String>,
     pub runs_errors: HashMap<String, String>,
+    next_poll: Option<Instant>,
     pub confirm_delete: Option<(String, String, String)>,
     pub form: Option<RoutineForm>,
 }
@@ -257,39 +259,49 @@ impl RoutineForm {
     /// Generates the schedule spec (`schedule`, `at`, or `watch`) for the current preset.
     pub fn build_schedule(&self) -> Result<ScheduleSpec, String> {
         self.build_schedule_inner(Some(Local::now().timestamp()))
+            .map_err(|(_, error)| error)
     }
 
-    fn build_schedule_inner(&self, validate_once_now: Option<i64>) -> Result<ScheduleSpec, String> {
+    fn build_schedule_inner(
+        &self,
+        validate_once_now: Option<i64>,
+    ) -> Result<ScheduleSpec, (&'static str, String)> {
+        let time = || parse_hh_mm(&self.time.text).map_err(|error| ("routines-form-time", error));
         match self.mode {
             ScheduleMode::Daily => {
-                let (h, m) = parse_hh_mm(&self.time.text)?;
+                let (h, m) = time()?;
                 Ok(ScheduleSpec::Cron(format!("{m} {h} * * *")))
             }
             ScheduleMode::Workdays => {
-                let (h, m) = parse_hh_mm(&self.time.text)?;
+                let (h, m) = time()?;
                 Ok(ScheduleSpec::Cron(format!("{m} {h} * * 1-5")))
             }
             ScheduleMode::Weekly => {
-                let (h, m) = parse_hh_mm(&self.time.text)?;
+                let (h, m) = time()?;
                 let day = self.weekday % 7;
                 Ok(ScheduleSpec::Cron(format!("{m} {h} * * {day}")))
             }
             ScheduleMode::Hourly => Ok(ScheduleSpec::Cron("0 * * * *".into())),
             ScheduleMode::Once => {
                 let date = NaiveDate::parse_from_str(self.date.text.trim(), "%Y-%m-%d")
-                    .map_err(|_| tr("请输入有效的日期（YYYY-MM-DD）"))?;
-                let (h, m) = parse_hh_mm(&self.time.text)?;
+                    .map_err(|_| ("routines-form-date", tr("请输入有效的日期（YYYY-MM-DD）")))?;
+                let (h, m) = time()?;
                 if let Some(now) = validate_once_now {
                     let ndt = date
                         .and_hms_opt(h, m, 0)
-                        .ok_or_else(|| tr("请输入有效时间（HH:MM）"))?;
+                        .ok_or_else(|| ("routines-form-time", tr("请输入有效时间（HH:MM）")))?;
                     let dt = Local
                         .from_local_datetime(&ndt)
                         .earliest()
-                        .ok_or_else(|| tr("请输入有效时间（HH:MM）"))?;
+                        .ok_or_else(|| ("routines-form-time", tr("请输入有效时间（HH:MM）")))?;
                     let ts = dt.timestamp();
                     if ts <= now || ts > now + 366 * 86400 {
-                        return Err(t_server("单次运行时间必须在未来一年内"));
+                        let field = if date == Local::now().date_naive() {
+                            "routines-form-time"
+                        } else {
+                            "routines-form-date"
+                        };
+                        return Err((field, t_server("单次运行时间必须在未来一年内")));
                     }
                 }
                 Ok(ScheduleSpec::At(format!(
@@ -312,41 +324,37 @@ impl RoutineForm {
                     || segments.iter().any(|seg| matches!(*seg, "." | ".."))
                     || is_bots_dir;
                 if !valid_prefix || has_bad_segment {
-                    return Err(t_server("只能盯我的资料里的内容"));
+                    return Err(("routines-form-watch", t_server("只能盯我的资料里的内容")));
                 }
                 Ok(ScheduleSpec::Watch(path.to_owned()))
             }
             ScheduleMode::Custom => {
                 let cron = self.custom_cron.text.trim();
                 if !valid_cron(cron) {
-                    return Err(tr("请输入标准 5 段 Cron 表达式"));
+                    return Err(("routines-form-cron", tr("请输入标准 5 段 Cron 表达式")));
                 }
                 Ok(ScheduleSpec::Cron(cron.to_owned()))
             }
         }
     }
 
-    pub fn preview(&self) -> Result<String, String> {
+    fn preview(&self) -> Result<Option<String>, (&'static str, String)> {
         let spec = if self.trigger_unchanged() {
             match &self.original_trigger {
                 Some(OriginalTrigger::Watch(path)) => ScheduleSpec::Watch(path.clone()),
                 _ => self.build_schedule_inner(None)?,
             }
         } else {
-            self.build_schedule()?
+            self.build_schedule_inner(Some(Local::now().timestamp()))?
         };
-        match spec {
-            ScheduleSpec::Cron(cron) => Ok(shared::schedule(&cron)),
-            ScheduleSpec::At(at) => {
-                let formatted = chrono::NaiveDateTime::parse_from_str(&at, "%Y-%m-%d %H:%M")
-                    .ok()
-                    .and_then(|ndt| Local.from_local_datetime(&ndt).earliest())
-                    .map(|dt| shared::moment(dt.timestamp()))
-                    .unwrap_or(at);
-                Ok(format!("{}\u{2003}{formatted}", t("一次", &[])))
+        Ok(match spec {
+            ScheduleSpec::Cron(cron) if self.mode == ScheduleMode::Custom => {
+                let label = shared::schedule(&cron);
+                (label.trim() != cron.trim()).then_some(label)
             }
-            ScheduleSpec::Watch(path) => Ok(shared::watch_label(&path)),
-        }
+            ScheduleSpec::Watch(path) => Some(shared::watch_label(&path)),
+            _ => None,
+        })
     }
 
     pub fn build_body(&self) -> Result<Value, String> {
@@ -626,6 +634,71 @@ pub(crate) fn refresh(s: &mut State) {
     }
     s.error = None;
     s.dispatch(Action::ReadPanel(PATH.into()));
+    for path in expanded_paths(s, false) {
+        s.dispatch(Action::ReadPanel(path));
+    }
+}
+
+fn expanded_paths(s: &State, running_only: bool) -> Vec<String> {
+    let Some(data) = s.panel_cache.get(PATH) else {
+        return Vec::new();
+    };
+    data.list("routines")
+        .iter()
+        .filter_map(|r| {
+            let id = r.str_nonempty("id")?;
+            if !s.routines.runs.contains(id) || !matches_filter(r, s.routines.filter) {
+                return None;
+            }
+            if running_only {
+                let path = runs_path(id);
+                if s.routines.runs_errors.contains_key(&path)
+                    || !s
+                        .panel_cache
+                        .get(&path)?
+                        .list("runs")
+                        .iter()
+                        .any(|run| matches!(run["status"].as_str(), Some("queued" | "running")))
+                {
+                    return None;
+                }
+            }
+            let bot = r.str_nonempty("bot_id")?;
+            Some(runs_request_path(id, bot, s.is_team_bot(bot)))
+        })
+        .collect()
+}
+
+pub(crate) fn poll(s: &mut State, tx: &mut rune::Tx) {
+    if s.panel.as_deref() != Some(PAGE)
+        || s.routines.form.is_some()
+        || s.routines.runs.is_empty()
+        || s.fixture
+        || !s.ready
+    {
+        s.routines.next_poll = None;
+        return;
+    }
+    let now = Instant::now();
+    if let Some(due) = s.routines.next_poll
+        && now < due
+    {
+        tx.wake_after(due - now);
+        return;
+    }
+    let paths = expanded_paths(s, true);
+    if paths.is_empty() {
+        s.routines.next_poll = None;
+        return;
+    }
+    let cadence = Duration::from_secs(5);
+    tx.wake_after(cadence);
+    if s.routines.next_poll.is_some() && !s.busy {
+        for path in paths {
+            s.dispatch(Action::ReadPanel(path));
+        }
+    }
+    s.routines.next_poll = Some(now + cadence);
 }
 
 pub(crate) fn back_key(s: &State) -> Option<&'static str> {
@@ -654,6 +727,7 @@ pub(crate) fn close(s: &mut State) {
 }
 
 pub(crate) fn reset(s: &mut State) {
+    s.routines.next_poll = None;
     dismiss_pickers(s);
     s.routines.form = None;
     s.routines.confirm_delete = None;
@@ -747,12 +821,20 @@ pub(in crate::view) fn fix_button(
     .key(key)
 }
 
+pub(in crate::view) fn delete_title(name: &str) -> String {
+    if name.trim().is_empty() {
+        tr("删除这个定时任务？")
+    } else {
+        t("删除定时任务「{0}」？", &[name])
+    }
+}
+
 pub(super) fn question(s: &State, k: &Kit) -> Option<super::Question> {
     let (rid, bot_id, name) = s.routines.confirm_delete.clone()?;
     let dialog = confirm_dialog::Confirm::ask(
         k,
         (
-            &t("删除定时任务「{0}」？", &[&name]),
+            &delete_title(&name),
             &tr("删除后将不再按计划自动运行，无法恢复。"),
             &tr("删除"),
         ),
@@ -1138,6 +1220,22 @@ pub(super) fn form_title(s: &State) -> Option<&'static str> {
     })
 }
 
+// A phone keyboard changes the viewport after the submit tap. Only follow an
+// unanswered validation request, never ordinary scrolling or a field being typed.
+pub(super) fn reveal_missing(s: &mut State, _: [f32; 4], tx: &mut rune::Tx) {
+    if let Some(form) = &s.routines.form {
+        for (key, edit) in [
+            ("routines-form-name", &form.name),
+            ("routines-form-prompt", &form.prompt),
+        ] {
+            if super::super::field::marked(s, key, edit) {
+                tx.scroll_into_view(format!("{key}-row"));
+                break;
+            }
+        }
+    }
+}
+
 pub(super) fn builder(s: &State, k: &Kit) -> Option<(El, El)> {
     let form = s.routines.form.as_ref()?;
     let locked = !s.ready || s.busy;
@@ -1182,26 +1280,36 @@ pub(super) fn builder(s: &State, k: &Kit) -> Option<(El, El)> {
         named("所属 Bot", bot_picker(s, k, form, None))
     };
 
+    let preview = form.preview();
+    let preview_error = preview.as_ref().err();
     let form_input = |heading,
                       (edit, label, ph, key): (&TextEdit, &str, String, &str),
                       field: fn(&mut RoutineForm) -> &mut TextEdit| {
-        named(
-            heading,
-            crate::theme::well_state(
-                k,
-                TextInput::new(edit)
-                    .label(tr(label))
-                    .placeholder(ph)
-                    .width(None)
-                    .height(32.0)
-                    .disabled(locked)
-                    .on_edit(move |s: &mut State| field(form_mut(s)))
-                    .plain()
-                    .build(k),
-                super::super::field::state(s, key, edit),
-            )
-            .key(key),
+        let error = preview_error.filter(|(at, _)| *at == key);
+        let mut state = super::super::field::state(s, key, edit);
+        state.invalid |= error.is_some();
+        let input = crate::theme::well_state(
+            k,
+            TextInput::new(edit)
+                .label(tr(label))
+                .placeholder(ph)
+                .width(None)
+                .height(32.0)
+                .disabled(locked)
+                .on_edit(move |s: &mut State| field(form_mut(s)))
+                .plain()
+                .build(k),
+            state,
         )
+        .key(key);
+        let input = if let Some((_, reason)) = error {
+            col().w_full().gap(4.).child(input).child(
+                crate::view::field::field_error(k, reason.clone()).key(format!("{key}-error")),
+            )
+        } else {
+            input
+        };
+        named(heading, input).key(format!("{key}-row"))
     };
     let name_field = form_input(
         "任务名称",
@@ -1227,8 +1335,8 @@ pub(super) fn builder(s: &State, k: &Kit) -> Option<(El, El)> {
 
     let time_input = || {
         form_input(
-            "时间 (HH:MM)",
-            (&form.time, "时间", "09:00".into(), "routines-form-time"),
+            "时间",
+            (&form.time, "时间", "HH:MM".into(), "routines-form-time"),
             |f| &mut f.time,
         )
     };
@@ -1237,17 +1345,19 @@ pub(super) fn builder(s: &State, k: &Kit) -> Option<(El, El)> {
         ScheduleMode::Daily | ScheduleMode::Workdays => vec![time_input()],
         ScheduleMode::Weekly => {
             let weekdays = schedule_field(s, k, form, WEEKDAY, None);
-            vec![named("星期", weekdays), time_input()]
+            vec![
+                named("星期", weekdays).key("routines-form-weekday-row"),
+                time_input(),
+            ]
         }
-        // The line under the plan says when.
         ScheduleMode::Hourly => Vec::new(),
         ScheduleMode::Once => vec![
             form_input(
-                "日期 (YYYY-MM-DD)",
+                "日期",
                 (
                     &form.date,
                     "日期",
-                    "2026-12-08".into(),
+                    "YYYY-MM-DD".into(),
                     "routines-form-date",
                 ),
                 |f| &mut f.date,
@@ -1265,7 +1375,7 @@ pub(super) fn builder(s: &State, k: &Kit) -> Option<(El, El)> {
             |f| &mut f.watch_path,
         )],
         ScheduleMode::Custom => vec![form_input(
-            "Cron 表达式（5 段）",
+            "Cron 表达式",
             (
                 &form.custom_cron,
                 "Cron 表达式",
@@ -1276,35 +1386,30 @@ pub(super) fn builder(s: &State, k: &Kit) -> Option<(El, El)> {
         )],
     };
 
-    let preview_result = form.preview();
-    let preview_error = preview_result.as_ref().err().cloned();
-    let (glyph, g_col, msg, wgt, t_col) = match preview_result {
-        Ok(s) => (
-            &icons::CLOCK,
-            k.c.text_accent,
-            s.to_string(),
-            500.0,
-            k.c.text_base,
-        ),
-        Err(e) => {
-            let d = crate::theme::danger(k);
-            (&icons::CIRCLE_ALERT, d, e, 400.0, d)
-        }
-    };
-    let preview_el = row()
-        .key("routines-schedule-preview")
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .child(icon(glyph, 14.0).color(g_col).a11y_hidden())
-        .child(
-            text(msg)
-                .font(font(k, 12.0, wgt))
-                .color(t_col)
-                .grow(1.0)
-                .min_w(0.0)
-                .wrap_anywhere(),
-        );
+    let preview_el = preview
+        .as_ref()
+        .ok()
+        .and_then(Option::as_ref)
+        .map(|summary| {
+            row()
+                .key("routines-schedule-preview")
+                .w_full()
+                .gap(6.)
+                .center_y()
+                .child(
+                    icon(&icons::CLOCK, 14.)
+                        .color(k.c.text_accent)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(summary.clone())
+                        .font(font(k, 12., 500.))
+                        .color(k.c.text_base)
+                        .grow(1.)
+                        .min_w(0.)
+                        .wrap_anywhere(),
+                )
+        });
 
     let prompt_field = named(
         "任务内容",
@@ -1317,7 +1422,8 @@ pub(super) fn builder(s: &State, k: &Kit) -> Option<(El, El)> {
             .on_edit(|s: &mut State| &mut form_mut(s).prompt)
             .build(k)
             .key("routines-form-prompt"),
-    );
+    )
+    .key("routines-form-prompt-row");
 
     let quiet_row = crate::view::list_row::switch_row(
         k,
@@ -1345,7 +1451,7 @@ pub(super) fn builder(s: &State, k: &Kit) -> Option<(El, El)> {
     let can_submit = !locked && (missing.is_some() || validation_error.is_none());
     // A blank name or task is marked in its own field when the key is pressed.
     let footer_hint = validation_error
-        .filter(|hint| missing.is_none() && preview_error.as_deref() != Some(hint.as_str()));
+        .filter(|hint| missing.is_none() && preview_error.is_none_or(|(_, error)| error != hint));
     let buttons = row()
         .w_full()
         .gap(8.0)
@@ -1359,44 +1465,51 @@ pub(super) fn builder(s: &State, k: &Kit) -> Option<(El, El)> {
             s.busy,
             close_form,
         ))
-        .child(super::submit(
-            k,
-            "routines-form-submit",
-            if editing { "保存" } else { "创建" },
-            !can_submit,
-            move |s| {
-                if let Some(key) = missing {
-                    super::super::field::ask_for(s, key, |s| {
-                        let form = form_mut(s);
-                        if key == "routines-form-name" {
-                            &mut form.name
-                        } else {
-                            &mut form.prompt
-                        }
-                    });
-                    return;
-                }
-                let Some(form) = s.routines.form.as_ref() else {
-                    return;
-                };
-                match build_body_for(s, form) {
-                    Ok(body) => {
-                        let bot_id = form.bot_id.clone();
-                        let change = match &form.editing_id {
-                            Some(id) => RoutineChange::Update {
-                                id: id.clone(),
-                                body,
-                            },
-                            None => RoutineChange::Create(body),
-                        };
-                        s.dispatch(Action::Routine { bot_id, change });
+        .child(
+            crate::theme::Button::new(tr(if editing { "保存" } else { "创建" }))
+                .variant(rune_kit::ButtonVariant::Submit)
+                .disabled(!can_submit)
+                .on_press_tx(move |s, tx| {
+                    if let Some(key) = missing {
+                        super::super::field::ask_for(s, key, |s| {
+                            let form = form_mut(s);
+                            if key == "routines-form-name" {
+                                &mut form.name
+                            } else {
+                                &mut form.prompt
+                            }
+                        });
+                        tx.scroll_into_view(format!("{key}-row"));
+                        return;
                     }
-                    Err(error) => s.error = Some(error),
-                }
-            },
-        ));
-    let plan = col().gap(6.0).child(mode_strip).child(preview_el);
-    let mut rows = vec![bot_section, name_field, named("执行计划", plan)];
+                    let Some(form) = s.routines.form.as_ref() else {
+                        return;
+                    };
+                    match build_body_for(s, form) {
+                        Ok(body) => {
+                            let bot_id = form.bot_id.clone();
+                            let change = match &form.editing_id {
+                                Some(id) => RoutineChange::Update {
+                                    id: id.clone(),
+                                    body,
+                                },
+                                None => RoutineChange::Create(body),
+                            };
+                            s.dispatch(Action::Routine { bot_id, change });
+                        }
+                        Err(error) => s.error = Some(error),
+                    }
+                })
+                .build(k)
+                .key("routines-form-submit")
+                .default_button(),
+        );
+    let plan = col().gap(6.0).child(mode_strip).children(preview_el);
+    let mut rows = vec![
+        bot_section.key("routines-form-bot-row"),
+        name_field,
+        named("执行计划", plan).key("routines-form-plan-row"),
+    ];
     rows.extend(schedule_inputs);
     rows.push(prompt_field);
     if let Some(report) = &form.report {
@@ -1584,6 +1697,51 @@ mod tests {
     }
 
     #[test]
+    fn missing_report_fields_stay_inside_the_scrollport_after_the_keyboard_opens() {
+        for missing in ["name", "prompt"] {
+            let mut s = State::default();
+            crate::fixtures::report(&mut s, true);
+            let form = form_mut(&mut s);
+            if missing == "name" {
+                form.name = TextEdit::default();
+            } else {
+                form.prompt = TextEdit::default();
+            }
+            let mut rt = Runtime::new(
+                s,
+                crate::fixtures::window,
+                (320., 568.),
+                Env::new(false, 1.),
+            );
+            rt.frame(0.);
+            rt.settle_all();
+            if missing == "name" {
+                rt.update(|_, tx| tx.scroll_into_view("routines-form-prompt-row"));
+                rt.frame(0.);
+                rt.settle_all();
+            }
+            rt.frame(0.);
+            tap(&mut rt, "routines-form-submit");
+            for h in [568., 336., 568.] {
+                rt.set_viewport((320., h), 1.);
+                rt.frame(0.);
+                rt.settle_all();
+                rt.frame(0.);
+                let [_, top, _, height] = rt.presented("settings-page-scroll").unwrap().0;
+                let [_, y, _, field] = rt
+                    .presented(&format!("routines-form-{missing}-row"))
+                    .unwrap()
+                    .0;
+                assert!(
+                    y >= top - 1. && y + field <= top + height + 1.,
+                    "{missing} at {y}+{field} outside {top}+{height} for height {h}"
+                );
+                assert!(rt.state.routines.form.is_some());
+            }
+        }
+    }
+
+    #[test]
     fn schedule_builder_generates_exact_specs_for_all_presets() {
         let mut form = RoutineForm::new("bot-a".into(), false);
         form.name = TextEdit::new("每日检查");
@@ -1623,7 +1781,7 @@ mod tests {
             form.build_schedule().unwrap(),
             ScheduleSpec::Cron("0 * * * *".into())
         );
-        assert_eq!(form.preview().unwrap(), tr("每小时"));
+        assert!(form.preview().unwrap().is_none());
 
         form.mode = ScheduleMode::Once;
         let future_date = (Local::now().date_naive() + chrono::Days::new(7))
@@ -1692,6 +1850,81 @@ mod tests {
             form.custom_cron = TextEdit::new(bad);
             assert!(form.build_schedule().is_err(), "expected err for {bad}");
         }
+    }
+
+    #[test]
+    fn dismissing_a_picker_keeps_the_edited_report_and_its_source() {
+        let mut s = State::default();
+        crate::fixtures::report(&mut s, true);
+        s.routines.form.as_mut().unwrap().name = TextEdit::new("Week abc");
+        for field in [MODE, WEEKDAY] {
+            crate::view::toggle_select(&mut s, field);
+            crate::view::dismiss_sheet(&mut s);
+            assert!(!picker_open(&s));
+            assert_eq!(s.panel.as_deref(), Some(PAGE));
+            let form = s.routines.form.as_ref().unwrap();
+            assert_eq!(form.name.text, "Week abc");
+            assert!(form.report.is_some());
+        }
+        crate::view::dismiss_sheet(&mut s);
+        assert!(s.panel.is_none());
+    }
+
+    #[test]
+    fn refresh_includes_expanded_history_and_only_live_visible_runs_keep_polling() {
+        let mut s = sample_state();
+        s.routines.runs.extend(["r-daily".into(), "r-fail".into()]);
+        let daily = runs_path("r-daily");
+        let failed = runs_path("r-fail");
+        s.panel_cache
+            .insert(daily.clone(), json!({"runs":[{"status":"running"}]}));
+        s.panel_cache
+            .insert(failed.clone(), json!({"runs":[{"status":"failed"}]}));
+        refresh(&mut s);
+        for expected in [PATH, &daily, &failed] {
+            assert!(
+                s.actions
+                    .iter()
+                    .any(|a| matches!(a, Action::ReadPanel(p) if p == expected)),
+                "{expected}"
+            );
+        }
+        assert_eq!(expanded_paths(&s, true), std::slice::from_ref(&daily));
+        s.routines.filter = Filter::Paused;
+        assert!(expanded_paths(&s, true).is_empty());
+        s.routines.filter = Filter::All;
+        s.routines.runs.remove("r-daily");
+        assert!(expanded_paths(&s, true).is_empty());
+        s.routines.runs.insert("r-daily".into());
+        for status in ["completed", "silent", "stopped", "failed", "interrupted"] {
+            s.panel_cache.get_mut(&daily).unwrap()["runs"][0]["status"] = status.into();
+            assert!(expanded_paths(&s, true).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_bot_moves_under_a_long_routine_name_on_a_phone() {
+        let mut s = sample_state();
+        let row = &mut s.panel_cache.get_mut(PATH).unwrap()["routines"][0];
+        let name = "下周营销预算占比及发行复盘";
+        row["name"] = json!(name);
+        row["bot_name"] = json!("Genmubot");
+        let mut rt = Runtime::new(s, render, (320., 568.), Env::new(false, 1.));
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        let [x, y, w, h] = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.text.as_deref() == Some(name))
+            .unwrap()
+            .rect;
+        let [bx, by, bw, _] = rt.presented("routines-bot-pill-r-daily").unwrap().0;
+        assert!(
+            w >= 110. && h <= 44. && y + h <= by + 1.,
+            "{x} {y} {w} {h} {by}"
+        );
+        assert!(bx >= x - 1. && bx + bw < 320.);
     }
 
     #[test]
@@ -2111,7 +2344,7 @@ mod tests {
         assert!(form(&rt).prompt.focused);
         assert!(rt.state.actions.is_empty() && rt.state.error.is_none());
 
-        // Invalid schedule already shown in routines-schedule-preview is not duplicated in footer.
+        // An invalid schedule is marked beside its input only.
         rt.update(|s, _| {
             let f = s.routines.form.as_mut().unwrap();
             f.prompt = TextEdit::new("整理今日进展");
@@ -2119,7 +2352,8 @@ mod tests {
             f.custom_cron = TextEdit::new("not-a-cron");
         });
         rt.frame(0.0);
-        assert!(rt.find("routines-schedule-preview").is_some());
+        assert!(rt.find("routines-form-cron-error").is_some());
+        assert!(rt.find("routines-schedule-preview").is_none());
         assert!(rt.find("routines-form-validation-hint").is_none());
         assert!(build_body_for(&rt.state, rt.state.routines.form.as_ref().unwrap()).is_err());
 

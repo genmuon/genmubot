@@ -46,16 +46,46 @@ pub(super) fn history(
     prefix: &str,
     now: &Value,
     older: &[Value],
-) -> Option<(El, bool)> {
-    if now["status"] != "completed" || now.str_nonempty("report_text").is_none() {
+) -> Option<El> {
+    if now["status"] != "completed" {
         return None;
     }
+    let source = now.str_nonempty("report_text")?;
     let before = older.iter().find(|r| {
         r["status"] == "completed"
             && r["thread"] == now["thread"]
             && r.str_nonempty("reply").is_some()
-    })?;
-    comparison(s, k, prefix, before, now, "report_text")
+    });
+    let full = || super::markdown::said(s, source, k);
+    if let Some((strip, compact)) =
+        before.and_then(|r| comparison(s, k, prefix, r, now, "report_text"))
+    {
+        return Some(if compact {
+            strip
+        } else {
+            col().w_full().gap(4.).child(strip).child(full())
+        });
+    }
+    // Old servers and clipped replies never supply report_text. Only render the
+    // complete source, never a truncated or reformatted table, as Markdown.
+    if (source.lines().count() > 10 || source.chars().count() > 320)
+        && let Some(task) = now.str_nonempty("task_id")
+    {
+        let key = format!("report-{prefix}-{task}-read");
+        let open = s.edits.contains_key(&key);
+        return Some(
+            col()
+                .w_full()
+                .gap(4.)
+                .child(quiet_disclosure(k, key.clone(), tr("全文"), open).on_press(
+                    move |s: &mut State| {
+                        s.toggle_edit_flag(&key);
+                    },
+                ))
+                .children(open.then(full)),
+        );
+    }
+    Some(full())
 }
 
 #[derive(Debug, PartialEq)]
@@ -171,9 +201,10 @@ fn cells_text(line: &str) -> String {
 fn field_row(k: &Kit, line: &str) -> El {
     let cells = row().w_full().min_w(0.0).gap(8.0).py(4.0).px(6.0);
     if let Some(key) = label(line) {
-        cells
-            .child(copy(key, k).min_w(0.0).grow(1.0))
-            .child(copy(cells_text(values(line)), k).min_w(0.0).shrink())
+        cells.child(titled_or_under(
+            copy(key, k),
+            copy(cells_text(values(line)), k),
+        ))
     } else {
         cells.child(copy(line, k).min_w(0.0).grow(1.0))
     }
@@ -227,28 +258,37 @@ fn comparison(
     let (changes, same) = compare(before[field].as_str()?, now[field].as_str()?)?;
     let key = format!("report-{prefix}-{task}-{old}");
     let full = s.edits.contains_key(&key);
+    let items = [
+        ("changes", tr("只看变化"), false, &icons::CHART_COLUMN),
+        ("full", tr("全文"), true, &panels::icons::FILE_TEXT),
+    ];
+    let room = s.widgets.reply_room.get();
+    let narrow = field == "text"
+        && room > 0.0
+        && tabs::text_width(k, items.iter().map(|(_, name, ..)| name.as_str())) > room;
     let mut strip = tabs::choices(k, &key, "本期变化");
-    for (id, name, details) in [("changes", "只看变化", false), ("full", "全文", true)] {
+    for (id, name, details, glyph) in items {
         let toggle = key.clone();
-        strip = strip.child(tabs::choice(
-            k,
-            &format!("{key}-{id}"),
-            &tr(name),
-            details == full,
-            false,
-            move |s| {
-                if s.edits.contains_key(&toggle) != details {
-                    s.toggle_edit_flag(&toggle);
-                }
-            },
-        ));
+        let choose = move |s: &mut State| {
+            if s.edits.contains_key(&toggle) != details {
+                s.toggle_edit_flag(&toggle);
+            }
+        };
+        let id = format!("{key}-{id}");
+        let selected = details == full;
+        strip = strip.child(if narrow && !selected {
+            tabs::compact(k, &key, &id, (&name, glyph), false, false, choose)
+        } else {
+            let tab = tabs::choice(k, &id, &name, selected, false, choose);
+            if narrow { tab.px(6.0) } else { tab }
+        });
     }
     let mut body = col()
         .key(format!("{key}-body"))
         .min_w(0.0)
         .w_full()
         .gap(4.0)
-        .child(strip.self_start());
+        .child(strip.self_start().max_w_full());
     if full {
         return Some((body, false));
     }
@@ -261,9 +301,29 @@ fn comparison(
         let open = s.edits.contains_key(&flag);
         let item = match (change.before, change.now) {
             (Some(old), Some(new)) => {
-                let value = delta(values(old), values(new)).unwrap_or_else(|| {
-                    format!("{} → {}", cells_text(values(old)), cells_text(values(new)))
-                });
+                let amount = |value: String| {
+                    copy(value, k)
+                        .font(font(k, 13.0, 600.0))
+                        .color(k.c.text_accent)
+                        .min_w(0.0)
+                        .shrink()
+                };
+                let (value, displayed) = if let Some(value) = delta(values(old), values(new)) {
+                    let displayed = amount(value.clone());
+                    (value, displayed)
+                } else {
+                    let was = cells_text(values(old));
+                    let now = format!("→ {}", cells_text(values(new)));
+                    (
+                        format!("{was} {now}"),
+                        row()
+                            .flex_wrap()
+                            .justify_end()
+                            .gaps(2., 6.)
+                            .child(amount(was))
+                            .child(amount(now)),
+                    )
+                };
                 let title = change.key.to_owned();
                 let disclosure = row()
                     .key(flag.clone())
@@ -275,33 +335,23 @@ fn comparison(
                     .label(format!("{title} {value}"))
                     .focusable(true)
                     .expanded(open)
-                    .center_y()
+                    .items_start()
+                    .py(8.0)
                     .radius(crate::theme::radius::SM)
                     .hover(crate::theme::hover_fill(k))
                     .focus_halo(k, crate::theme::radius::SM)
-                    .child(copy(title, k).min_w(0.0).grow(1.0))
-                    .child(
-                        copy(value, k)
-                            .font(font(k, 13.0, 600.0))
-                            .color(k.c.text_accent)
-                            .min_w(0.0)
-                            .shrink(),
-                    )
-                    .child(disclosure_chevron(k, open))
+                    .child(titled_or_under(copy(title, k), displayed))
+                    .child(disclosure_chevron(k, open).mt(3.))
                     .on_press(move |s: &mut State| {
                         s.toggle_edit_flag(&flag);
                     });
                 let mut item = col().w_full().min_w(0.0).py(2.0).child(disclosure);
                 if open {
                     for (title, line) in [("上次", values(old)), ("本次", values(new))] {
-                        item = item.child(
-                            row()
-                                .w_full()
-                                .gap(8.0)
-                                .px(6.0)
-                                .child(muted(tr(title), k).grow(1.0))
-                                .child(copy(cells_text(line), k).min_w(0.0).shrink()),
-                        );
+                        item = item.child(row().w_full().gap(8.0).px(6.0).child(titled_or_under(
+                            muted(tr(title), k),
+                            copy(cells_text(line), k),
+                        )));
                     }
                 }
                 item
@@ -346,7 +396,110 @@ fn comparison(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rune::{Env, Runtime};
     use serde_json::json;
+
+    fn history_view(s: &State, _: &mut rune::Cx<State>) -> El {
+        let kit = crate::theme::kit(false);
+        col()
+            .w_full()
+            .children(history(s, &kit, "test", &s.messages[0], &s.messages[1..]))
+    }
+
+    #[test]
+    fn chat_comparison_keeps_both_actions_within_the_bubble_and_switches_back() {
+        let s = State::default();
+        let room = 106.;
+        s.widgets.reply_room.set(room);
+        let mut rt = Runtime::new(
+            s,
+            |s, _| {
+                let old = json!({"task_id":"old","text":"Total: 12"});
+                let new = json!({"task_id":"new","text":"Total: 15"});
+                chat(s, &crate::theme::kit(false), &old, &new).unwrap().0
+            },
+            (room, 320.),
+            Env::new(false, 1.),
+        );
+        rt.frame(0.);
+        for (target, full) in [("full", true), ("changes", false)] {
+            rt.settle_all();
+            rt.frame(0.);
+            let key = "report-chat-new-old";
+            for tab in ["changes", "full"] {
+                let [x, _, width, _] = rt.presented(&format!("{key}-{tab}")).unwrap().0;
+                assert!(x >= 0. && width >= 24. && x + width <= room + 1.);
+            }
+            let (x, y) = rt.find(&format!("{key}-{target}")).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+            assert_eq!(rt.state.edits.contains_key(key), full);
+        }
+    }
+
+    #[test]
+    fn history_keeps_the_first_table_and_only_folds_a_long_source() {
+        let source = "| 指标 | 本周 |\n|---|---|\n| 总营收 | ¥3,797.09 |";
+        let s = State::default();
+        let k = crate::theme::kit(false);
+        let mut report = json!({"task_id":"first","status":"completed","report_text":source});
+        assert!(history(&s, &k, "test", &report, &[]).is_some());
+        for missing in [
+            json!({"status":"completed","reply":"summary"}),
+            json!({"status":"failed","report_text":source}),
+        ] {
+            assert!(history(&s, &k, "test", &missing, &[]).is_none());
+        }
+        report["report_text"] = Value::from(format!("{source}{}", "\n| 订单 | 10 |".repeat(10)));
+        let mut s = s;
+        s.messages.push(report);
+        let mut rt = Runtime::new(s, history_view, (320., 720.), Env::new(false, 1.));
+        rt.frame(0.);
+        let (x, y) = rt.find("report-test-first-read").unwrap();
+        let before = rt.elements().len();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        assert!(rt.elements().len() > before);
+        assert!(rt.find("report-test-first-read").is_some());
+    }
+
+    #[test]
+    fn long_values_do_not_break_the_metric_name_or_escape_a_narrow_row() {
+        for width in [194., 262., 620.] {
+            let mut s = State::default();
+            for (task, amount) in [("now", "USD 426,800.34"), ("old", "USD 379,700.56")] {
+                s.messages
+                    .push(json!({"task_id":task,"status":"completed","reply":amount,
+                    "report_text":format!("总营收：{amount}\n在营门店：4")}));
+            }
+            let mut rt = Runtime::new(s, history_view, (width, 480.), Env::new(false, 1.));
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            let [left, top, w, h] = rt.presented("report-test-now-old-item-0").unwrap().0;
+            let all = rt.elements();
+            for title in ["总营收", "USD 379,700.56", "→ USD 426,800.34"] {
+                let [x, y, tw, th] = all
+                    .iter()
+                    .find(|e| e.text.as_deref() == Some(title))
+                    .unwrap()
+                    .rect;
+                assert!(
+                    x >= left - 1.
+                        && x + tw <= left + w + 1.
+                        && y >= top - 1.
+                        && y + th <= top + h + 1.
+                        && th < 30.,
+                    "{title} at {x},{y} {tw}x{th} in {width}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn reports_keep_units_and_skip_table_chrome() {
         assert_eq!(delta("¥379,700", "¥426,800").as_deref(), Some("+¥47,100"));

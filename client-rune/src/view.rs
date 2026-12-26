@@ -1177,6 +1177,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             ));
         }
     }
+    if s.panel.is_none()
+        && let Some(menu) = timeline::approvals::editor_menu(s, &k)
+    {
+        window = window.children(menu);
+    }
     let layer = if popout::owns_menu(s, None) {
         menu_layer(
             s,
@@ -2529,7 +2534,8 @@ fn sheet_body(s: &State, k: &Kit, panel: &str, w: f32, viewport: f32, narrow: bo
     }
 }
 
-fn dismiss_sheet(s: &mut State) {
+/// Dismiss one layer, whether invoked by the modal or by the system Back key.
+pub fn dismiss_sheet(s: &mut State) {
     if panels::step_back(s) {
         return;
     }

@@ -1949,9 +1949,14 @@ fn sign_in(s: &State, k: &Kit, id: &str, job: &Value) -> El {
             }
         };
         content = content
-            .child(field_with(s, k, key, "授权码", "", true, |input| {
-                input.on_submit(on_submit(!blocked, submit.clone()))
-            }))
+            .child(crate::view::field::field(
+                k,
+                tr("授权码"),
+                false,
+                field_with(s, k, key, "授权码", "", true, |input| {
+                    input.on_submit(on_submit(!blocked, submit.clone()))
+                }),
+            ))
             .children(invalid.then(|| crate::view::field::field_error(k, tr("授权码格式无效。"))))
             .child(settings_default(
                 s,

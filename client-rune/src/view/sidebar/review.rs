@@ -235,6 +235,10 @@ fn choose(s: &mut State, tx: &mut rune::Tx, index: usize) {
     if index >= r.items.len() || !r.items[0].shown(s) {
         return;
     }
+    let item = &r.items[0];
+    s.edits.remove(&crate::view::timeline::skip_question_key(
+        &item.id, &item.hash,
+    ));
     r.items.rotate_left(index);
     show(s, tx, r);
 }
@@ -315,7 +319,14 @@ pub(in crate::view) fn bar(s: &State, k: &Kit) -> Option<El> {
             &icons::X,
             28.0,
             k,
-            |s| s.review = None,
+            |s| {
+                if let Some(r) = s.review.take() {
+                    let item = &r.items[0];
+                    s.edits.remove(&crate::view::timeline::skip_question_key(
+                        &item.id, &item.hash,
+                    ));
+                }
+            },
         ));
     let mut card = crate::theme::card(k)
         .min_w(0.0)

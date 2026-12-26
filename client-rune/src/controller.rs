@@ -1427,7 +1427,7 @@ impl MutationJob {
                                 s.routines.confirm_delete = None;
                                 if matches!(
                                     s.bot_details.confirm,
-                                    Some(crate::view::bot_details::Confirmation::DeleteRoutine(ref id))
+                                    Some(crate::view::bot_details::Confirmation::DeleteRoutine(ref id, _))
                                         if id == &rid
                                 ) {
                                     s.bot_details.confirm = None;
@@ -2657,6 +2657,7 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
 }
 
 fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
+    crate::view::panels::routines::poll(state, tx);
     crate::view::panels::screen::left(state);
     crate::view::panels::screen::sync_docked(state);
     crate::view::panels::screen::sync_virtual_browser_docked(state);

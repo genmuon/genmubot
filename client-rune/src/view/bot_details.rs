@@ -57,7 +57,7 @@ pub enum Confirmation {
     },
     FullAccess,
     DisconnectChannel(Channel),
-    DeleteRoutine(String),
+    DeleteRoutine(String, String),
     /// Runs on: the desktop picked (None is the primary), the name it is shown by, and whether
     /// the Bot's folder goes along.
     MoveComputer(Option<String>, String, bool),
@@ -374,7 +374,7 @@ fn confirm_error_path(bot: &str, confirmation: &Confirmation) -> Option<String> 
             }
             .path(),
         ),
-        Confirmation::DeleteRoutine(_) => None,
+        Confirmation::DeleteRoutine(..) => None,
     }
 }
 
@@ -655,13 +655,17 @@ fn body(s: &State, k: &Kit, bot: &Value, tab: Tab) -> El {
         .gap(16.0);
     // Beside the chat, the bar above its box says so already.
     if !s.ready && s.panel.is_some() {
-        content = content.child(card(k).child(muted(tr("后台尚未连接。"), k)));
+        content = content.child(
+            card(k)
+                .key("bot-details-offline")
+                .child(muted(tr("后台尚未连接。"), k)),
+        );
     }
     if let Some(error) = page_error(s) {
         content = content.child(super::notice::danger(k, error).key("bot-details-error"));
     }
     if let Some(error) = error(s, &format!("/bots/{id}"), k) {
-        content = content.child(error);
+        content = content.child(error.key("bot-details-load-error"));
     }
     content.child(match tab {
         Tab::Profile => profile(s, k, bot),
@@ -1559,8 +1563,8 @@ fn confirm(s: &State, k: &Kit, bot: &Value, width: f32) -> Option<(El, f32)> {
                 true,
             )
         }
-        Confirmation::DeleteRoutine(_) => (
-            tr("删除这个定时任务？"),
+        Confirmation::DeleteRoutine(_, name) => (
+            super::panels::routines::delete_title(name),
             tr("删除后将不再按计划自动运行，已有的对话记录会保留，无法恢复。"),
             tr("删除"),
             true,
@@ -1628,7 +1632,7 @@ fn confirm(s: &State, k: &Kit, bot: &Value, width: f32) -> Option<(El, f32)> {
                 computer: computer.clone(),
                 copy: *copy,
             },
-            Confirmation::DeleteRoutine(routine) => {
+            Confirmation::DeleteRoutine(routine, _) => {
                 if locked(s) || s.computer_move_pending(&id) {
                     return;
                 }

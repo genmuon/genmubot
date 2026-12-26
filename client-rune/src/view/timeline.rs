@@ -1479,6 +1479,10 @@ pub(super) fn message_row_indexed(
     } else if stopped_line && m["end_note"].is_null() {
         // Its word stands on the line of its keys, below.
     } else if role != "file" && !body.is_empty() {
+        let handoff = (m["failed"] == true && m["end_note"].is_null())
+            .then(|| super::notice::provider_handoff(s, speaker.or(bot), m, body))
+            .flatten();
+        let body = handoff.as_deref().unwrap_or(body);
         let single_card = highlight_card
             .filter(|_| search_hit.is_some_and(|id| crate::presentation::has_entry(m, id)));
         let row_key = s.message_key_at(i);
@@ -1506,6 +1510,10 @@ pub(super) fn message_row_indexed(
         content = content.child(file_card(s, file, k, 320.0));
     }
     if let Some(note) = m["end_note"].as_str().filter(|_| !stopped_line) {
+        let handoff = (m["failed"] == true)
+            .then(|| super::notice::provider_handoff(s, speaker.or(bot), m, note))
+            .flatten();
+        let note = handoff.as_deref().unwrap_or(note);
         let mut words =
             super::markdown::reply(s, note, false, k, m["speaker"].as_str(), false, None);
         // What the engine itself said: in view for developers, one press away for everyone else.
@@ -1586,7 +1594,7 @@ pub(super) fn message_row_indexed(
                     .gap(8.0)
                     .center_y()
                     .flex_wrap()
-                    .self_start()
+                    .w_full()
                     .children(retry)
                     .children(setup_models)
                     .children(ask_cat),
@@ -1807,7 +1815,14 @@ pub(super) fn message_row_indexed(
             // Keep an answer's actions visible below the words. A touch can reach them without
             // discovering a hover gesture, and they stay clear of text selection.
             if keyed {
-                bubble = bubble.child(controls.key("reply-actions").self_start().gap(2.0));
+                bubble = bubble.child(
+                    controls
+                        .key("reply-actions")
+                        .self_start()
+                        .max_w_full()
+                        .flex_wrap()
+                        .gap(2.0),
+                );
             }
         } else {
             tools = Some(
@@ -3160,6 +3175,10 @@ fn asked_face(k: &Kit) -> rune::TextStyle {
     font(k, 15.0, 400.0).lh(line(k, 25.5))
 }
 
+pub(super) fn skip_question_key(id: &str, hash: &str) -> String {
+    format!("skip-question-{id}-{hash}")
+}
+
 fn action_card(s: &State, m: &Value, k: &Kit) -> El {
     use super::action_card::{ActionCard, QUESTION, app_mark, shelf_note};
     use super::choice_group::{Choice, ChoiceGroup};
@@ -3294,6 +3313,8 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
             // Several questions come one at a time, like Codex: answer one, the next takes its place.
             let count = questions.len();
             let step_key = format!("step-{id}-{payload_hash}");
+            let skip_key = skip_question_key(&id, &payload_hash);
+            let skipping = s.edits.contains_key(&skip_key);
             let step = s
                 .edit(&step_key)
                 .text
@@ -3365,6 +3386,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                     let option = option.to_owned();
                     let selected = chosen.contains(&option);
                     let choose = chosen_key.clone();
+                    let cancel_skip = skip_key.clone();
                     let typed = text_key.clone();
                     let next = step_key.clone();
                     let action_id = id.clone();
@@ -3374,6 +3396,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                         option.clone(),
                         selected,
                         move |s| {
+                            s.edits.remove(&cancel_skip);
                             if instant {
                                 s.dispatch(Action::Answer {
                                     id: action_id.clone(),
@@ -3416,20 +3439,36 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                 // nothing to open first. With answers above, it is one more row of that list.
                 let bind = text_key.clone();
                 let clear_choices = chosen_key.clone();
+                let cancel_skip = skip_key.clone();
                 let submit_id = id.clone();
                 let hash = payload_hash.clone();
                 let submit_questions = questions.clone();
                 let next = step_key.clone();
                 let answer_focused = s.edit(&text_key).focused;
                 let off = !s.ready || s.busy;
+                use super::choice_group::{ANSWER_GAP, ANSWER_SIDE, NUMBER_KEY};
+                let hint = tr("直接回答");
+                let face = font(k, 15.0, 400.0);
+                // The question bubble has 12pt extra inset. Keep the answer hint
+                // ahead of the decorative pen when large text leaves little room.
+                let room = (s.widgets.reply_room.get() - 12.).clamp(0., 320.);
+                let show_pen = has_options
+                    && (room == 0.0
+                        || rune::text::measure(&hint, &[], face, None).0.ceil()
+                            + ANSWER_SIDE
+                            + NUMBER_KEY
+                            + ANSWER_GAP
+                            + 8.0
+                            <= room);
                 let input = TextInput::new(&s.edit(&text_key))
                     .width(None)
-                    .text_style(font(k, 15.0, 400.0))
-                    .label(format!("{prompt}：{}", tr("直接回答")))
-                    .placeholder(tr("直接回答"))
+                    .text_style(face)
+                    .label(format!("{prompt}：{hint}"))
+                    .placeholder(hint)
                     .disabled(off)
                     .on_edit(move |s: &mut State| s.edit_mut(&bind))
                     .on_change(move |s: &mut State, _| {
+                        s.edits.remove(&cancel_skip);
                         if !multiple {
                             s.edits.remove(&clear_choices);
                         }
@@ -3445,8 +3484,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                     .plain()
                     .build(k);
                 let mut line = row().w_full().center_y();
-                if has_options {
-                    use super::choice_group::{ANSWER_GAP, NUMBER_KEY};
+                if show_pen {
                     // Where the numbers stand, a pen: this row is written, not pressed. The
                     // field brings 8 of its own room, so its words start under the answers'.
                     line = line.gap(ANSWER_GAP - 8.0).child(
@@ -3459,7 +3497,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                 }
                 line = line.child(input.grow(1.0).min_w(0.0));
                 let written = !s.edit(&text_key).text.trim().is_empty();
-                if instant && has_options && written {
+                if instant && has_options && written && !skipping {
                     // Pressing an answer sends it, so the written one is sent from its own row,
                     // by a key that is there once there are words to send.
                     let can_send = !off && s.edit(&text_key).preedit().is_none();
@@ -3488,8 +3526,8 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                     // A press on its pen or its padding is a press in its field.
                     .role("textbox")
                     .min_h(super::choice_group::ANSWER_ROW);
-                if has_options {
-                    answer_well = answer_well.pl(super::choice_group::ANSWER_SIDE);
+                if show_pen {
+                    answer_well = answer_well.pl(ANSWER_SIDE);
                 }
                 if !answer_focused {
                     answer_well = answer_well.fill(crate::theme::inset_fill(k));
@@ -3498,35 +3536,19 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                     }
                 }
                 field = field.child(answer_well);
-                body.push(
-                    col()
-                        // Its bubble is this much tighter than a reply's.
-                        .min_w((s.widgets.reply_room.get() - 12.).clamp(0., 320.))
-                        .gap(14.0)
-                        .child(heading)
-                        .child(field),
-                );
+                body.push(col().min_w(room).gap(14.0).child(heading).child(field));
             }
-            let skip_id = id.clone();
-            let skip_hash = payload_hash.clone();
+            let toggle = skip_key.clone();
             footer.push(ghost_off(
                 format!("question-skip-{id}"),
-                tr("跳过"),
+                tr(if skipping { "取消" } else { "跳过" }),
                 k,
                 !s.ready || s.busy,
                 move |s| {
-                    s.dispatch(Action::Answer {
-                        id: skip_id.clone(),
-                        payload_hash: skip_hash.clone(),
-                        answer: tr("跳过"),
-                        secret: None,
-                        secrets: None,
-                        skip: false,
-                        bot: None,
-                    });
+                    s.toggle_edit_flag(&toggle);
                 },
             ));
-            if step > 0 {
+            if !skipping && step > 0 {
                 let back = step_key.clone();
                 footer.push(button_off(
                     format!("question-back-{id}"),
@@ -3539,7 +3561,30 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
             let ready = answer_parts(s, &id, &payload_hash, &questions)
                 .iter()
                 .any(|v| !v.is_empty());
-            if step + 1 < count {
+            if skipping {
+                let skip_id = id.clone();
+                let skip_hash = payload_hash.clone();
+                footer.push(
+                    crate::theme::Button::new(tr("不回答并继续"))
+                        .variant(rune_kit::ButtonVariant::Submit)
+                        .disabled(!s.ready || s.busy)
+                        .on_press(move |s: &mut State| {
+                            if s.ready && !s.busy && s.edits.remove(&skip_key).is_some() {
+                                s.dispatch(Action::Answer {
+                                    id: skip_id.clone(),
+                                    payload_hash: skip_hash.clone(),
+                                    answer: tr("跳过"),
+                                    secret: None,
+                                    secrets: None,
+                                    skip: false,
+                                    bot: None,
+                                });
+                            }
+                        })
+                        .build_wrapped(k)
+                        .key(format!("question-skip-confirm-{id}")),
+                );
+            } else if step + 1 < count {
                 let next = step_key.clone();
                 footer.push(
                     crate::theme::Button::new(tr("下一题"))
@@ -3555,14 +3600,16 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                 let submit_id = id.clone();
                 let hash = payload_hash.clone();
                 footer.push(
-                    crate::theme::Button::new(tr(if reviewing { "确认" } else { "发送" }))
-                        .variant(rune_kit::ButtonVariant::Submit)
-                        .disabled(!ready || !s.ready || s.busy)
-                        .on_press(move |s: &mut State| {
-                            submit_answers(s, &submit_id, &hash, &questions)
-                        })
-                        .build_wrapped(k)
-                        .key(format!("answer-submit-{id}")),
+                    crate::theme::Button::new(tr(if reviewing {
+                        "提交回答"
+                    } else {
+                        "发送"
+                    }))
+                    .variant(rune_kit::ButtonVariant::Submit)
+                    .disabled(!ready || !s.ready || s.busy)
+                    .on_press(move |s: &mut State| submit_answers(s, &submit_id, &hash, &questions))
+                    .build_wrapped(k)
+                    .key(format!("answer-submit-{id}")),
                 );
             }
         }
@@ -4232,6 +4279,8 @@ fn ask_cat_failed_button(k: &Kit, key: String, prompt: String) -> El {
             row()
                 .gap(4.0)
                 .center_y()
+                .min_w(0.0)
+                .shrink()
                 .child(rune::icon(&icons::PAW, 13.0).color(ink).a11y_hidden())
                 .child(
                     text(tr("问小猫"))
@@ -4243,6 +4292,9 @@ fn ask_cat_failed_button(k: &Kit, key: String, prompt: String) -> El {
         })
         .on_press(move |s: &mut State| super::sidebar::ask_cat(s, Some(prompt.clone())))
         .build_keeps_typing(k)
+        .shrink()
+        .max_w_full()
+        .py(2.0)
         .key(key)
 }
 
