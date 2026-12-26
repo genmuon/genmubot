@@ -641,6 +641,20 @@ fn desktop_frame_budget() {
             s.messages =
                 vec![json!({"role":"assistant", "text":format!("```rust\n{code}```"), "entry":1})];
         }),
+        ("dated-chat", |s| {
+            fixtures::long_chat(s);
+            s.chat_ui_fingerprint = Some((1, 1));
+            for (i, message) in s.messages.iter_mut().enumerate() {
+                let t = i / 2;
+                message["created_at"] = format!(
+                    "2026-01-{:02}T{:02}:{:02}:00Z",
+                    1 + t / 1440,
+                    t / 60 % 24,
+                    t % 60
+                )
+                .into();
+            }
+        }),
         ("loaded-chat", |s| {
             fixtures::long_chat(s);
             s.chat_ui_fingerprint = Some((1, 1));

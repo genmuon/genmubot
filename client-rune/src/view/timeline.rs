@@ -549,6 +549,7 @@ pub(super) struct TimelineIndex {
     pub(super) visible_hash: u64,
     visible_set: std::collections::HashSet<usize>,
     pub(super) pull_rows: Vec<usize>,
+    decision_rows: Vec<usize>,
     task_authors: std::collections::HashMap<String, Vec<usize>>,
     reactions_by_entry: std::collections::HashMap<i64, Vec<usize>>,
     last_user: Option<usize>,
@@ -733,10 +734,15 @@ impl TimelineIndex {
         let mut task_live: std::collections::HashSet<String> =
             s.thinking.iter().map(|(task, ..)| task.clone()).collect();
         let mut pull_rows = Vec::new();
+        let mut decision_rows = Vec::new();
         let mut task_authors = std::collections::HashMap::<String, Vec<usize>>::new();
         let mut last_user = None;
         for (i, m) in s.messages.iter().enumerate() {
+            let role = m["role"].as_str().unwrap_or("");
             if s.chat_ui_fingerprint.is_some() {
+                if matches!(role, "approval" | "question") {
+                    decision_rows.push(i);
+                }
                 if m["result"]["pulls"].is_array() {
                     pull_rows.push(i);
                 }
@@ -744,7 +750,6 @@ impl TimelineIndex {
                     task_authors.entry(task.to_owned()).or_default().push(i);
                 }
             }
-            let role = m["role"].as_str().unwrap_or("");
             if role == "user" {
                 last_user = Some(i);
             }
@@ -878,6 +883,7 @@ impl TimelineIndex {
             visible_hash,
             visible_set,
             pull_rows,
+            decision_rows,
             task_authors,
             reactions_by_entry,
             last_user,
@@ -922,6 +928,21 @@ impl TimelineIndex {
                 m["role"] == "assistant" && m["task_id"] == task
             })
             .or(self.last_user)
+    }
+
+    // Only positions belong in the timeline. Permission, expiry and status can change
+    // without changing the shape of the conversation.
+    pub(super) fn decisions(s: &State) -> impl DoubleEndedIterator<Item = (usize, &Value)> {
+        let index = s.chat_ui_fingerprint.map(|_| Self::cached(s));
+        let len = index
+            .as_ref()
+            .map_or(s.messages.len(), |t| t.decision_rows.len());
+        (0..len).filter_map(move |i| {
+            let row = index.as_ref().map_or(i, |t| t.decision_rows[i]);
+            let message = &s.messages[row];
+            matches!(message["role"].as_str(), Some("approval" | "question"))
+                .then(|| (row, &message["action"]))
+        })
     }
 
     pub(super) fn has_other_author(s: &State, task: &str) -> bool {
@@ -1147,11 +1168,10 @@ pub(super) fn message_row_indexed(
     };
     let timestamp = cached_timestamp(m);
     let is_first_visible = idx.visible_rows.first().copied() == Some(i);
-    let task_of = |m: &'_ Value| -> Option<String> {
+    fn task_of(m: &Value) -> Option<&str> {
         m.str_nonempty("task_id")
             .or_else(|| m["action"].str_nonempty("task_id"))
-            .map(str::to_owned)
-    };
+    }
     let at = idx.visible_rows.partition_point(|&row| row < i);
     let earlier = || {
         idx.visible_rows[..at]
@@ -1169,9 +1189,9 @@ pub(super) fn message_row_indexed(
                 .is_none_or(|m| task_of(m) != task_of(&s.messages[i]));
     // Over a turn, never inside one: the date on the first of each day, the time alone after an
     // hour's silence.
-    let stamped = earlier().find_map(|m| cached_timestamp(m).filter(|ts| ts.date.is_some()));
     let when = timestamp.as_ref().filter(|_| starts_turn).and_then(|ts| {
         let (date, hhmm) = (ts.date?, ts.hhmm.as_deref()?);
+        let stamped = earlier().find_map(|m| cached_timestamp(m).filter(|ts| ts.date.is_some()));
         if Some(date) != stamped.as_ref().and_then(|ts| ts.date) {
             let day = super::written_day(date, &s.language, true);
             return Some(format!("{day} {hhmm}"));

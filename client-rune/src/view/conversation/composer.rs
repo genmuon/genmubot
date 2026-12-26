@@ -410,16 +410,16 @@ pub(in crate::view) fn cycle_thread(s: &mut State, delta: isize) -> bool {
     true
 }
 
-pub(super) fn visible_bot_ids(s: &State) -> Vec<String> {
+pub(super) fn visible_bot_ids(s: &State) -> Vec<&str> {
     super::sidebar::ordered_visible_bot_ids(s)
 }
 
 pub(in crate::view) fn switch_visible_bot(s: &mut State, index: usize) -> bool {
     let ids = visible_bot_ids(s);
-    let Some(id) = ids.get(index) else {
+    let Some(&id) = ids.get(index) else {
         return false;
     };
-    s.select_bot(id.clone());
+    s.select_bot(id.to_owned());
     true
 }
 

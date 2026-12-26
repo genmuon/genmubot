@@ -672,10 +672,9 @@ pub(super) fn needs_decision(action: &Value) -> bool {
 /// decision, that can be the key that gives it, and the next space would press it: here the focus
 /// ends instead, and goes on only where a control says so itself.
 pub(super) fn guard_decisions(s: &State, cx: &mut Cx<State>, window: El) -> El {
-    let asks = |m: &Value| {
-        matches!(m["role"].as_str(), Some("approval" | "question")) && needs_decision(&m["action"])
-    };
-    if s.waiting.iter().any(needs_decision) || s.messages.iter().any(asks) {
+    if s.waiting.iter().any(needs_decision)
+        || super::timeline::TimelineIndex::decisions(s).any(|(_, action)| needs_decision(action))
+    {
         cx.no_focus_rescue();
         if !super::quota::PHONE {
             // A press that keeps a text field focused must not leave a decision armed for Space.
@@ -721,7 +720,7 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         normal,
         hidden,
         visible,
-    } = partition_bots(s, false);
+    } = partition_bots(s);
     let bot_by_id: std::collections::HashMap<&str, &Value> = if !s.waiting.is_empty() {
         s.bots
             .iter()
@@ -826,18 +825,9 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
             news,
             approvals,
         )];
-        let mut departments = std::collections::BTreeMap::new();
-        if !folded {
-            for i in team {
-                let id = s.bots[i]["team"]["department"].as_str();
-                departments
-                    .entry((id.is_none(), id))
-                    .or_insert_with(Vec::new)
-                    .push(i);
-            }
-        }
+        let departments = by_department(s, if folded { Vec::new() } else { team });
         let headed = departments.len() > 1;
-        for ((_, department), members) in departments {
+        for (department, members) in departments {
             let id = format!("{TEAM_GROUP}-{}", department.unwrap_or("none"));
             let folded = headed && s.folded_groups.contains(&id);
             if headed {
@@ -866,33 +856,19 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
             pinned: team_pinned,
         });
     }
-    // Single-pass grouping of normal personal bots by group_id (O(B) instead of O(G × B)).
-    let mut by_group: std::collections::HashMap<Option<&str>, Vec<usize>> =
-        std::collections::HashMap::with_capacity(s.groups.len() + 1);
-    for &i in &normal {
-        let gid = s.bots[i].str_nonempty("group_id");
-        by_group.entry(gid).or_default().push(i);
-    }
     let carrying = s.bot_carried.is_some();
-    let group_iter = std::iter::once((None, None)).chain(s.groups.iter().filter_map(|g| {
-        Some((
-            Some(g["id"].as_str()?),
-            Some(g["name"].as_str().unwrap_or("")),
-        ))
-    }));
-    for (gid, gname) in group_iter {
-        let members = by_group.remove(&gid).unwrap_or_default();
+    for (group, members) in personal_groups(s, normal) {
         if members.is_empty() && !carrying {
             continue;
         }
-        let id = gid.unwrap_or("none");
+        let id = group.and_then(|g| g.str_nonempty("id")).unwrap_or("none");
         // Only under a heading: without one there would be nothing to open them again with.
         let headed = carrying || id != "none" || members.len() < visible;
         let folded = headed && s.folded_groups.contains(id);
         if headed {
             let news = folded && members.iter().any(|&i| s.bots[i]["unread"] == true);
-            let name = match gname {
-                Some(n) => n.to_owned(),
+            let name = match group {
+                Some(g) => g["name"].as_str().unwrap_or("").to_owned(),
                 None => tr("未分组"),
             };
             contacts_rows.push(Contact::Group(id.to_owned(), name, news, 0));
@@ -1756,6 +1732,7 @@ fn pinned_grid(s: &State, k: &Kit, width: f32, pinned: &[usize], corner: f32) ->
 /// A contact's face, 1.3 times the list row's old 32pt, and the row that holds it.
 const AVATAR: f32 = 42.0;
 
+#[derive(Default)]
 struct BotBuckets {
     pinned: Vec<usize>,
     waiting: Vec<usize>,
@@ -1766,123 +1743,121 @@ struct BotBuckets {
     visible: usize,
 }
 
-fn partition_bots(s: &State, skip_deleted_or_unnamed: bool) -> BotBuckets {
-    let mut waiting = Vec::new();
-    let mut normal = Vec::new();
-    let mut pinned = Vec::new();
-    let mut team_pinned = Vec::new();
-    let mut team = Vec::new();
-    let mut hidden = Vec::new();
-    let mut visible = 0usize;
+fn partition_bots(s: &State) -> BotBuckets {
+    let mut buckets = BotBuckets::default();
     for (i, bot) in s.bots.iter().enumerate() {
-        if skip_deleted_or_unnamed
-            && (bot["deleted"] == true || bot["id"].as_str().is_none_or(str::is_empty))
+        if bot["deleted"] == true
+            || bot.str_nonempty("id").is_none()
+            || bot["members"].is_array()
+            || bot["special"] == "cat"
         {
             continue;
         }
-        if bot["members"].is_array() || bot["special"] == "cat" {
-            continue;
-        }
         if bot["hidden"] == true {
-            hidden.push(i);
+            buckets.hidden.push(i);
             continue;
         }
-        let is_team = bot["team"].is_object();
-        visible += 1;
-        if bot["pinned"] == true {
-            if is_team {
-                team_pinned.push(i);
-            } else {
-                pinned.push(i);
+        buckets.visible += 1;
+        let group = match (bot["team"].is_object(), bot["pinned"] == true) {
+            (true, true) => &mut buckets.team_pinned,
+            (true, false) => &mut buckets.team,
+            (false, true) => &mut buckets.pinned,
+            (false, false)
+                if pending_count(bot) > 0
+                    || (bot["unread"] == true && bot_status(bot) == Some(BotStatus::Failed)) =>
+            {
+                &mut buckets.waiting
             }
-        } else if is_team {
-            team.push(i);
-        } else {
-            let needs = match bot_status(bot) {
-                Some(BotStatus::Waiting) => true,
-                Some(BotStatus::Failed) => bot["unread"] == true,
-                _ => false,
-            };
-            if needs {
-                waiting.push(i);
-            } else {
-                normal.push(i);
-            }
+            (false, false) => &mut buckets.normal,
+        };
+        group.push(i);
+    }
+    for group in [
+        &mut buckets.waiting,
+        &mut buckets.normal,
+        &mut buckets.pinned,
+        &mut buckets.team_pinned,
+        &mut buckets.team,
+    ] {
+        if group.iter().skip(1).any(|&i| s.bots[i]["main"] == true) {
+            group.sort_by_key(|&i| s.bots[i]["main"] != true);
         }
     }
-    let prioritize_main = |list: &mut Vec<usize>| {
-        if list.len() > 1 && list[1..].iter().any(|&i| s.bots[i]["main"] == true) {
-            list.sort_by_key(|&i| s.bots[i]["main"] != true);
-        }
-    };
-    prioritize_main(&mut waiting);
-    prioritize_main(&mut normal);
-    prioritize_main(&mut pinned);
-    prioritize_main(&mut team_pinned);
-    prioritize_main(&mut team);
-    BotBuckets {
-        pinned,
-        waiting,
-        team_pinned,
-        team,
-        normal,
-        hidden,
-        visible,
-    }
+    buckets
 }
 
-pub(super) fn ordered_visible_bot_ids(s: &State) -> Vec<String> {
-    let BotBuckets {
-        pinned,
-        waiting,
-        team_pinned,
-        team,
-        normal,
-        visible,
-        ..
-    } = partition_bots(s, true);
-    let mut ordered = Vec::with_capacity(visible);
-    ordered.extend(pinned);
-    ordered.extend(waiting);
-    ordered.extend(team_pinned);
-    if !team.is_empty() {
-        let mut departments = std::collections::BTreeMap::new();
-        for i in team {
-            let id = s.bots[i]["team"]["department"].as_str();
-            departments
-                .entry((id.is_none(), id))
-                .or_insert_with(Vec::new)
-                .push(i);
-        }
-        for (_, members) in departments {
-            ordered.extend(members);
-        }
+fn by_department(
+    s: &State,
+    team: Vec<usize>,
+) -> impl ExactSizeIterator<Item = (Option<&str>, Vec<usize>)> {
+    let mut departments = std::collections::BTreeMap::new();
+    for i in team {
+        let id = s.bots[i]["team"]["department"].as_str();
+        departments
+            .entry((id.is_none(), id))
+            .or_insert_with(Vec::new)
+            .push(i);
     }
-    let mut by_group: std::collections::HashMap<Option<&str>, Vec<usize>> =
-        std::collections::HashMap::with_capacity(s.groups.len() + 1);
-    for &i in &normal {
-        let gid = s.bots[i].str_nonempty("group_id");
-        by_group.entry(gid).or_default().push(i);
+    departments
+        .into_iter()
+        .map(|((_, id), members)| (id, members))
+}
+
+// Both the panel and its shortcuts keep Bots whose group has not arrived yet
+// under Ungrouped. Never drop a row or scan all previous Bots for every item.
+fn personal_groups(s: &State, normal: Vec<usize>) -> Vec<(Option<&Value>, Vec<usize>)> {
+    if s.groups.is_empty() {
+        return vec![(None, normal)];
     }
-    for gid in
-        std::iter::once(None).chain(s.groups.iter().filter_map(|g| g["id"].as_str().map(Some)))
-    {
-        if let Some(members) = by_group.remove(&gid) {
-            ordered.extend(members);
+    let mut groups = Vec::with_capacity(1 + s.groups.len());
+    groups.push((None, Vec::new()));
+    let mut slots = std::collections::HashMap::with_capacity(s.groups.len());
+    for group in &s.groups {
+        if let Some(id) = group.str_nonempty("id") {
+            slots.entry(id).or_insert_with(|| {
+                groups.push((Some(group), Vec::new()));
+                groups.len() - 1
+            });
         }
     }
     for i in normal {
-        if !ordered.contains(&i) {
-            ordered.push(i);
-        }
+        let slot = s.bots[i]
+            .str_nonempty("group_id")
+            .and_then(|id| slots.get(id))
+            .copied()
+            .unwrap_or(0);
+        groups[slot].1.push(i);
+    }
+    groups
+}
+
+pub(super) fn ordered_visible_bot_ids(s: &State) -> Vec<&str> {
+    let b = partition_bots(s);
+    let mut ids = Vec::with_capacity(b.visible);
+    let mut append = |members: Vec<usize>| {
+        ids.extend(
+            members
+                .into_iter()
+                .filter_map(|i| s.bots[i].str_nonempty("id")),
+        );
+    };
+    append(b.pinned);
+    append(b.waiting);
+    append(b.team_pinned);
+    for (_, members) in by_department(s, b.team) {
+        append(members);
+    }
+    for (_, members) in personal_groups(s, b.normal) {
+        append(members);
     }
     // Preserve keyboard access to rooms after the numbered Bot rows.
-    ordered
-        .into_iter()
-        .map(|i| &s.bots[i])
-        .chain(s.bots.iter().filter(|b| listed_room(b)))
-        .filter_map(|b| b.str_nonempty("id").map(str::to_owned))
-        .collect()
+    ids.extend(
+        s.bots
+            .iter()
+            .filter(|b| listed_room(b))
+            .filter_map(|b| b.str_nonempty("id")),
+    );
+    ids
 }
 
 /// Both list rows and pinned tiles use this corner badge. Only the team mark sits on a disc.
@@ -2938,13 +2913,46 @@ mod tests {
                 })],
                 ..State::default()
             };
-            let groups = partition_bots(&s, false);
+            let groups = partition_bots(&s);
             assert_eq!(groups.visible, 0);
             assert!(groups.hidden.is_empty() && groups.pinned.is_empty());
             let status = news(&s);
             assert!(!status.unread && !status.working && status.pending == 0);
             assert!(!rail_has_badge(&s, true));
         }
+    }
+
+    #[test]
+    fn a_missing_group_keeps_the_bot_visible_and_shortcuts_in_list_order() {
+        let mut s = State::default();
+        crate::fixtures::chat(&mut s);
+        s.bots = vec![
+            json!({"id":"gone","name":"Gone","deleted":true}),
+            json!({"id":"grouped","name":"Grouped","group_id":"ops"}),
+            json!({"id":"old","name":"Moved","group_id":"obsolete"}),
+            json!({"id":"secret","name":"Hidden","hidden":true,"group_id":"obsolete"}),
+            json!({"id":"loose","name":"Loose"}),
+        ];
+        s.selected = Some("old".into());
+        s.groups = vec![json!({"id":"ops","name":"Operations"})];
+        let mut rt = Runtime::new(s, view, (1280., 800.), Env::new(false, 1.));
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        for id in ["old", "loose", "grouped"] {
+            assert!(rt.find(&format!("bot-{id}")).is_some(), "{id}");
+        }
+        assert!(rt.find("bot-gone").is_none());
+        assert!(rt.find("bot-secret").is_none());
+        assert_eq!(
+            ordered_visible_bot_ids(&rt.state),
+            ["old", "loose", "grouped"]
+        );
+        rt.update(|s, _| s.groups.push(json!({"id":"obsolete","name":"Restored"})));
+        assert_eq!(
+            ordered_visible_bot_ids(&rt.state),
+            ["loose", "grouped", "old"]
+        );
     }
 
     #[test]
