@@ -1115,11 +1115,9 @@ pub(crate) fn ring_mark(k: &rune_kit::Kit, ring: &Ring, size: f32) -> El {
     );
     let mut fill = Shape::new();
     if share > 0.0 {
-        fill = fill.stroke(
-            arc(size / 2.0, r, -FRAC_PI_2, -FRAC_PI_2 + share * TAU),
-            line,
-            tone,
-        );
+        let (from, to) =
+            crate::view::parts::capped_arc(-FRAC_PI_2, -FRAC_PI_2 + share * TAU, line, r);
+        fill = fill.stroke(arc(size / 2.0, r, from, to), line, tone);
     }
     row()
         .size(size, size)

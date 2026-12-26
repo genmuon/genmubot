@@ -4594,13 +4594,10 @@ fn ring(cx: &Cx, node: &Value) -> El {
         .border(stroke, k.c.text_muted.alpha(0.18));
     let mut shape = Shape::new().view_box(size, size);
     if share > 0.0 {
-        let pts = arc(
-            half,
-            half,
-            half - stroke / 2.0 - 1.0,
-            -FRAC_PI_2,
-            -FRAC_PI_2 + share * TAU,
-        );
+        let r = half - stroke / 2.0 - 1.0;
+        let (from, to) =
+            crate::view::parts::capped_arc(-FRAC_PI_2, -FRAC_PI_2 + share * TAU, stroke, r);
+        let pts = arc(half, half, r, from, to);
         shape = shape.stroke_with(
             pts,
             false,

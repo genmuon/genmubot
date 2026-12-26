@@ -13,6 +13,16 @@ pub(crate) fn fast() -> Spring {
     Spring::from_motion(0.16, 0.0)
 }
 
+/// Where an arc that stands for a share runs, in radians, so that its round caps end on `from`
+/// and `to`: a cap reaches half a `line` past the end of its stroke, which on a ring `r` wide
+/// reads as several percent more than the figure. A share too small for two caps keeps one dot
+/// at its start.
+pub fn capped_arc(from: f32, to: f32, line: f32, r: f32) -> (f32, f32) {
+    let trim = line / 2.0 / r;
+    let start = from + trim;
+    (start, (to - trim).max(start + 1e-3))
+}
+
 static RING: Icon = Icon {
     name: "gm-spinner-ring",
     view: 16.0,
@@ -810,6 +820,30 @@ pub(super) fn bare_style(k: &Kit) -> rune_kit::ScrollBarStyle {
         .thumb_hover(crate::theme::accent_line(k, k.c.bg_accent))
         .width(4.0)
         .hover_width(4.0)
+}
+
+#[cfg(test)]
+mod capped_arc_tests {
+    use std::f32::consts::TAU;
+
+    /// The context ring: 2.5 wide on a radius of 7.75.
+    const LINE: f32 = 2.5;
+    const R: f32 = 7.75;
+
+    #[test]
+    fn a_ring_s_round_caps_end_on_its_share() {
+        let cap = LINE / 2.0 / R;
+        for share in [0.25, 0.96, 1.0] {
+            let (from, to) = super::capped_arc(0.0, share * TAU, LINE, R);
+            assert!((from - cap).abs() < 1e-5 && (to + cap - share * TAU).abs() < 1e-5);
+        }
+        // 96% leaves its 4% open, and a full ring's two caps just meet.
+        let (from, to) = super::capped_arc(0.0, 0.96 * TAU, LINE, R);
+        assert!(TAU - (to - from) - 2.0 * cap > 0.04 * TAU - 1e-5);
+        // A share shorter than the line is wide still shows, as a dot at the start.
+        let (from, to) = super::capped_arc(0.0, 0.01 * TAU, LINE, R);
+        assert!(to > from && to - from < 0.01);
+    }
 }
 
 #[cfg(test)]
