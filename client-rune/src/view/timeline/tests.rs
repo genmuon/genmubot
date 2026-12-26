@@ -1639,6 +1639,38 @@ fn reaction_and_tools_triggers_stay_distinct_and_bookmark_badge_unbookmarks() {
 }
 
 #[test]
+fn chat_bubbles_keep_four_equal_corners_while_sending_and_after_stopping() {
+    use serde_json::json;
+
+    fn bubble(row: &El) -> Option<&El> {
+        if row.key.as_deref() == Some(MESSAGE_BUBBLE) {
+            return Some(row);
+        }
+        row.children.iter().find_map(bubble)
+    }
+
+    let s = State {
+        ready: true,
+        messages: vec![
+            json!({"id":"1", "entry":1, "role":"user", "text":"Hello"}),
+            json!({"id":"2", "entry":2, "role":"assistant", "text":"Hi"}),
+            json!({"id":"ending:t", "task_id":"t", "role":"assistant", "text":"Stopped",
+                "notice":true, "retryable":true, "stopped":true}),
+        ],
+        ..State::default()
+    };
+    let k = crate::theme::kit(false);
+    let radii = [
+        optimistic_user_row(&s, &s.messages[0], &k, false),
+        message_row(&s, 0, &k, 640.0),
+        message_row(&s, 1, &k, 640.0),
+        message_row(&s, 2, &k, 640.0),
+    ]
+    .map(|row| bubble(&row).expect("message bubble").vis.radii());
+    assert_eq!(radii, [[crate::theme::radius::MD; 4]; 4]);
+}
+
+#[test]
 fn first_visible_bubble_gets_top_padding_after_hidden_process_rows() {
     use serde_json::json;
 
