@@ -83,25 +83,30 @@ fn lines(text: &str) -> Option<(Vec<&str>, Vec<&str>)> {
     }
     let mut rows = Vec::new();
     let mut headers = Vec::new();
+    let mut labels = std::collections::HashSet::new();
     let mut lines = text.lines().map(str::trim).peekable();
     while let Some(line) = lines.next() {
         if line.is_empty() || line.trim_matches(['|', '-', ':', ' ']).is_empty() {
             continue;
         }
-        if line.starts_with('#') {
-            headers.push(line);
-            continue;
-        }
-        if line.contains('|')
+        let table_header = line.contains('|')
             && lines.peek().is_some_and(|l| {
                 l.contains('|')
                     && l.contains("---")
                     && l.trim_matches(['|', '-', ':', ' ']).is_empty()
-            })
-        {
+            });
+        if line.starts_with('#') || table_header {
+            if !rows.is_empty() {
+                return None;
+            }
             headers.push(line);
-            lines.next();
+            if table_header {
+                lines.next();
+            }
             continue;
+        }
+        if label(line).is_some_and(|key| !labels.insert(key)) {
+            return None;
         }
         rows.push(line);
         if rows.len() > 128 {
@@ -120,7 +125,7 @@ fn compare<'a>(before: &'a str, now: &'a str) -> Option<(Vec<Change<'a>>, Vec<&'
     }
     let mut same = Vec::new();
     let mut changed = Vec::new();
-    let mut remaining = old.clone();
+    let mut remaining = old;
     let mut added = Vec::new();
     for line in &new {
         if let Some(i) = remaining.iter().position(|m| m == line) {
@@ -132,13 +137,7 @@ fn compare<'a>(before: &'a str, now: &'a str) -> Option<(Vec<Change<'a>>, Vec<&'
     for line in added {
         // Only pair an unambiguous field. A missing or renamed metric is not zero.
         let pair = label(line).and_then(|key| {
-            let matches = |v: &&str| label(v) == Some(key);
-            if new.iter().filter(|v| matches(v)).count() != 1
-                || old.iter().filter(|v| matches(v)).count() != 1
-            {
-                return None;
-            }
-            let i = remaining.iter().position(matches)?;
+            let i = remaining.iter().position(|v| label(v) == Some(key))?;
             Some((key, remaining.remove(i)))
         });
         changed.push(Change {
@@ -367,6 +366,22 @@ mod tests {
         assert!(compare(table, &table.replace("Total", "Total (USD)")).is_none());
         assert!(compare(table, &table.replace("Sales", "Refunds")).is_none());
     }
+    #[test]
+    fn reports_keep_the_full_reply_when_rows_can_change_places_between_sections() {
+        let old = "## East\nSales: 10\n## West\nSales: 20";
+        let new = "## East\nSales: 20\n## West\nSales: 10";
+        assert!(compare(old, new).is_none());
+        let header = "| Region | Sales |\n| --- | --- |\n";
+        let before = format!("{header}| East | 10 |\n{header}| West | 20 |");
+        let after = format!("{header}| West | 20 |\n{header}| East | 10 |");
+        assert!(compare(&before, &after).is_none());
+    }
+
+    #[test]
+    fn reports_keep_the_full_reply_for_repeated_labels_even_when_values_swap() {
+        assert!(compare("Sales: 10\nSales: 20", "Sales: 20\nSales: 10").is_none());
+    }
+
     #[test]
     fn reports_match_unique_fields_and_leave_ambiguous_names_alone() {
         let (changes, same) = compare(
