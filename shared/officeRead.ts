@@ -700,7 +700,7 @@ export function readDelimited(text: string, comma: string): Sheet[] {
       if (char !== '"') cell += char;
       else if (text[at + 1] === '"') cell += text[++at];
       else quoted = false;
-    } else if (char === '"') quoted = true;
+    } else if (char === '"' && !cell) quoted = true;
     else if (char === comma) {
       row.push(cell);
       cell = "";

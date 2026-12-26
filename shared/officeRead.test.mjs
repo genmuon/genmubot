@@ -178,6 +178,11 @@ test("a CSV survives quotes, line ends and Excel's Chinese encoding", () => {
     ["a", 'b,"c"\nd'],
     ["1", "2"],
   ]);
+  // A quote inside a cell is an inch mark; only one at its start wraps it.
+  assert.deepEqual(readDelimited('Monitor 24",199\n"TV 55""",499', ",")[0].rows, [
+    ['Monitor 24"', "199"],
+    ['TV 55"', "499"],
+  ]);
   const gbk = new Uint8Array([0xd6, 0xd0, 0xce, 0xc4]);
   assert.equal(readText(gbk.buffer), "中文");
 });
