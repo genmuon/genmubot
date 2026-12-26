@@ -251,24 +251,39 @@ fn codex_limits(usage: &Value, now: i64) -> Vec<Value> {
     found
 }
 
-/// Only the CLI may access the selected account. Run its built-in read-only /usage, never
-/// scrape credentials, call an internal endpoint, or fall back to a text prompt.
+/// Minimum `agy` release providing the standalone `usage` subcommand (`agy usage --json`).
+/// Earlier `--print /usage` invocations launch a system browser OAuth flow when signed out.
+const ANTIGRAVITY_USAGE_MIN: [u64; 3] = [1, 5, 22];
+
+fn antigravity_usage_args(version: &[u64], null_log: &'static str) -> Option<[&'static str; 4]> {
+    (version >= ANTIGRAVITY_USAGE_MIN.as_slice()).then_some([
+        "--log-file",
+        null_log,
+        "usage",
+        "--json",
+    ])
+}
+
+/// Only the CLI may access the selected account. Run its standalone read-only `usage` subcommand,
+/// never `--print /usage` (which opens a browser when signed out), scrape credentials, call an
+/// internal endpoint, or fall back to a text prompt.
 async fn antigravity(a: &App) -> Option<Vec<Value>> {
+    antigravity_with(|| providers::antigravity_command(a)).await
+}
+
+async fn antigravity_with(
+    mut make_cli: impl FnMut() -> tokio::process::Command,
+) -> Option<Vec<Value>> {
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
 
-    async fn run(a: &App, args: &[&str], cap: usize, seconds: u64) -> Option<Vec<u8>> {
+    async fn run(
+        mut cli: tokio::process::Command,
+        args: &[&str],
+        cap: usize,
+        seconds: u64,
+    ) -> Option<Vec<u8>> {
         tokio::time::timeout(Duration::from_secs(seconds), async {
-            let mut cli = if a.hooks.execution().cli_home(a).is_some() {
-                // Pass the auto-update opt-out inside the sandbox, not to its supervisor.
-                let mut cli = providers::cli(a, "env");
-                cli.args(["AGY_CLI_DISABLE_AUTO_UPDATE=true", "agy"]);
-                cli
-            } else {
-                let mut cli = providers::cli(a, "agy");
-                cli.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
-                cli
-            };
             let mut child = cli
                 .args(args)
                 .stdin(Stdio::null())
@@ -294,27 +309,11 @@ async fn antigravity(a: &App) -> Option<Vec<Value>> {
         .ok()?
     }
 
-    let version = run(a, &["--version"], 4096, 5).await?;
+    let version = run(make_cli(), &["--version"], 4096, 5).await?;
     let version = crate::cli_setup::cli_version(std::str::from_utf8(&version).ok()?)?;
-    // Older releases may send a slash command as a prompt rather than handling it locally.
-    if version.as_slice() < &[1, 1, 11] {
-        return None;
-    }
-    let output = run(
-        a,
-        &[
-            "--print",
-            "/usage",
-            "--output-format",
-            "json",
-            "--disable-slash-commands=false",
-            "--log-file",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
-        ],
-        128 * 1024,
-        15,
-    )
-    .await?;
+    let null_log = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let usage_args = antigravity_usage_args(&version, null_log)?;
+    let output = run(make_cli(), &usage_args, 128 * 1024, 15).await?;
     antigravity_limits(
         &serde_json::from_slice(&output).ok()?,
         crate::time_util::now(),
@@ -712,6 +711,68 @@ mod antigravity_tests {
         assert_eq!(
             antigravity_limits(&json!({"quota":{"remaining_fraction":0.8}}), now),
             None
+        );
+    }
+
+    #[test]
+    fn antigravity_usage_requires_standalone_subcommand_and_never_uses_print_mode() {
+        for old in [&[1, 1, 11][..], &[1, 5, 21][..]] {
+            assert_eq!(antigravity_usage_args(old, "/dev/null"), None);
+        }
+        for current in [&[1, 5, 22][..], &[1, 6, 4][..], &[2, 0, 0][..]] {
+            let args = antigravity_usage_args(current, "/dev/null").unwrap();
+            assert_eq!(args, ["--log-file", "/dev/null", "usage", "--json"]);
+            assert!(!args.iter().any(|arg| *arg == "--print" || *arg == "/usage"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_polls_usage_subcommand_without_print_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let log = root.path().join("calls.log");
+        let mode = root.path().join("mode");
+        let agy = root.path().join("agy");
+        let now = crate::time_util::now();
+        let payload = reply(now).to_string();
+        std::fs::write(
+            &agy,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    --print|--prompt*|/usage) exit 99 ;;\n  esac\ndone\ncase \"$1\" in\n  --version)\n    cat '{}'\n    exit 0\n    ;;\n  --log-file)\n    if [ \"$3\" = \"usage\" ] && [ \"$4\" = \"--json\" ]; then\n      if grep -q signed-out '{}'; then\n        echo 'Error: Please sign in to view account usage.' >&2\n        exit 1\n      fi\n      printf '%s\\n' '{}'\n      exit 0\n    fi\n    ;;\nesac\nexit 2\n",
+                log.display(),
+                mode.display(),
+                mode.display(),
+                payload
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let make_cli = || tokio::process::Command::new(&agy);
+
+        // Releases before 1.5.22 stop after `--version` instead of running `--print /usage`.
+        std::fs::write(&mode, "agy version 1.5.21\n").unwrap();
+        assert_eq!(antigravity_with(make_cli).await, None);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "--version\n");
+
+        // Signed-out >= 1.5.22 exits non-zero from `usage --json` without opening a browser.
+        std::fs::write(&log, "").unwrap();
+        std::fs::write(&mode, "agy version 1.6.4 signed-out\n").unwrap();
+        assert_eq!(antigravity_with(make_cli).await, None);
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "--version\n--log-file /dev/null usage --json\n"
+        );
+
+        // Signed-in >= 1.5.22 parses quota pools from `usage --json`.
+        std::fs::write(&log, "").unwrap();
+        std::fs::write(&mode, "agy version 1.6.4\n").unwrap();
+        let limits = antigravity_with(make_cli).await.unwrap();
+        assert_eq!(limits.len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "--version\n--log-file /dev/null usage --json\n"
         );
     }
 }

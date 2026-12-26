@@ -2034,6 +2034,15 @@ async fn run_cold(
     if provider == "antigravity" && launch.access == Access::ReadOnly && launch.run.is_some() {
         return Err("团队服务器上的 Antigravity 没有只读模式，请改成工作区或完全权限。".into());
     }
+    if provider == "antigravity"
+        && !use_api_bridge
+        && launch.scoped_desktop_profile.is_none()
+        && cli_installed(launch.app, "antigravity")
+        && crate::providers::antigravity_turn_signed_out(launch.app).await
+    {
+        TurnAuth::for_launch(&launch).report(true);
+        return Err(NOT_SIGNED_IN.into());
+    }
     let vault_root = if launch.run.is_none() {
         Some(checked_vault_root(launch.data, &project)?)
     } else {

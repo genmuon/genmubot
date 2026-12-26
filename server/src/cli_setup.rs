@@ -1356,35 +1356,36 @@ async fn perform_logout(
     }
 }
 
-fn antigravity_token(home: &std::path::Path) -> Option<std::path::PathBuf> {
-    updates::safe_target_under(
-        home,
-        &[".gemini", "antigravity-cli", "antigravity-oauth-token"],
-    )
+const ANTIGRAVITY_TOKENS: [&str; 2] =
+    ["antigravity-oauth-token", "antigravity-oauth-token-unified"];
+
+fn antigravity_tokens(home: &std::path::Path) -> Vec<std::path::PathBuf> {
+    ANTIGRAVITY_TOKENS
+        .into_iter()
+        .filter_map(|name| updates::safe_target_under(home, &[".gemini", "antigravity-cli", name]))
+        .collect()
 }
 
 /// A change invalidates cached discovery. Only the CLI determines whether the login works.
 pub(crate) fn antigravity_login_time(a: &App) -> Option<std::time::SystemTime> {
-    antigravity_token(&cli_home_of_app(a))?
-        .symlink_metadata()
-        .ok()?
-        .modified()
-        .ok()
+    antigravity_tokens(&cli_home_of_app(a))
+        .into_iter()
+        .filter_map(|token| token.symlink_metadata().ok()?.modified().ok())
+        .max()
 }
 
-/// Standalone ACP sign-in keeps its credential in one file under `~/.gemini/antigravity-cli`.
+/// Standalone CLI sign-in keeps its credentials under `~/.gemini/antigravity-cli`.
 /// The rest of that directory is the CLI's own state (conversations, brain, MCP, plugins), and
-/// `~/.gemini/antigravity` belongs to the IDE, so only the token file is removed.
-/// `still_signed_in` is awaited only after the token is gone.
+/// `~/.gemini/antigravity` belongs to the IDE, so only the OAuth token files are removed.
+/// `still_signed_in` is awaited only after the tokens are gone.
 async fn antigravity_logout_in(
     a: &App,
     home: &std::path::Path,
     still_signed_in: impl std::future::Future<Output = Vec<Value>>,
 ) -> Result<(), ApiError> {
-    if let Some(token) = antigravity_token(home) {
-        if !remove_paths(a, &[token]).await {
-            return Err(conflict("退出登录没有完成，请重试。"));
-        }
+    let tokens = antigravity_tokens(home);
+    if !tokens.is_empty() && !remove_paths(a, &tokens).await {
+        return Err(conflict("退出登录没有完成，请重试。"));
     }
     a.probes.forget();
     if !still_signed_in.await.is_empty() {
@@ -2795,6 +2796,7 @@ exit 2
         let ide_dir = home.join(".gemini/antigravity");
         let cli_dir = home.join(".gemini/antigravity-cli");
         let token = cli_dir.join("antigravity-oauth-token");
+        let unified_token = cli_dir.join("antigravity-oauth-token-unified");
         for dir in [
             &ide_dir,
             &cli_dir.join("conversations"),
@@ -2806,12 +2808,14 @@ exit 2
         std::fs::write(cli_dir.join("conversations/c1.pb"), "keep-conversation").unwrap();
         std::fs::write(cli_dir.join("brain/notes.md"), "keep-brain").unwrap();
         std::fs::write(&token, "clear-me").unwrap();
+        std::fs::write(&unified_token, "clear-unified").unwrap();
 
         // The probe stands in for `agy models`; nothing on PATH runs.
         antigravity_logout_in(&a, &home, async { Vec::new() })
             .await
             .unwrap();
         assert!(token.symlink_metadata().is_err());
+        assert!(unified_token.symlink_metadata().is_err());
         assert_eq!(
             std::fs::read_to_string(cli_dir.join("conversations/c1.pb")).unwrap(),
             "keep-conversation"

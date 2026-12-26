@@ -23,7 +23,6 @@ mod discovery;
 mod node_vendors;
 mod vendors;
 
-pub(crate) use discovery::antigravity_models;
 #[cfg(not(windows))]
 pub use discovery::computer_cli_environment;
 #[cfg(not(windows))]
@@ -35,6 +34,7 @@ pub use discovery::windows_opencode_ready;
 #[cfg(windows)]
 pub use discovery::windows_setup_cli;
 use discovery::*;
+pub(crate) use discovery::{antigravity_command, antigravity_models, antigravity_turn_signed_out};
 pub use discovery::{claude_control, cli, codex_control, prefer_private_free_model, signed_in};
 pub use discovery::{
     codex_config, computer_codex_auth_store, machine_cli_environment, machine_subscription,
