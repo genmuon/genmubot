@@ -183,7 +183,7 @@ It uses long polling, not push: the phone gateway, the relay and the local machi
    - `{"left": "client"}`: someone left (closed it, or didn't poll for 45 seconds).
    - `{"moved": "new path"}`: the file was renamed or moved; use the new path from now on. A client that missed this line and still polls the old path gets only this line in reply; changes sent to the old path are still accepted.
    - `{"gone": true}`: the file was deleted, or a company folder you can no longer see.
-   - `{"error": "message"}`: couldn't save, for example past a limit (page 2 MB, table 8 MB, persona and memory 64 KB, shared memory 8 KB).
+   - `{"error": "message"}`: couldn't save, for example past a limit (page 2 MB, table 8 MB, persona and memory 64 KB, shared memory 8 KB). Every reply carries it until a save goes through, so a reply without it means the last failure is over.
 3. On `{"reset": true}` (too far behind, `generation` mismatch, the session ended, or the primary server restarted), `join` again. `Replica::rejoin` applies your unsent changes to the new document with a three-way merge, so others' changes in the meantime aren't overwritten; a change that was sent but whose reply never arrived, and that the primary server actually received, isn't applied twice. Status codes aren't visible, so all of this goes in the reply instead of using 409.
 4. After a local change, POST once; `update` is every change the server doesn't have yet (worked out by `Replica::outgoing`). Only one request is in flight at a time, and text typed before it returns waits for the next one.
 

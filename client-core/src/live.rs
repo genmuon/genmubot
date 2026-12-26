@@ -19,6 +19,8 @@ pub struct Shared {
     pub gone: bool,
     /// The last thing that went wrong, in a sentence, for the view to show.
     pub error: Option<String>,
+    // What the last poll said about saving. A post that goes through says nothing about that.
+    unsaved: Option<String>,
     cursor: Option<Value>,
     dirty: bool,
     reset: bool,
@@ -148,7 +150,8 @@ fn apply_post_reply(
         Ok(_) => {
             replica.posted();
             retries.network_failures = 0;
-            let notify_ui = s.error.take().is_some();
+            let notify_ui = s.error != s.unsaved;
+            s.error = s.unsaved.clone();
             PostOutcome::Done {
                 wake_all: false,
                 notify_ui,
@@ -166,6 +169,7 @@ fn apply_post_reply(
 
 /// Clear any prior transport error on a clean poll reply, or update to a document-level error.
 fn update_poll_error(shared: &mut Shared, news_error: Option<String>) -> bool {
+    shared.unsaved = news_error.clone();
     if shared.error != news_error {
         shared.error = news_error;
         true
@@ -351,6 +355,7 @@ impl Link {
                     }
                     let failed = done.is_err();
                     s.error = done.err();
+                    s.unsaved = None;
                     drop(s);
                     wake.notify_all();
                     told();
@@ -570,6 +575,41 @@ mod tests {
         assert_eq!(shared.error.as_deref(), Some("doc error"));
         assert!(update_poll_error(&mut shared, None));
         assert!(shared.error.is_none());
+    }
+
+    /// Moving the caret posts too, and says nothing about the page the server cannot save.
+    #[test]
+    fn a_post_that_goes_through_keeps_what_the_server_says_about_saving() {
+        use super::{apply_post_reply, PostOutcome};
+        use genmubot_collab::live::Replica;
+        use serde_json::json;
+
+        let joined = json!({"kind": "page", "writable": true, "state": "AAA=", "generation": "g"});
+        let mut shared = Shared {
+            replica: Some(Replica::join(&joined).unwrap()),
+            ..Shared::default()
+        };
+        let mut retries = SendRetries::default();
+        let mut post =
+            |shared: &mut Shared, reply| apply_post_reply(shared, "g", reply, &mut retries);
+        let done = |notify_ui| PostOutcome::Done {
+            wake_all: false,
+            notify_ui,
+        };
+        let ok = || Ok(json!({"ok": true}));
+
+        assert!(update_poll_error(&mut shared, Some("too long".into())));
+        assert_eq!(post(&mut shared, ok()), done(false));
+        assert_eq!(shared.error.as_deref(), Some("too long"));
+        // Out of reach for a moment, then back: still not saved.
+        post(&mut shared, Err("offline".into()));
+        assert_eq!(shared.error.as_deref(), Some("offline"));
+        assert_eq!(post(&mut shared, ok()), done(true));
+        assert_eq!(shared.error.as_deref(), Some("too long"));
+        // Saved.
+        assert!(update_poll_error(&mut shared, None));
+        assert_eq!(post(&mut shared, ok()), done(false));
+        assert_eq!(shared.error, None);
     }
 
     #[test]

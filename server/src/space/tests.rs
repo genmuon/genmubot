@@ -535,6 +535,51 @@ async fn a_save_that_failed_is_tried_again_before_the_server_stops() {
 }
 
 #[tokio::test]
+async fn every_poll_says_why_saving_fails_until_a_save_goes_through() {
+    async fn told(a: &App, client: &str, replica: &mut Replica) -> Option<String> {
+        let (_, news) = call(a, "GET", &poll_uri("shared", client, replica), None).await;
+        replica.polled(&news).error
+    }
+    let (a, _dir) = fixture();
+    let join =
+        |client: &str| json_body(json!({"path": "shared", "client": client, "name": client}));
+    let (_, joined) = call(&a, "POST", "/api/space/live/join", join("a")).await;
+    let mut ra = Replica::join(&joined).unwrap();
+    let post = "/api/space/live?path=shared&client=a";
+    let long = Some("太长了，最多 8 KB".to_owned());
+    ra.set(&"长".repeat(3000)).unwrap();
+    call(&a, "POST", post, json_body(ra.outgoing(None).unwrap())).await;
+    ra.posted();
+    a.space.live.flush();
+    assert_eq!(told(&a, "a", &mut ra).await, long);
+    // A caret says nothing about saving, one's own or another viewer's.
+    let caret = ra.caret(0, 0);
+    call(
+        &a,
+        "POST",
+        post,
+        json_body(ra.outgoing(Some(caret)).unwrap()),
+    )
+    .await;
+    assert_eq!(told(&a, "a", &mut ra).await, long);
+    let (_, joined) = call(&a, "POST", "/api/space/live/join", join("b")).await;
+    let mut rb = Replica::join(&joined).unwrap();
+    assert_eq!(told(&a, "a", &mut ra).await, long);
+    // Tried again with nothing changed, which tells who came later too.
+    a.space.live.flush();
+    assert_eq!(told(&a, "a", &mut ra).await, long);
+    assert_eq!(told(&a, "b", &mut rb).await, long);
+    // Shorter, but not saved yet.
+    ra.set("短").unwrap();
+    call(&a, "POST", post, json_body(ra.outgoing(None).unwrap())).await;
+    ra.posted();
+    assert_eq!(told(&a, "b", &mut rb).await, long);
+    a.space.live.flush();
+    assert_eq!(told(&a, "a", &mut ra).await, None);
+    assert_eq!(told(&a, "b", &mut rb).await, None);
+}
+
+#[tokio::test]
 async fn a_deleted_page_stays_deleted() {
     let (a, dir) = fixture();
     tools::write(&a, "便签.md", "一\n", None, "Bot").unwrap();
