@@ -1449,6 +1449,7 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
     ));
     let body_inset = if mobile { 12.0 } else { 20.0 };
     let usage_width = (usage_sheet - 2.0 * body_inset).max(1.0);
+    let mut routine_footer = None;
     let content = match page {
         "account" => s.hooks.navigation().account_page(s, k),
         OWNED_TEAMS_PAGE => s.hooks.navigation().team_cards_page(s, k, mobile),
@@ -1475,7 +1476,16 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
         storage::PAGE => storage::page(s, k),
         BILLING_PAGE => s.hooks.navigation().billing_page(s, k),
         screen::PAGE => screen::page(s, k),
-        routines::PAGE => routines::page(s, k),
+        routines::PAGE => match routines::builder(s, k) {
+            // Stacked fields can fill more than a phone screen. Scroll just the
+            // fields so the actions stay reachable above the keyboard.
+            Some((body, actions)) if mobile => {
+                routine_footer = Some(actions);
+                body
+            }
+            Some((body, actions)) => body.child(actions),
+            None => routines::list(s, k),
+        },
         "mail" => super::mail::settings_panel(s, k),
         _ => general(s, k),
     };
@@ -1536,6 +1546,13 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
             ),
             question,
         )
+    }));
+    let page_content = page_content.children(routine_footer.map(|actions| {
+        col()
+            .key("routines-form-actions")
+            .w_full()
+            .child(crate::theme::hairline(k))
+            .child(actions.px(body_inset).py(8.0))
     }));
     // Small print at the card's lower right, under whatever the page scrolls.
     let page_content = page_content.children(

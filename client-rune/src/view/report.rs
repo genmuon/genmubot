@@ -244,7 +244,12 @@ fn comparison(
             },
         ));
     }
-    let mut body = col().min_w(0.0).w_full().gap(4.0).child(strip.self_start());
+    let mut body = col()
+        .key(format!("{key}-body"))
+        .min_w(0.0)
+        .w_full()
+        .gap(4.0)
+        .child(strip.self_start());
     if full {
         return Some((body, false));
     }

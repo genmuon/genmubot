@@ -840,11 +840,7 @@ fn matches_filter(routine: &Value, filter: Filter) -> bool {
     }
 }
 
-pub(super) fn page(s: &State, k: &Kit) -> El {
-    if let Some(form) = &s.routines.form {
-        return builder_view(s, k, form);
-    }
-
+pub(super) fn list(s: &State, k: &Kit) -> El {
     let mut body = col().key("routines-panel").w_full().gap(10.0);
     let Some(data) = s.panel_cache.get(PATH) else {
         if s.error.is_none() {
@@ -1142,7 +1138,8 @@ pub(super) fn form_title(s: &State) -> Option<&'static str> {
     })
 }
 
-fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
+pub(super) fn builder(s: &State, k: &Kit) -> Option<(El, El)> {
+    let form = s.routines.form.as_ref()?;
     let locked = !s.ready || s.busy;
     let editing = form.editing_id.is_some();
 
@@ -1428,17 +1425,13 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
         }))
         .child(buttons);
 
-    col()
-        .key("routines-builder")
-        .w_full()
-        .gap(12.0)
-        .child(
-            crate::theme::card(k)
-                .px(10.0)
-                .py(6.0)
-                .child(super::super::divided(k, rows).gap(super::FORM_GAP)),
-        )
-        .child(footer)
+    let body = col().key("routines-builder").w_full().gap(12.0).child(
+        crate::theme::card(k)
+            .px(10.0)
+            .py(6.0)
+            .child(super::super::divided(k, rows).gap(super::FORM_GAP)),
+    );
+    Some((body, footer))
 }
 
 fn mode_tab(
@@ -1562,6 +1555,32 @@ mod tests {
             }),
         );
         s
+    }
+
+    #[test]
+    fn stacked_report_fields_keep_the_primary_action_on_screen() {
+        for size in [(320., 568.), (360., 780.), (390., 500.)] {
+            let mut s = State::default();
+            crate::fixtures::report(&mut s, true);
+            let mut rt = Runtime::new(s, crate::fixtures::window, size, Env::new(false, 1.));
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            for key in ["routines-form-cancel", "routines-form-submit"] {
+                let (x, y) = rt.find(key).unwrap();
+                assert!(
+                    x > 0. && x < size.0 && y > 0. && y < size.1,
+                    "{key} at {x},{y}"
+                );
+            }
+            tap(&mut rt, "routines-form-submit");
+            assert!(
+                rt.state
+                    .actions
+                    .iter()
+                    .any(|a| matches!(a, Action::Routine { .. }))
+            );
+        }
     }
 
     #[test]
