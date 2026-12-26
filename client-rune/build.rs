@@ -1,15 +1,11 @@
-use std::{env, fs, path::PathBuf, process::Command};
+use std::{env, fs, path::PathBuf};
 
 #[allow(dead_code)]
 #[path = "../shared/packed.rs"]
 mod packed;
 
-fn write_if_changed(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
-    if fs::read(path).ok().as_deref() == Some(content) {
-        return Ok(());
-    }
-    fs::write(path, content)
-}
+#[path = "../shared/windows_resources.rs"]
+mod windows_resources;
 
 fn copy_if_changed(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     if let (Ok(src_meta), Ok(dst_meta)) = (fs::metadata(src), fs::metadata(dst))
@@ -32,7 +28,7 @@ fn payload(out: &std::path::Path) {
             println!("cargo:rerun-if-changed={}", src.display());
             copy_if_changed(&src, &file).expect("copy the setup payload");
         }
-        None => write_if_changed(&file, b"").expect("write an empty setup payload"),
+        None => packed::write_if_changed(&file, b""),
     };
 }
 
@@ -50,7 +46,7 @@ fn brands(out: &std::path::Path) {
         .map(|name| format!("({name:?}, include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/assets/brands/{name}.png\")) as &[u8]),\n"))
         .collect();
     let content = format!("&[\n{rows}]");
-    write_if_changed(&out.join("brands.rs"), content.as_bytes()).expect("write the brand list");
+    packed::write_if_changed(&out.join("brands.rs"), content);
 }
 
 fn main() {
@@ -95,108 +91,10 @@ fn main() {
     if matches!(target_os.as_str(), "windows" | "macos") {
         println!("cargo:rustc-cfg=updates");
     }
-    if target_os != "windows" {
-        return;
-    }
-    println!("cargo:rerun-if-changed=assets/genmubot.ico");
-
-    // The official artwork on a rounded tile with transparent corners, 16–256 px, as Windows
-    // shows app icons; a square icon reads as a white block on the desktop.
-    copy_if_changed(
-        std::path::Path::new("assets/genmubot.ico"),
-        &out.join("genmubot.ico"),
-    )
-    .expect("copy Windows icon");
-    // The updater and scripts/stage-windows-update.cjs read the installer's ProductVersion.
-    println!("cargo:rerun-if-env-changed=GENMUBOT_DESKTOP_VERSION");
-    let version = env::var("GENMUBOT_DESKTOP_VERSION")
-        .unwrap_or_else(|_| env::var("CARGO_PKG_VERSION").expect("Cargo package version"));
-    let numbers = version.replace('.', ",");
-    // Bind Windows executables to Common Controls v6 (`comctl32.dll` 6.0) and `asInvoker`
-    // so native dialogs and subclass APIs never fall back to comctl32 v5.82.
-    write_if_changed(
-        &out.join("genmubot.manifest"),
-        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
-    <security>
-      <requestedPrivileges>
-        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
-      </requestedPrivileges>
-    </security>
-  </trustInfo>
-  <dependency>
-    <dependentAssembly>
-      <assemblyIdentity
-        type="win32"
-        name="Microsoft.Windows.Common-Controls"
-        version="6.0.0.0"
-        processorArchitecture="*"
-        publicKeyToken="6595b64144ccf1df"
-        language="*"
-      />
-    </dependentAssembly>
-  </dependency>
-</assembly>
-"#,
-    )
-    .expect("write Windows manifest");
-    write_if_changed(
-        &out.join("genmubot.rc"),
-        format!(
-            r#"1 ICON "genmubot.ico"
-1 24 "genmubot.manifest"
-1 VERSIONINFO
-FILEVERSION {numbers},0
-PRODUCTVERSION {numbers},0
-FILEOS 0x40004
-FILETYPE 0x1
-BEGIN
-  BLOCK "StringFileInfo"
-  BEGIN
-    BLOCK "040904b0"
-    BEGIN
-      VALUE "ProductName", "Genmubot"
-      VALUE "FileDescription", "Genmubot"
-      VALUE "FileVersion", "{version}"
-      VALUE "ProductVersion", "{version}"
-      VALUE "LegalCopyright", "Copyright (C) 2026 GenmuTechnology Co., Ltd."
-    END
-  END
-  BLOCK "VarFileInfo"
-  BEGIN
-    VALUE "Translation", 0x409, 1200
-  END
-END
-"#
-        )
-        .as_bytes(),
-    )
-    .expect("write Windows resource");
-
-    let (mut compiler, resource) = if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-        let mut compiler = Command::new("rc.exe");
-        compiler.args(["/nologo", "/fogenmubot-icon.res", "genmubot.rc"]);
-        (compiler, "genmubot-icon.res")
-    } else {
-        let target = env::var("TARGET").expect("Cargo TARGET");
-        let prefix = target.replace("-pc-windows-gnu", "-w64-mingw32");
-        let mut compiler = Command::new(format!("{prefix}-windres"));
-        compiler.args(["--output-format=coff", "genmubot.rc", "genmubot-icon.o"]);
-        (compiler, "genmubot-icon.o")
-    };
-    let status = compiler
-        .current_dir(&out)
-        .status()
-        .expect("run Windows resource compiler");
-    assert!(
-        status.success(),
-        "Windows resource compiler failed: {status}"
+    println!("cargo:rerun-if-changed=../shared/windows_resources.rs");
+    windows_resources::embed(
+        "assets/genmubot.ico",
+        &["GenmubotRune", "GenmubotSetup"],
+        "Copyright (C) 2026 GenmuTechnology Co., Ltd.",
     );
-    for bin in ["GenmubotRune", "GenmubotSetup"] {
-        println!(
-            "cargo:rustc-link-arg-bin={bin}={}",
-            out.join(resource).display()
-        );
-    }
 }
