@@ -98,6 +98,89 @@ async fn a_file_lands_in_the_chat_as_a_copy_and_stays_inside_the_project() {
             .is_err());
     }
 }
+#[tokio::test]
+async fn a_picture_from_a_connected_vendor_lands_in_the_chat() {
+    let (a, run) = fixture(Access::Workspace, None);
+    let d = tempfile::tempdir().unwrap();
+    a.db()
+        .execute(
+            "UPDATE bots SET project=?1,provider='claude'",
+            [d.path().to_str().unwrap()],
+        )
+        .unwrap();
+    let ask = |asked: Value| run(crate::pictures::TOOL.into(), asked);
+    // Nothing connected can draw, so the tool is neither offered nor of use.
+    assert!(crate::pictures::definition(&a, &a.db(), "b").is_none());
+    assert!(ask(json!({"prompt":"a cat"})).await.is_err());
+
+    let png = [0x89, b'P', b'N', b'G', 13, 10, 26, 10, 1];
+    let picture = json!({"data":[{"b64_json":base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png)}]});
+    let router = axum::Router::new()
+        .route(
+            "/v1/models",
+            axum::routing::get(|| async { Json(json!({"data":[{"id":"gpt-image-2"}]})) }),
+        )
+        .route(
+            "/v1/images/generations",
+            axum::routing::post(move |Json(body): Json<Value>| async move {
+                assert_eq!(body["model"], "gpt-image-2");
+                Json(picture)
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let id = "0b0e8f0c-7f59-4a65-9d57-2b8a5e4f8a11";
+    a.db()
+        .execute(
+            "INSERT INTO model_vendors(id,name,engine,base_url,models) VALUES(?1,'Relay','codex',?2,'[]')",
+            [id, &base],
+        )
+        .unwrap();
+    let tool = crate::pictures::definition(&a, &a.db(), "b").unwrap();
+    assert_eq!(
+        tool["inputSchema"]["properties"]["from"]["enum"],
+        json!([id])
+    );
+
+    let missing_source = ask(json!({"prompt":"a cat","model":"gpt-image-2"})).await;
+    assert!(missing_source.unwrap_err().contains("from"));
+    let sent = ask(json!({"prompt":"a cat"})).await.unwrap();
+    assert_eq!(
+        (&sent["status"], &sent["model"]),
+        (&json!("sent"), &json!("gpt-image-2"))
+    );
+    assert_eq!(
+        std::fs::read(d.path().join(sent["path"].as_str().unwrap())).unwrap(),
+        png
+    );
+    let shown: i64 = a
+        .db()
+        .query_row(
+            "SELECT count(*) FROM events WHERE kind='bot_file'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(shown, 1);
+    ask(json!({"prompt":"a cat","model":"gpt-image-2","from":id}))
+        .await
+        .unwrap();
+    // An edit reads only what the Bot itself may send.
+    assert!(ask(json!({"prompt":"a hat","references":["../x.png"]}))
+        .await
+        .is_err());
+    assert!(ask(json!({"prompt":"a cat","from":"openai"}))
+        .await
+        .is_err());
+    assert!(!allowed_in_direct_plan(
+        a.tool_provider.as_ref(),
+        crate::pictures::TOOL
+    ));
+    let (_, read_only) = fixture(Access::ReadOnly, None);
+    let refused = read_only(crate::pictures::TOOL.into(), json!({"prompt":"a cat"})).await;
+    assert!(refused.unwrap_err().contains("read-only"));
+}
 #[tokio::test(flavor = "multi_thread")]
 async fn the_same_file_sent_twice_at_once_shows_once() {
     let (a, run) = fixture(Access::Workspace, None);

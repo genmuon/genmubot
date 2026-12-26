@@ -197,6 +197,7 @@ fn step_kind(short: &str, input: &Value) -> &'static str {
         "ask_user" => "ask",
         "bot_ask" => "delegate",
         "send_file" => "file",
+        "make_picture" => "picture",
         "connector_request" | "connector_call" | "connector_tools" => "connector",
         s if is_command_tool(s) => "command",
         "read" | "glob" | "grep" | "ls" | "list" | "computer_read_file" | "read_file"

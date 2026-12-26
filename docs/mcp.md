@@ -20,7 +20,7 @@ Antigravity in an existing folder cannot show the Genmubot secure input card. To
 
 ## Tools
 
-`ask_user`, `task_plan`, `send_file`, `connector_list`, `connector_request`, `connector_tools`, `connector_call`, `github_clone`, `github_push`, `memory_share`, `chat_search`, `routine_list`, `routine_create`, `routine_delete`, `island_list`, `island_read`, `island_save`, `island_delete`; `space_list`, `space_search`, `space_read`, `space_write`, `table_edit`, `space_delete`, `space_move` (the [space](space.md)), `bot_list`, `bot_ask`, `background_start`, `background_add` and `background_stop`, plus the `computer_*` tools when the bot has [computer use](computer-use.md) on. A review run gets only `connector_list` and `connector_request`.
+`ask_user`, `task_plan`, `send_file`, `make_picture` (only when something connected can draw), `connector_list`, `connector_request`, `connector_tools`, `connector_call`, `github_clone`, `github_push`, `memory_share`, `chat_search`, `routine_list`, `routine_create`, `routine_delete`, `island_list`, `island_read`, `island_save`, `island_delete`; `space_list`, `space_search`, `space_read`, `space_write`, `table_edit`, `space_delete`, `space_move` (the [space](space.md)), `bot_list`, `bot_ask`, `background_start`, `background_add` and `background_stop`, plus the `computer_*` tools when the bot has [computer use](computer-use.md) on. A review run gets only `connector_list` and `connector_request`.
 
 Scope is fixed when the run starts. Every tool declares `readOnlyHint: true`, because headless CLIs cancel calls they think need approval. The real decision is on the server: writes wait for the owner there.
 
@@ -28,7 +28,7 @@ The lease rejects tools it did not advertise. The common tool entry point refuse
 
 ## Limits
 
-- One call at a time per run, 500 calls a run, 120 seconds a call.
+- One call at a time per run, 500 calls a run, 120 seconds a call (330 for `make_picture`).
 - Requests up to 1 MiB; MCP lines up to 2 MiB. Tool responses have no cap at this layer, because screenshots pass through it.
 - Protocol `2025-06-18`, newline-delimited JSON-RPC.
 

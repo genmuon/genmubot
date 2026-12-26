@@ -712,6 +712,31 @@ pub(super) fn vendor_rows(a: &App, c: &Connection) -> rusqlite::Result<Vec<Value
     let rows = q.query_map([], |r| vendor_row(a, r))?.collect();
     rows
 }
+/// The owner's vendors that can be called now, oldest first: id, name and address.
+pub(crate) fn keyed_vendors(
+    a: &App,
+    c: &Connection,
+) -> rusqlite::Result<Vec<(String, String, String)>> {
+    let mut q =
+        c.prepare("SELECT id,name,base_url FROM model_vendors ORDER BY created_at,rowid")?;
+    let rows = q
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<Vec<(String, String, String)>>>()?;
+    Ok(rows
+        .into_iter()
+        .filter(|(id, _, base)| key_optional(id, base) || stored_key(a, id).is_some())
+        .map(
+            |(id, name, base)| match PRESETS.iter().find(|p| p.id == id) {
+                Some(preset) => (id, preset.name.to_owned(), base),
+                None => (id, name, base),
+            },
+        )
+        .collect())
+}
+/// Whether an address the owner added is an API's base, so its other endpoints are beside it.
+pub(crate) fn custom_api_base(id: &str, base: &str) -> bool {
+    shared_api(id, "codex", base)
+}
 pub fn vendor_engine(c: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
     c.query_row("SELECT engine FROM model_vendors WHERE id=?1", [id], |r| {
         r.get::<_, String>(0)

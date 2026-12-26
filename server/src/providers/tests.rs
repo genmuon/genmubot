@@ -1867,6 +1867,42 @@ fn a_local_key_login_never_becomes_a_machine_subscription() {
 }
 
 #[tokio::test]
+async fn a_codex_bot_uses_the_picture_tool_only_with_another_named_source() {
+    let (mut a, _dir) = crate::tests::with_bot();
+    a.catalog_override = Some(json!([{"id":"codex","installed":true}]));
+    a.probes.heard.lock().unwrap().found.insert(
+        "codex".into(),
+        Found {
+            signed_in: Some(true),
+            ..Default::default()
+        },
+    );
+    assert!(crate::pictures::definition(&a, &a.db(), "b").is_none());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let id = "0b0e8f0c-7f59-4a65-9d57-2b8a5e4f8a11";
+    a.db()
+        .execute(
+            "INSERT INTO model_vendors(id,name,engine,base_url,models) VALUES(?1,'Relay','codex',?2,'[]')",
+            [id, &base],
+        )
+        .unwrap();
+    let schema = &crate::pictures::definition(&a, &a.db(), "b").unwrap()["inputSchema"];
+    assert_eq!(schema["properties"]["from"]["enum"], json!([id]));
+    assert_eq!(schema["required"], json!(["prompt", "from"]));
+    // Reject a missing or hidden source before even opening the reference.
+    for input in [
+        json!({"prompt":"cat","references":["missing.png"]}),
+        json!({"prompt":"cat","from":"codex","references":["missing.png"]}),
+    ] {
+        let why = crate::pictures::draw(&a, "b", "t", &input)
+            .await
+            .unwrap_err();
+        assert!(why.contains("from"), "{why}");
+    }
+}
+
+#[tokio::test]
 async fn a_listing_cannot_overrule_a_failed_turn_with_a_cached_account_or_models() {
     let mut a = crate::solo_app();
     a.catalog_override = Some(json!([

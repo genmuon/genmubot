@@ -51,6 +51,7 @@ pub mod outlive;
 #[path = "../../shared/packed.rs"]
 pub mod packed;
 pub mod personality;
+mod pictures;
 pub mod processes;
 pub mod project_updates;
 pub mod providers;

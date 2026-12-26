@@ -714,6 +714,9 @@ fn compute_thread_context(
                 if crate::runner::asks_permission(access_tier, false) {
                     list.push(crate::approvals::permission::definition());
                 }
+                if on_server && access_tier != crate::runner::Access::ReadOnly {
+                    list.extend(crate::pictures::definition(a, c, bot));
+                }
                 if access_tier != crate::runner::Access::ReadOnly
                     && computer_use
                     && on_server

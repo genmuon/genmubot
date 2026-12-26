@@ -684,7 +684,11 @@ pub fn scrub_text(raw: &str, api_key: &str) -> String {
     scrub_with_env_secrets(raw, api_key)
 }
 
-fn extract_error_message_with_secrets(body: &str, api_key: &str, extra: &[String]) -> String {
+pub(crate) fn extract_error_message_with_secrets(
+    body: &str,
+    api_key: &str,
+    extra: &[String],
+) -> String {
     extract_upstream_error_message(
         body,
         api_key,
