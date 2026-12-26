@@ -3072,6 +3072,17 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         for action in std::mem::take(&mut state.actions) {
             match action {
+                // Preferences can arrive a frame before setup finishes. Keep the restored
+                // view for normal dispatch, or the worker replies with its previous view ID.
+                Action::Scoped {
+                    session,
+                    action: ref read,
+                } if bridge.session == Some(session)
+                    && bridge.preferences_loaded
+                    && matches!(read.as_ref(), Action::SelectBot(_, _, view) if *view == state.chat_view) =>
+                {
+                    state.actions.push(action);
+                }
                 // The first run's language card: before signing in there is no session to
                 // save it to, but the page switches now and later saves carry it.
                 Action::SetLanguage(language) => {
@@ -7042,9 +7053,7 @@ fn apply_preferences(state: &mut State, session: u32, value: Value) -> bool {
         state.selected = Some(id.into());
         state.thread = state.thread_of.get(id).cloned();
         let view = state.begin_chat_view();
-        state
-            .actions
-            .push(Action::SelectBot(id.into(), state.thread.clone(), view));
+        state.dispatch(Action::SelectBot(id.into(), state.thread.clone(), view));
     }
     if let Some((prev_selected, prev_thread)) = previous_selection
         && (state.selected != prev_selected || state.thread != prev_thread)
