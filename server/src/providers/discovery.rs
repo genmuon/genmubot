@@ -306,7 +306,9 @@ pub async fn machine_subscription(a: &App, provider: &str) -> MachineSubscriptio
                 cached_antigravity_models(a).await
             } else {
                 let _one = a.probes.antigravity.lock().await;
-                list_cli_models(machine_command(a, "agy"), 15, parse_antigravity).await
+                let mut command = machine_command(a, "agy");
+                command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+                list_cli_models(command, 15, parse_antigravity).await
             };
             Found {
                 signed_in: Some(!models.is_empty()),
@@ -663,7 +665,7 @@ pub(super) async fn remembered(
 }
 fn fresh_models(heard: &Heard, provider: &str) -> Option<Vec<Value>> {
     // With IDE-only sign-in there is no CLI file to signal logout.
-    let ttl = if provider == "antigravity" && heard.antigravity_login.is_none() {
+    let ttl = if provider == "antigravity" && heard.antigravity_login.iter().all(Option::is_none) {
         RECHECK
     } else {
         FRESH
@@ -830,18 +832,100 @@ pub(super) fn parse_antigravity(text: &str) -> Vec<Value> {
     }
     with_default(models)
 }
-pub async fn antigravity_models(a: &crate::App) -> Vec<Value> {
-    let command = if a.desktop_primary.is_some() {
-        machine_command(a, "agy")
+pub(crate) fn antigravity_command(a: &crate::App) -> Command {
+    if a.hooks.execution().cli_home(a).is_some() {
+        // Pass the auto-update opt-out inside the sandbox, not to its supervisor.
+        let mut command = cli(a, "env");
+        command.args(["AGY_CLI_DISABLE_AUTO_UPDATE=true", "agy"]);
+        command
     } else {
-        cli(a, "agy")
+        let mut command = if a.desktop_primary.is_some() {
+            machine_command(a, "agy")
+        } else {
+            cli(a, "agy")
+        };
+        command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+        command
+    }
+}
+
+pub async fn antigravity_models(a: &crate::App) -> Vec<Value> {
+    list_cli_models(antigravity_command(a), 15, parse_antigravity).await
+}
+
+pub(crate) fn antigravity_says_sign_in(stdout: &[u8], stderr: &[u8]) -> bool {
+    [stderr, stdout].into_iter().any(|bytes| {
+        let text = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+        text.contains("please sign in") || text.contains("authentication required")
+    })
+}
+
+/// Headless `agy --prompt=...` launches a system browser OAuth flow and blocks 60s when signed out.
+/// Probe `agy models` first whenever readiness is not freshly confirmed, failing closed only when
+/// the CLI explicitly reports that sign-in is required.
+pub(crate) async fn antigravity_turn_signed_out(a: &crate::App) -> bool {
+    antigravity_turn_signed_out_with(a, || antigravity_command(a)).await
+}
+
+async fn antigravity_turn_signed_out_with(
+    a: &crate::App,
+    make_cli: impl FnOnce() -> Command,
+) -> bool {
+    let p = &*a.probes;
+    let modified = crate::cli_setup::antigravity_login_times(a);
+    let already_ready = {
+        let mut heard = p.heard.lock().unwrap();
+        heard.check_antigravity(modified);
+        !heard
+            .logins
+            .get("antigravity")
+            .is_some_and(|l| l.unconfirmed)
+            && fresh_models(&heard, "antigravity").is_some_and(|m| !m.is_empty())
     };
-    list_cli_models(command, 15, parse_antigravity).await
+    if already_ready {
+        return false;
+    }
+    let _one = p.antigravity.lock().await;
+    let (era, already_ready) = {
+        let heard = p.heard.lock().unwrap();
+        let ready = !heard
+            .logins
+            .get("antigravity")
+            .is_some_and(|l| l.unconfirmed)
+            && fresh_models(&heard, "antigravity").is_some_and(|m| !m.is_empty());
+        (heard.era, ready)
+    };
+    if already_ready {
+        return false;
+    }
+    let mut command = make_cli();
+    command.arg("models").stderr(Stdio::piped());
+    let Ok(Ok(output)) = timeout(Duration::from_secs(10), command.output()).await else {
+        return false;
+    };
+    if output.status.success() {
+        let models = parse_antigravity(&String::from_utf8_lossy(&output.stdout));
+        if !models.is_empty() {
+            let mut heard = p.heard.lock().unwrap();
+            if heard.era == era {
+                heard.models.insert("antigravity", (Instant::now(), models));
+            }
+        }
+        return false;
+    }
+    let signed_out = antigravity_says_sign_in(&output.stdout, &output.stderr);
+    if signed_out {
+        let mut heard = p.heard.lock().unwrap();
+        if heard.era == era {
+            heard.models.remove("antigravity");
+        }
+    }
+    signed_out
 }
 
 pub(crate) async fn cached_antigravity_models(a: &crate::App) -> Vec<Value> {
     let p = &*a.probes;
-    let modified = crate::cli_setup::antigravity_login_time(a);
+    let modified = crate::cli_setup::antigravity_login_times(a);
     p.heard.lock().unwrap().check_antigravity(modified);
     let _one = p.antigravity.lock().await;
     remembered(p, "antigravity", antigravity_models(a)).await
@@ -1331,6 +1415,92 @@ mod login_confirmation_tests {
         );
         assert!(parse_antigravity("").is_empty());
         assert!(parse_antigravity("test-model\t \n").is_empty());
+        assert!(antigravity_says_sign_in(
+            b"",
+            b"Error: Please sign in to view available models. Launch the CLI without arguments to sign in.\n"
+        ));
+        assert!(!antigravity_says_sign_in(
+            b"",
+            b"Error: timed out waiting for available models\n"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_turn_preflight_blocks_only_explicit_sign_in_refusal_and_reuses_fresh_cache(
+    ) {
+        let mut a = crate::solo_app();
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let cli_dir = home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        a.profile = std::sync::Arc::new(crate::service::Profile {
+            home: home.clone(),
+            codex: home.join(".codex"),
+            claude: home.join(".claude"),
+            history: None,
+        });
+
+        let calls = root.path().join("calls");
+        let script = |body: &'static str| {
+            let calls = calls.clone();
+            move || {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args(["-c", body, "fixture"]).env("CALLS", &calls);
+                cmd
+            }
+        };
+
+        // Explicit sign-out error fails closed before `agy --prompt=...` can launch a browser.
+        assert!(
+            antigravity_turn_signed_out_with(
+                &a,
+                script("echo x >> \"$CALLS\"; echo 'Error: Please sign in to view available models.' >&2; exit 1")
+            )
+            .await
+        );
+
+        // Transient timeout/network failure does not report signed-out.
+        assert!(
+            !antigravity_turn_signed_out_with(
+                &a,
+                script("echo x >> \"$CALLS\"; echo 'Error: timed out waiting for available models' >&2; exit 1")
+            )
+            .await
+        );
+
+        // Successful models check warms the cache so back-to-back turns spawn zero extra probes.
+        let unified = cli_dir.join("antigravity-oauth-token-unified");
+        std::fs::write(&unified, "signed-in").unwrap();
+        // A leftover legacy file with the same timestamp must not hide a later sign-out.
+        let legacy = cli_dir.join("antigravity-oauth-token");
+        std::fs::File::create(legacy)
+            .unwrap()
+            .set_modified(unified.metadata().unwrap().modified().unwrap())
+            .unwrap();
+        std::fs::write(&calls, "").unwrap();
+        assert!(
+            !antigravity_turn_signed_out_with(
+                &a,
+                script("echo x >> \"$CALLS\"; printf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\n'; exit 0")
+            )
+            .await
+        );
+        assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
+        assert!(
+            !antigravity_turn_signed_out_with(&a, || panic!("fresh cache must skip subprocess"))
+                .await
+        );
+
+        // Removing the unified token invalidates the cached readiness immediately.
+        std::fs::remove_file(&unified).unwrap();
+        assert!(
+            antigravity_turn_signed_out_with(
+                &a,
+                script("echo 'Error: Please sign in to view available models.' >&2; exit 1")
+            )
+            .await
+        );
     }
 
     #[cfg(unix)]

@@ -23,7 +23,6 @@ mod discovery;
 mod node_vendors;
 mod vendors;
 
-pub(crate) use discovery::antigravity_models;
 #[cfg(not(windows))]
 pub use discovery::computer_cli_environment;
 #[cfg(not(windows))]
@@ -35,6 +34,7 @@ pub use discovery::windows_opencode_ready;
 #[cfg(windows)]
 pub use discovery::windows_setup_cli;
 use discovery::*;
+pub(crate) use discovery::{antigravity_command, antigravity_models, antigravity_turn_signed_out};
 pub use discovery::{claude_control, cli, codex_control, prefer_private_free_model, signed_in};
 pub use discovery::{
     codex_config, computer_codex_auth_store, machine_cli_environment, machine_subscription,
@@ -130,7 +130,7 @@ struct Heard {
     at: Option<Instant>,
     found: BTreeMap<String, Found>,
     models: BTreeMap<&'static str, (Instant, Vec<Value>)>,
-    antigravity_login: Option<std::time::SystemTime>,
+    antigravity_login: cli_setup::AntigravityLogin,
     logins: BTreeMap<String, CliLogin>,
 }
 
@@ -142,7 +142,7 @@ struct CliLogin {
 }
 
 impl Heard {
-    fn check_antigravity(&mut self, modified: Option<std::time::SystemTime>) {
+    fn check_antigravity(&mut self, modified: cli_setup::AntigravityLogin) {
         if self.antigravity_login != modified {
             self.antigravity_login = modified;
             self.invalidate_cli("antigravity");
@@ -389,7 +389,7 @@ fn needs_store(found: &BTreeMap<String, Found>, ids: &[String]) -> bool {
 async fn answers(a: &App, ids: &[String], machine: bool) -> BTreeMap<String, Found> {
     let p = &a.probes;
     if ids.iter().any(|id| id == "antigravity") {
-        let modified = cli_setup::antigravity_login_time(a);
+        let modified = cli_setup::antigravity_login_times(a);
         p.heard.lock().unwrap().check_antigravity(modified);
     }
     let fresh = || {
@@ -2555,7 +2555,7 @@ pub async fn validate_choice(
             "codex" => codex_models_now(a).await,
             "cursor" => remembered(p, "cursor", cursor_models(a)).await,
             "antigravity" => {
-                let modified = cli_setup::antigravity_login_time(a);
+                let modified = cli_setup::antigravity_login_times(a);
                 p.heard.lock().unwrap().check_antigravity(modified);
                 remembered(p, "antigravity", antigravity_models(a)).await
             }
