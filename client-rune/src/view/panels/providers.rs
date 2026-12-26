@@ -165,8 +165,9 @@ pub fn header_title(s: &State) -> Option<String> {
 /// Group providers by connection type. The selected provider opens in the same pane.
 pub fn providers(s: &State, k: &Kit, mobile: bool) -> El {
     let source = opened(s);
+    let node = s.providers_computer.as_deref().unwrap_or("server");
     let listing = listing(s, k, mobile)
-        .key(format!("provider-pane-{source}"))
+        .key(format!("provider-pane-{node}-{source}"))
         .transition(crate::view::motion::page_enter(
             if source.is_empty() { -10.0 } else { 10.0 },
             0.0,
@@ -394,7 +395,9 @@ fn choose_computer(s: &mut State, computer: Option<String>) {
         .map(|edit| edit.text.clone())
         .filter(|id| !id.is_empty() && id != "new");
     s.providers_computer = computer;
-    clear_node_edits(s);
+    // Stay in the repair flow while looking at another computer. Its controls
+    // and key drafts are separate. Only the original node can offer a retry.
+    clear_provider_form(s);
     if let Some(id) = reopened {
         let data = s.providers_data();
         let known = !data["providers"].is_array()
@@ -424,6 +427,10 @@ fn choose_computer(s: &mut State, computer: Option<String>) {
 
 pub fn clear_node_edits(s: &mut State) {
     crate::view::notice::repair::clear(s, crate::view::notice::repair::Page::Provider);
+    clear_provider_form(s);
+}
+
+fn clear_provider_form(s: &mut State) {
     close_more_menu(s);
     // Draft keys and confirmations belong to the computer where the form was opened.
     s.edits.retain(|key, _| !node_edit(key));
