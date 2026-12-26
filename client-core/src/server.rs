@@ -477,8 +477,9 @@ impl Server {
                     }
                 }
                 // A hot update that cannot start or keeps crashing gives way to the backend
-                // that came with the app.
-                if let Some(refused) = running {
+                // that came with the app. A port or data in use would stop that one as well.
+                let conflict = matches!(startup, Startup::PortInUse | Startup::DataInUse);
+                if let Some(refused) = running.filter(|_| !conflict) {
                     refuse(&hot, &requested_restart, refused);
                     restarts = 0;
                     continue;
@@ -1271,6 +1272,37 @@ mod tests {
             );
         }
         server.quit();
+    }
+
+    /// A port or data in someone else's hands says nothing against the update that met it.
+    #[cfg(unix)]
+    #[test]
+    fn a_hot_backend_that_met_a_conflict_is_started_again_not_refused() {
+        for line in [PORT_IN_USE, DATA_IN_USE] {
+            let line = std::str::from_utf8(line).unwrap().trim_end();
+            let (home, hot) = home_with(&format!(
+                "if [ ! -e \"$HOME/met\" ]; then : > \"$HOME/met\"; echo {line}; exit 1; fi\n{SERVES}"
+            ));
+            let server = Server::start_with_local_chat_home(
+                home.path().join("bundled"),
+                52935,
+                home.path().into(),
+                home.path().join("log"),
+                "fixture".into(),
+                None,
+                Some(hot),
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !matches!(server.state(), State::Failed(_)) {
+                assert!(Instant::now() < deadline, "{:?}", server.state());
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(server.take_refused(), None, "{line}");
+            assert_ne!(server.state(), State::Failed("fixture".into()));
+            server.restart();
+            ready(&server);
+            server.quit();
+        }
     }
 
     #[test]
