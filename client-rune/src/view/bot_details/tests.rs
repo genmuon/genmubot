@@ -3120,3 +3120,92 @@ fn access_shell_member_label_ssh_space_repos_expanded_and_invalid_processes() {
         .unwrap();
     assert_eq!(repos_btn.expanded, Some(true));
 }
+
+#[test]
+fn resource_choices_stay_with_the_bot_source_and_revision() {
+    for width in [390., 480., 1180.] {
+        let mut s = state();
+        s.bot_details.tab = Some(Tab::Access);
+        s.boot["team"] = json!({"user":"owner","admin":true});
+        s.bots[0]["team"] = json!({"role":"admin"});
+        s.bots[0]["connectors"] = json!(["google_ads"]);
+        s.panel_cache.insert(
+            "/connectors?bot=bot".into(),
+            json!({"connectors":[{"id":"google_ads","name":"Google Ads","status":"connected"}]}),
+        );
+        let mut rt = Runtime::new(s, view, (width, 2600.), Env::new(false, 1.));
+        rt.frame(0.);
+        assert!(rt.find("bot-resource-folders").is_none());
+        rt.update(|s, _| s.bots[0]["resource_limits_supported"] = true.into());
+        rt.frame(0.);
+        tap(&mut rt, "bot-resource-folders");
+        let expected = Resource::ResourceOptions("bot".into(), "files");
+        assert!(rt.state.bot_details.reading.contains(&expected.path()));
+        let first = json!({"path":"Artwork","identity":"asset"});
+        let second = json!({"path":"A very long folder name for original campaign files","identity":"other"});
+        let folders = json!({"source":"files","available":true,"revision":3,"targets":[first],
+            "options":[{"target":first},{"target":second}]});
+        rt.update(|s,_|{
+            s.bot_details.reading.clear();
+            s.panel_cache.insert(expected.path(),folders.clone());
+            s.panel_cache.insert(Resource::ResourceOptions("bot".into(),"company").path(),
+                json!({"source":"company","revision":2,"available":false,"targets":[],"options":[]}));
+            s.actions.clear();
+        });
+        rt.frame(0.);
+        tap(&mut rt, "bot-resource-files");
+        tap(&mut rt, "bot-resource-files-1");
+        let save = rt
+            .state
+            .actions
+            .iter()
+            .filter_map(operation)
+            .find(|item| matches!(item, BotAction::SetResourceLimit { .. }))
+            .cloned()
+            .unwrap();
+        assert!(
+            matches!(&save,BotAction::SetResourceLimit{bot,source:"files",revision:3,targets}
+            if bot=="bot" && targets==&vec![first.clone(),second.clone()])
+        );
+        rt.update(|s, _| {
+            s.actions.clear();
+            apply_error(
+                s,
+                &save,
+                &BotError {
+                    message: "Conflict".into(),
+                    mutation_attempted: true,
+                    readback: None,
+                },
+            );
+        });
+        rt.frame(0.);
+        assert_eq!(rt.state.panel_cache[&expected.path()], folders);
+        assert!(rt.find("bot-retry-files").is_some());
+        assert!(rt.find("bot-resource-google_ads").is_some());
+        rt.update(|s, _| {
+            s.bot_details.reading.clear();
+            s.panel_cache.insert(
+                "/connectors?bot=bot".into(),
+                json!({"connectors":[{"id":"google_ads","status":"disconnected"}]}),
+            );
+            s.bot_details.resources_open.insert("google_ads");
+            s.panel_cache.insert(
+                Resource::ResourceOptions("bot".into(), "google_ads").path(),
+                json!({"source":"google_ads","revision":4,"available":false,
+                    "targets":[{"customer_id":"1000000001"}],"options":[]}),
+            );
+            s.actions.clear();
+        });
+        rt.frame(0.);
+        assert!(rt.find("bot-clear-google_ads").is_none());
+        assert!(rt.find("bot-retry-google_ads").is_some());
+        tap(&mut rt, "bot-resource-google_ads-0");
+        assert!(rt.state.actions.iter().filter_map(operation).any(|a|
+            matches!(a, BotAction::SetResourceLimit{source:"google_ads", revision:4, targets,..} if targets.is_empty())));
+        rt.update(|s, _| s.bots[0]["team"]["role"] = "member".into());
+        rt.frame(0.);
+        assert!(rt.find("bot-resource-folders").is_none());
+        assert!(rt.find("bot-resource-google_ads").is_none());
+    }
+}

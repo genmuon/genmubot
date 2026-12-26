@@ -78,6 +78,7 @@ pub struct DetailsState {
     pub errors: HashMap<String, String>,
     pub next_poll: Option<Instant>,
     pub(crate) repos_open: bool,
+    pub(crate) resources_open: HashSet<&'static str>,
     grants_collapsed: bool,
     connectors_expanded: bool,
     open_tool_grant: Option<(String, String)>,
@@ -103,6 +104,7 @@ impl Default for DetailsState {
             errors: HashMap::new(),
             next_poll: None,
             repos_open: false,
+            resources_open: Default::default(),
             grants_collapsed: false,
             connectors_expanded: false,
             open_tool_grant: None,
@@ -232,6 +234,7 @@ fn reset_access_view(s: &mut State) {
     }
     s.bot_details.grants_collapsed = false;
     s.bot_details.connectors_expanded = false;
+    s.bot_details.resources_open.clear();
 }
 /// Leaves a page: what it asked and its half-made connections go with it.
 fn leave(s: &mut State) {
@@ -1702,6 +1705,8 @@ fn resource_for(action: &BotAction) -> Option<Resource> {
             channel: *channel,
         },
         BotAction::ReadLibraryFiles { .. } => Resource::LibraryFiles(id),
+        BotAction::ReadResourceOptions { source, .. }
+        | BotAction::SetResourceLimit { source, .. } => Resource::ResourceOptions(id, source),
         BotAction::ReadLibraryFolder { path, .. } => Resource::LibraryFolder {
             bot: id,
             path: path.clone(),

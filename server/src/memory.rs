@@ -808,6 +808,22 @@ impl NoteDiskPaths {
     }
 }
 
+/// A member sees the shares in the organization note. Shared Bots have different
+/// mounts, so they get this hint only when their own policy permits the direct mount.
+pub fn team_folders_line(folders: &[String]) -> String {
+    if folders.is_empty() {
+        return String::new();
+    }
+    let paths: Vec<String> = folders
+        .iter()
+        .map(|name| format!("{}/{name}", crate::hooks::TEAM_FILES))
+        .collect();
+    format!(
+        "公司资料（只读）：{}。回答公司的事先在这里找，引用时说是哪个文件。\n",
+        paths.join("、")
+    )
+}
+
 /// Rides on the turn because a resumed session does not reread shared memory.
 /// Sent once per session and again when it changes, so a long chat doesn't pay for it every turn.
 /// `thread` is the chat tab: each tab is its own session, told on its own.
@@ -953,9 +969,19 @@ pub fn note_with_disk(
         TEAM_BLOCK,
         resumed,
     )?;
-    // A NAS's company folders (deploy/nas); a member's come in the company's note above.
-    if !is_special && a.hooks.policy().member(a).is_none() {
-        let line = disk.company_files_line.as_deref().unwrap_or_default();
+    let shared = a.hooks.policy().shared(a);
+    if !is_special && (shared || a.hooks.policy().member(a).is_none()) {
+        let mounted;
+        let line = if shared {
+            if crate::bot_resources::limited(c, bot, crate::bot_resources::FILES)? {
+                ""
+            } else {
+                mounted = team_folders_line(&a.hooks.policy().folders(a));
+                &mounted[..mounted.floor_char_boundary(4096)]
+            }
+        } else {
+            disk.company_files_line.as_deref().unwrap_or_default()
+        };
         note += &tell_once(
             c,
             &format!("company_files_seen:{session}"),

@@ -8,6 +8,7 @@ use std::{
 };
 
 mod catalog;
+pub(crate) mod google_ads;
 mod oauth;
 mod requests;
 #[cfg(test)]

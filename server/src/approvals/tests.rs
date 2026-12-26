@@ -59,6 +59,34 @@ fn make(a: &App) -> Value {
 }
 
 #[test]
+fn a_first_report_limit_retires_existing_app_writes_and_keeps_unrelated_approvals() {
+    let a = fixture();
+    let mail = make(&a);
+    let request: ConnectorRequest = serde_json::from_value(json!({
+        "connector":"google_ads","method":"POST","path":"/customers/1000000001/campaigns:mutate","body":{"operations":[]}
+    })).unwrap();
+    let c = a.db();
+    let old = create(&a, &c, "b", "t", &request).unwrap();
+    c.execute(
+        "INSERT INTO bot_resource_limits VALUES('b','google_ads','[]',1)",
+        [],
+    )
+    .unwrap();
+    revoke_connector_writes(&a, &c).unwrap();
+    let status = |action: &Value| {
+        c.query_row(
+            "SELECT status FROM connector_actions WHERE id=?1",
+            [action["id"].as_str().unwrap()],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    assert_ne!(status(&old), "pending");
+    assert_eq!(status(&mail), "pending");
+    assert!(create(&a, &c, "b", "t", &request).is_err());
+}
+
+#[test]
 fn company_space_approval_shows_destination_and_outcome_without_private_content() {
     let a = fixture();
     let connector = a.space_ext.approval_connector();

@@ -783,6 +783,10 @@ pub fn business_router(a: &App, extra: Router<App>) -> Router<App> {
             "/api/bot-groups/{id}",
             axum::routing::delete(bot_config::delete_group),
         )
+        .route(
+            "/api/bots/{id}/resource-options",
+            get(crate::bot_resources::options),
+        )
         .route("/api/bots/{id}/chat", get(bot_workbench::chat_route))
         .route(
             "/api/bots/{id}/development-readiness",

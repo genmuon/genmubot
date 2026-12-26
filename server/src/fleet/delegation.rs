@@ -250,6 +250,7 @@ pub fn continue_in(c: &Connection, previous: &str, message: &str) -> rusqlite::R
         [message],
         |r| r.get(0),
     )?;
+    crate::bot_resources::continue_in(c, previous, &task)?;
     inherit_author(c, previous, &task)?;
     super::relay::continue_in(c, previous, &task)
 }

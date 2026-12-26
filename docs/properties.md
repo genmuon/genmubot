@@ -11,6 +11,9 @@ Run Rust tests by name with `cargo test --manifest-path <crate>/Cargo.toml <name
 
 | Source | Invariant | How it holds | Test |
 |---|---|---|---|
+| Bot resources | A queued task, its retries and delegated work use only the intersection of original and current targets on the call chain. | Exhaustive | `queued_resource_limits_are_captured_before_a_bot_changes_targets`, `resource_limits_only_narrow_across_queued_turns_retries_and_delegation` |
+| Reporting | Only the chosen customer and login pair can produce report rows. Missing data never becomes zero spend. | Counterexample | `scoped_google_ads_reports_use_the_selected_client_and_only_verified_metrics` |
+| Bot settings | Only an administrator on a supporting shared workbench can select targets. A failed save leaves other sources untouched. | Counterexample | `resource_choices_stay_with_the_bot_source_and_revision` |
 | Composer | Opening send options on the first frame keeps the draft intact. A shortcut leaves its label enough space. | Counterexample | `send_options_cannot_send_while_the_draft_controls_appear`, `a_shortcut_does_not_take_space_from_the_command` |
 | Workbench | Three updates sent mid-turn survive lost responses, replay and restart once each, in order, under simultaneous Bot traffic. | Counterexample | `scripts/test-workbench-load.py` |
 | Bot packages | Copy only portable definitions. Reports, one-offs, watches, private memory and grants stay local. A failed install must leave neither a Bot nor a workspace. | Counterexample | `portable_copy_excludes_private_recipes_and_commits_as_one_bot` |

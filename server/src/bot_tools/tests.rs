@@ -2655,3 +2655,112 @@ async fn direct_plan_mode_blocks_mutating_tools_while_keeping_read_and_planning_
         );
     }
 }
+
+#[test]
+fn queued_resource_limits_are_captured_before_a_bot_changes_targets() {
+    let (a, _) = fixture(Access::Workspace, None);
+    let c = a.db();
+    c.execute_batch(
+        "INSERT INTO bot_resource_limits(bot_id,source,targets_json,revision)
+         VALUES('b','company','[]',1);
+         INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('queued','b','','queued','q');
+         UPDATE bot_resource_limits SET targets_json='[{\"path\":\"Reports\",\"identity\":\"123\"}]',revision=2;
+         INSERT INTO task_access(task_id,access,computer_use) VALUES('queued','workspace',0);
+         INSERT OR REPLACE INTO task_access(task_id,access,computer_use) VALUES('queued','full',0);",
+    ).unwrap();
+    let initial: String = c.query_row(
+        "SELECT targets_json FROM task_resource_limits WHERE task_id='queued' AND source='company'",
+        [], |r|r.get(0)
+    ).unwrap();
+    assert_eq!(initial, "[]");
+}
+
+#[tokio::test]
+async fn resource_limits_only_narrow_across_queued_turns_retries_and_delegation() {
+    use crate::bot_resources::{allowed, Target, ADS};
+    let (a, run) = fixture(Access::Workspace, None);
+    {
+        let c = a.db();
+        let initial = Target::Account {
+            customer_id: "1000000001".into(),
+            login_customer_id: None,
+        };
+        let other = Target::Account {
+            customer_id: "1000000002".into(),
+            login_customer_id: None,
+        };
+        let picked = |mask: u8| {
+            [initial.clone(), other.clone()]
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, t)| (mask & (1 << i) != 0).then_some(t))
+                .collect::<Vec<_>>()
+        };
+        let set = |bot: &str, mask: u8| {
+            c.execute(
+                "INSERT OR REPLACE INTO bot_resource_limits VALUES(?1,?2,?3,1)",
+                params![bot, ADS, json!(picked(mask)).to_string()],
+            )
+            .unwrap();
+        };
+        let task = |bot: &str, id: &str| {
+            c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,?2,'','queued',?1)",[id,bot]).unwrap();
+        };
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('p','parent','codex','/')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(allowed(&c, "t", ADS).unwrap(), None);
+        set("b", 3);
+        assert_eq!(allowed(&c, "t", ADS).unwrap(), Some(vec![]));
+        for parent in 0..4 {
+            for start in 0..4 {
+                let root = format!("root-{parent}-{start}");
+                let child = format!("child-{parent}-{start}");
+                set("p", parent);
+                set("b", start);
+                task("p", &root);
+                task("b", &child);
+                c.execute(
+                "INSERT INTO delegations(task_id,parent_task,from_bot,hops) VALUES(?1,?2,'p',1)",
+                [&child, &root],
+            )
+            .unwrap();
+                for current in 0..4 {
+                    for upstream in 0..4 {
+                        set("b", current);
+                        set("p", upstream);
+                        let expected = picked(parent & start & current & upstream);
+                        assert_eq!(allowed(&c, &child, ADS).unwrap(), Some(expected.clone()));
+                        let retry = format!("retry-{parent}-{start}-{current}-{upstream}");
+                        task("b", &retry);
+                        crate::bot_resources::continue_in(&c, &child, &retry).unwrap();
+                        assert_eq!(allowed(&c, &retry, ADS).unwrap(), Some(expected));
+                    }
+                }
+            }
+        }
+        c.execute(
+            "UPDATE bot_resource_limits SET targets_json='bad' WHERE bot_id='b'",
+            [],
+        )
+        .unwrap();
+        assert!(allowed(&c, "t", ADS).is_err());
+    }
+    assert!(run("google_ads_report".into(), json!({})).await.is_err());
+    for args in [
+        json!({"connector":ADS,"method":"GET","path":"/customers:listAccessibleCustomers"}),
+        json!({"connector":ADS,"method":"GET","path":"/customers:listAccessibleCustomers","save_to":"report.json"}),
+        json!({"connector":ADS,"method":"POST","path":"/customers/1000000001/campaigns:mutate","body":{}}),
+    ] {
+        assert!(run("connector_request".into(), args).await.is_err());
+    }
+    assert_eq!(
+        a.db()
+            .query_row("SELECT count(*) FROM connector_actions", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}

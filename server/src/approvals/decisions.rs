@@ -465,6 +465,24 @@ pub async fn submit_company_space(
     task: &str,
     request: &ConnectorRequest,
 ) -> Result<Value, ApiError> {
+    // Don't offer a member an approval for a folder they cannot edit. The decision and
+    // the entry both recheck the saved request in case membership or the selection changes.
+    use crate::bot_resources::{allowed, write_targets, COMPANY, UNAVAILABLE};
+    let targets = allowed(&a.read_db(), task, COMPANY)?;
+    if let Some(targets) = targets {
+        let folders: Vec<_> = write_targets(request, &targets)
+            .map_err(bad)?
+            .into_iter()
+            .cloned()
+            .collect();
+        let (a, bot, task) = (a.clone(), bot.to_owned(), task.to_owned());
+        tokio::task::spawn_blocking(move || {
+            a.space_ext.check_resource_write(&a, &bot, &task, &folders)
+        })
+        .await
+        .map_err(|_| bad(UNAVAILABLE))?
+        .map_err(bad)?;
+    }
     let mut result = match record(a, bot, task, request, || Ok(()))? {
         Recorded::Waiting(reply) => return Ok(reply),
         Recorded::Finished { result, .. } => result,
@@ -581,6 +599,7 @@ fn record(
                 })));
             }
         }
+        crate::bot_resources::write_allowed(a, &tx, task, request).map_err(bad)?;
         let automatic = waived(a, &tx, task, request)?;
         let action = create_record(a, &tx, bot, task, request, &[], !automatic)?;
         if automatic && !begin(&tx, &action, action["payload_hash"].as_str().unwrap(), true)? {
@@ -882,6 +901,7 @@ fn revise(
     let task = action["task_id"].as_str().unwrap().to_owned();
     let bot = action["bot_id"].as_str().unwrap().to_owned();
     connector_open(a, &tx, &task, &request.connector).map_err(bad)?;
+    crate::bot_resources::write_allowed(a, &tx, &task, &request).map_err(bad)?;
     bot_tools::repos_open(&tx, &task, &request).map_err(bad)?;
     if request.connector == mail::CONNECTOR {
         mail::gate(a, &tx, &a.connectors.store, &bot, &request).map_err(bad)?;
@@ -1096,6 +1116,7 @@ fn connector_write(
     task: &str,
     request: &ConnectorRequest,
 ) -> Result<(), String> {
+    crate::bot_resources::write_allowed(a, c, task, request)?;
     if a.tool_provider.connector_id() == Some(request.connector.as_str())
         || request.connector == a.space_ext.approval_connector()
         || matches!(

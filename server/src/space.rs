@@ -13,6 +13,36 @@ pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T
 
 /// Pluggable extension for company-scoped space operations (e.g. entry socket proxy in enterprise).
 pub trait SpaceExtension: Send + Sync {
+    fn resource_folders(
+        &self,
+        _a: &crate::App,
+        _scope: &str,
+    ) -> Result<Vec<crate::bot_resources::Choice>, String> {
+        Err(crate::bot_resources::UNAVAILABLE.into())
+    }
+    fn resource_reader(&self, _a: &crate::App, _bot: &str, _task: &str) -> Result<(), String> {
+        Err(crate::bot_resources::PRIVATE.into())
+    }
+    fn check_resource_write(
+        &self,
+        _a: &crate::App,
+        _bot: &str,
+        _task: &str,
+        _folders: &[crate::bot_resources::Target],
+    ) -> Result<(), String> {
+        Err(crate::bot_resources::UNAVAILABLE.into())
+    }
+    fn read_resource<'a>(
+        &'a self,
+        _a: &'a crate::App,
+        _bot: &'a str,
+        _task: &'a str,
+        _scope: &'a str,
+        _name: &'a str,
+        _args: &'a Value,
+    ) -> BoxFuture<'a, Result<Value, String>> {
+        Box::pin(async { Err(crate::bot_resources::UNAVAILABLE.into()) })
+    }
     fn approval_connector(&self) -> &'static str {
         "company-space"
     }
@@ -85,7 +115,7 @@ const TABLE_LIMIT: usize = 8 * 1024 * 1024;
 pub const LIVE_LIMIT: usize = TABLE_LIMIT * 3 + 1024;
 pub const UPLOAD_LIMIT: usize = crate::attachments::FILE_LIMIT;
 /// Read whole into memory to send, so bigger ones are refused.
-const SEND_LIMIT: u64 = 200 * 1024 * 1024;
+pub const SEND_LIMIT: u64 = 200 * 1024 * 1024;
 const DEPTH: usize = 32;
 pub const BATCH_LIMIT: usize = 50;
 

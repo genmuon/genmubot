@@ -115,6 +115,7 @@ pub(crate) fn allowed_in_direct_plan(provider: &dyn ToolProvider, name: &str) ->
         || matches!(
             name,
             "ask_user"
+                | "google_ads_report"
                 | "task_plan"
                 | "bot_list"
                 | cat::MANUAL_TOOL
@@ -343,6 +344,15 @@ fn connector_directory(
     let c = a.db.lock().unwrap();
     let allowed = connectors_for_task(a, &c, task, starting)?;
     let mut entries = a.connectors.for_bot(a, allowed.as_deref());
+    let restricted = if entries
+        .iter()
+        .any(|entry| entry["id"] == crate::bot_resources::ADS)
+    {
+        crate::bot_resources::allowed(&c, task, crate::bot_resources::ADS)
+            .map_err(|_| crate::bot_resources::UNAVAILABLE)?
+    } else {
+        None
+    };
     // The accounts route and discovery apply identical per-mailbox grants.
     entries.retain(|entry| {
         entry["id"] != crate::mail::CONNECTOR
@@ -351,6 +361,16 @@ fn connector_directory(
                 .is_empty()
     });
     drop(c);
+    if let Some(targets) = restricted {
+        let available = !targets.is_empty() && a.space_ext.resource_reader(a, bot, task).is_ok();
+        entries.retain_mut(|entry| {
+            if entry["id"] != crate::bot_resources::ADS {
+                return true;
+            }
+            entry["how_to_call"] = "仅使用 google_ads_report 查询已选账户的报表。".into();
+            available
+        });
+    }
     if a.hooks.policy().shared(a)
         && entries
             .iter()
@@ -610,6 +630,7 @@ pub fn executor(
         .iter()
         .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
         .chain([
+            "google_ads_report".to_owned(),
             cat::MANUAL_TOOL.to_owned(),
             report::TOOL.to_owned(),
             pictures::TOOL.to_owned(),
@@ -728,7 +749,71 @@ impl Scope {
             .ok_or_else(|| "这个工作台不能使用公司空间".to_owned())
     }
 
+    async fn resource(&self, scope: &str, name: &str, args: &Value) -> Result<Value, String> {
+        if !self.app.hooks.policy().shared(&self.app)
+            || !matches!(name, "space_list" | "space_search" | "space_read")
+        {
+            return Err(crate::bot_resources::PRIVATE.into());
+        }
+        let mut answer = self
+            .app
+            .space_ext
+            .read_resource(&self.app, &self.bot, &self.task, scope, name, args)
+            .await?;
+        if name == "space_read" && scope == "company" {
+            if let (Some(path), Some(text)) = (args["path"].as_str(), answer["text"].as_str()) {
+                self.read.lock().unwrap().insert(
+                    format!("company/{}", path.trim_matches('/')),
+                    text.to_owned(),
+                );
+            }
+        }
+        answer["scope"] = scope.into();
+        Ok(answer)
+    }
+
+    async fn google_ads_report(&self, args: Value) -> Result<Value, String> {
+        use crate::bot_resources::{allowed, ADS, PRIVATE, UNAVAILABLE};
+        let check = || {
+            if !self.app.hooks.policy().shared(&self.app) {
+                return Err(PRIVATE.to_owned());
+            }
+            self.check(ADS)?;
+            self.app
+                .space_ext
+                .resource_reader(&self.app, &self.bot, &self.task)?;
+            allowed(&self.app.db(), &self.task, ADS)
+                .map_err(|_| UNAVAILABLE)?
+                .filter(|targets| !targets.is_empty())
+                .ok_or_else(|| UNAVAILABLE.to_owned())
+        };
+        let targets = check()?;
+        let reply =
+            crate::connectors::google_ads::report(&self.app, &self.app.connectors, &targets, args)
+                .await?;
+        if check()? != targets {
+            return Err(UNAVAILABLE.into());
+        }
+        Ok(reply)
+    }
+
     async fn company(&self, name: &str, arguments: &Value) -> Result<Value, String> {
+        let limited = || -> Result<bool, String> {
+            Ok(self.app.hooks.policy().shared(&self.app)
+                && crate::bot_resources::allowed(&self.app.read_db(), &self.task, "company")
+                    .map_err(|_| crate::bot_resources::UNAVAILABLE)?
+                    .is_some())
+        };
+        if matches!(name, "space_list" | "space_search" | "space_read") && limited()? {
+            return self.resource("company", name, arguments).await;
+        }
+        // A first selection can be saved while a legacy socket read is in flight.
+        let check_read = || -> Result<(), String> {
+            if limited()? {
+                return Err(crate::bot_resources::UNAVAILABLE.into());
+            }
+            Ok(())
+        };
         let space_ext = &self.app.space_ext;
         let socket = self.company_space_socket()?;
         let socket = socket.as_path();
@@ -739,6 +824,7 @@ impl Scope {
                 let answer = space_ext
                     .ask_at(socket, "GET", &space_ext.at("/space", "path", path), None)
                     .await?;
+                check_read()?;
                 return Ok(json!({"items": space_ext.items(answer, &["name", "kind"])}));
             }
             "space_search" => {
@@ -751,6 +837,7 @@ impl Scope {
                         None,
                     )
                     .await?;
+                check_read()?;
                 return Ok(json!({"items": space_ext.items(answer, &["kind", "snippet"])}));
             }
             "space_read" => {
@@ -762,6 +849,7 @@ impl Scope {
                         None,
                     )
                     .await?;
+                check_read()?;
                 if let Some(text) = read["text"].as_str() {
                     self.read.lock().unwrap().insert(key, text.to_owned());
                 }
@@ -871,6 +959,13 @@ impl Scope {
             parts.pop();
         }
         let mut notes = Vec::new();
+        if company
+            && crate::bot_resources::allowed(&self.app.db(), &self.task, "company")
+                .ok()
+                .is_none_or(|l| l.is_some())
+        {
+            return Vec::new();
+        }
         let socket = company.then(|| self.company_space_socket().ok()).flatten();
         let top = if crate::space::tools::outputs(path) {
             3
@@ -926,7 +1021,10 @@ impl Scope {
     }
 
     fn other_outputs_owners(&self, name: &str, arguments: &Value) -> Vec<String> {
-        if !space_tool(name) || name == "space_search" || arguments["scope"] == "company" {
+        if !space_tool(name)
+            || name == "space_search"
+            || matches!(arguments["scope"].as_str(), Some("company" | "files"))
+        {
             return Vec::new();
         }
         let mut owners = Vec::new();
@@ -1095,14 +1193,15 @@ impl Scope {
             && arguments["method"] == "POST")
             .then(|| arguments["path"].as_str().map(str::to_owned))
             .flatten();
-        let notes = (space_tool(name) && name != "space_search").then(|| {
-            let path = arguments["path"]
-                .as_str()
-                .unwrap_or("")
-                .trim_matches('/')
-                .to_owned();
-            (path, arguments["scope"] == "company")
-        });
+        let notes = (space_tool(name) && name != "space_search" && arguments["scope"] != "files")
+            .then(|| {
+                let path = arguments["path"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim_matches('/')
+                    .to_owned();
+                (path, arguments["scope"] == "company")
+            });
         let (result, denied) = match authorized {
             Ok(()) => {
                 let precheck = if matches!(name, "space_list" | "space_read") {
@@ -1224,6 +1323,17 @@ impl Scope {
                         .into(),
                 );
             }
+            if self.app.hooks.policy().shared(&self.app)
+                && crate::bot_resources::shares_data(name)
+                && crate::bot_resources::private_data(&c, &self.task).unwrap_or(true)
+                && self
+                    .app
+                    .space_ext
+                    .writable_turn(&c, &self.bot, &self.task)
+                    .unwrap_or(true)
+            {
+                return Err("受限资料只能留在本次私密对话中。".into());
+            }
             if widget_tool(name) && !widgets_for_task(&c, &self.task) {
                 return Err(islands::WIDGETS_DISABLED.into());
             }
@@ -1315,6 +1425,7 @@ impl Scope {
                 .as_str()
                 .ok_or("Give the connector id")?;
             self.check(id)?;
+            crate::bot_resources::generic(&self.app.db(), &self.task, id)?;
             let read_only = plan_mode
                 || self.app.hooks.policy().capped(&self.app, self.access) == Access::ReadOnly;
             if read_only && matches!(name, "connector_request" | "connector_call") {
@@ -1380,6 +1491,9 @@ impl Scope {
                 .as_object_mut()
                 .and_then(|object| object.remove("scope"))
             {
+                Some(scope) if scope == "files" => {
+                    return self.resource("files", name, &arguments).await
+                }
                 Some(scope) if scope == "company" => return self.company(name, &arguments).await,
                 Some(scope) if scope != "personal" => {
                     return Err("资料空间 scope 必须是 personal 或 company".into());
@@ -1388,6 +1502,7 @@ impl Scope {
             }
         }
         match name {
+            "google_ads_report" => self.google_ads_report(arguments).await,
             "ask_user" => {
                 // A malformed prefilled value must not appear in a deserialization error.
                 let AskUser { mut questions } =
@@ -2362,6 +2477,7 @@ impl Scope {
         if fleet::stopped(&c, &self.task).map_err(|_| "Could not check task access")? {
             return Err("This task is no longer running".into());
         }
+        crate::bot_resources::generic(&c, &self.task, &request.connector)?;
         repos_open(&c, &self.task, request)
     }
 
@@ -2376,8 +2492,10 @@ impl Scope {
             return Err("save_to 只能用在读请求上：写操作要等用户批准，不能顺带存文件".into());
         }
         self.check(&request.connector)?;
+        self.check_save_access(&request)?;
         let (status, content_type, bytes) =
             self.app.connectors.download(&self.app, &request).await?;
+        self.check_save_access(&request)?;
         if !(200..300).contains(&status) {
             let cut = bytes.len().min(500);
             return Err(format!(
@@ -2399,12 +2517,27 @@ impl Scope {
         self.request_with_files(request, &[]).await
     }
 
+    async fn send_connector(&self, request: &ConnectorRequest) -> Result<Value, String> {
+        let check = || -> Result<(), String> {
+            if request.connector == crate::bot_resources::ADS {
+                self.check(&request.connector)?;
+                crate::bot_resources::generic(&self.app.read_db(), &self.task, &request.connector)?;
+            }
+            Ok(())
+        };
+        check()?;
+        let result = self.app.connectors.request(&self.app, request).await?;
+        check()?;
+        Ok(result)
+    }
+
     async fn request_with_files(
         &self,
         request: ConnectorRequest,
         attached: &[approvals::AttachedFile],
     ) -> Result<Value, String> {
         self.check(&request.connector)?;
+        crate::bot_resources::generic(&self.app.db(), &self.task, &request.connector)?;
         repos_open(&self.app.db.lock().unwrap(), &self.task, &request)?;
         if request.connector == crate::mail::CONNECTOR {
             let c = self.app.db.lock().unwrap();
@@ -2420,13 +2553,13 @@ impl Scope {
         }
         let is_read = self.app.connectors.is_read(&self.app, &request).await?;
         self.check(&request.connector)?;
+        crate::bot_resources::generic(&self.app.db(), &self.task, &request.connector)?;
         if is_read {
-            let result = if request.connector == crate::mail::CONNECTOR {
-                crate::mail::request_for_bot(&self.app, &self.bot, &request).await?
+            return if request.connector == crate::mail::CONNECTOR {
+                crate::mail::request_for_bot(&self.app, &self.bot, &request).await
             } else {
-                self.app.connectors.request(&self.app, &request).await?
+                self.send_connector(&request).await
             };
-            return Ok(result);
         }
         // The workbench may have become read-only since the run started.
         if self.app.hooks.policy().capped(&self.app, self.access) == Access::ReadOnly {
@@ -2458,7 +2591,7 @@ impl Scope {
             return if request.connector == crate::mail::CONNECTOR {
                 crate::mail::request_for_bot(&self.app, &self.bot, &request).await
             } else {
-                self.app.connectors.request(&self.app, &request).await
+                self.send_connector(&request).await
             };
         }
         // A standing grant still follows the current operation's approval mode.
@@ -2473,7 +2606,7 @@ impl Scope {
                     && approvals::granted(&self.app.db(), &self.task, &request, &mark)
                         .map_err(|_| "Could not check the standing approvals")?
                 {
-                    return self.app.connectors.request(&self.app, &request).await;
+                    return self.send_connector(&request).await;
                 }
             }
         }

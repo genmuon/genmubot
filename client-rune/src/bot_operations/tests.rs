@@ -507,6 +507,52 @@ mod transport {
     }
 
     #[test]
+    fn resource_edits_use_the_same_bot_patch_and_read_back_only_their_own_source() {
+        let options = "/bots/bot/resource-options?source=company";
+        let target = json!({"path":"Reports","identity":"example"});
+        let bot = json!({"id":"bot","resource_limits_supported":true});
+        let saved = json!({"source":"company","revision":5,"targets":[target]});
+        let fixture = Fixture::new(vec![
+            Step::read(
+                options,
+                json!({"source":"company","revision":4,"targets":[]}),
+            ),
+            Step::read("/bots/bot", json!({"bot":bot})),
+            Step::write(
+                "PATCH",
+                "/bots/bot",
+                Some(json!({"resource_limit":{
+                    "source":"company","base_revision":4,"targets":[target]
+                }})),
+                bot,
+            ),
+            Step::read(options, saved.clone()),
+        ]);
+        let read = execute(
+            &fixture.api,
+            &BotAction::ReadResourceOptions {
+                bot: "bot".into(),
+                source: "company",
+            },
+        )
+        .unwrap();
+        assert_eq!(read.value["revision"], 4);
+        let update = execute(
+            &fixture.api,
+            &BotAction::SetResourceLimit {
+                bot: "bot".into(),
+                source: "company",
+                revision: 4,
+                targets: vec![target],
+            },
+        )
+        .unwrap();
+        assert_eq!(update.resource.path(), options);
+        assert_eq!(update.readback.unwrap().unwrap(), saved);
+        assert_eq!(fixture.finish(), 1);
+    }
+
+    #[test]
     fn metadata_uses_fixed_methods_and_explicit_null_values() {
         let actions = [
             (

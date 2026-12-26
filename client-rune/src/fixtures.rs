@@ -800,9 +800,15 @@ pub fn chat_side(s: &mut State, tab: view::bot_details::Tab) {
             entry["connectors"] = json!(["github"]);
             entry["approval_by_operation"] =
                 json!({"files":"auto","connectors":"ask","ssh":"ask","github":"auto"});
-            if scope == "team" {
-                entry["team"] =
-                    json!({"role":"admin","department":"design","department_name":"Studio"});
+            if matches!(scope.as_str(), "team" | "resources") {
+                let apps = if scope == "resources" {
+                    entry["resource_limits_supported"] = true.into();
+                    entry["connectors"] = json!(["google_ads"]);
+                    json!([{"id":"google_ads","name":"Google Ads","status":"connected"}])
+                } else {
+                    apps
+                };
+                entry["team"] = json!({"role":"admin","department":"design","department_name":"Studio","private":scope=="resources"});
                 s.boot["team"] = json!({"user":"owner","admin":true});
                 s.put(
                     format!("/computers?bot={bot}"),
@@ -835,6 +841,35 @@ pub fn chat_side(s: &mut State, tab: view::bot_details::Tab) {
     s.chat_side = true;
     view::bot_details::open(s, &bot, 1180.0);
     view::bot_details::select_tab(s, tab);
+    if tab == view::bot_details::Tab::Access
+        && std::env::var("GENMUBOT_SCENE_ACCESS").as_deref() == Ok("resources")
+    {
+        let asset = json!({"path":"Campaign media","identity":"example"});
+        let report = json!({"path":"Reports","identity":"report"});
+        let client = json!({"customer_id":"1000000001","login_customer_id":"2000000002"});
+        for (source, target, other) in [
+            (
+                "files",
+                asset,
+                json!({"path":"Studio production originals and archives","identity":"second"}),
+            ),
+            (
+                "company",
+                report,
+                json!({"path":"Notes","identity":"third"}),
+            ),
+            ("google_ads", client, json!({"customer_id":"3000000003"})),
+        ] {
+            s.put(
+                format!("/bots/{bot}/resource-options?source={source}"),
+                json!({"source":source,"revision":2,"available":true,"targets":[target],
+                "options":[{"name":"Studio","target":target},{"name":"West","target":other}]}),
+            );
+        }
+        s.bot_details
+            .resources_open
+            .extend(["folders", "files", "google_ads"]);
+    }
     s.bot_details.renaming = std::env::var_os("GENMUBOT_SCENE_RENAMING").is_some();
     // A Bot that is not the Main Bot: the switch off and Delete this Bot at the foot.
     if std::env::var_os("GENMUBOT_SCENE_NOT_MAIN").is_some()
