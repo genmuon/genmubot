@@ -1217,17 +1217,28 @@ pub trait EnrichmentHooks: Send + Sync {
 
 #[allow(clippy::too_many_arguments)]
 pub trait PolicyHooks: Send + Sync {
-    fn company_model_applies(&self, _a: &App, _c: &Connection, _bot: &Value) -> bool {
-        false
+    fn company_model_applies(&self, a: &App, c: &Connection, bot: &Value) -> bool {
+        // A device assignment can change a shared Bot's catalogue. Other
+        // workbenches don't need to query assignments for this decision.
+        let chosen = if self.shared(a) {
+            bot["id"]
+                .as_str()
+                .and_then(|id| a.hooks.execution().chosen(a, c, id))
+        } else {
+            None
+        };
+        self.company_model_applies_with_chosen(a, bot, chosen.as_deref())
     }
 
     fn company_model_applies_with_chosen(
         &self,
-        _a: &App,
-        _bot: &Value,
-        _chosen_computer: Option<&str>,
+        a: &App,
+        bot: &Value,
+        chosen_computer: Option<&str>,
     ) -> bool {
-        false
+        bot["provider"] != crate::rooms::PROVIDER
+            && providers::ModelSource::for_device(a, chosen_computer.is_some())
+                == providers::ModelSource::Company
     }
 
     fn resolve_company_model(

@@ -4,17 +4,14 @@
 import json
 import runpy
 import shlex
-import socket
-import subprocess
 import sys
 import tempfile
 import threading
-import time
-import urllib.error
-import urllib.request
 import uuid
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+
+from workbench_fixture import wait_for, workbench
 
 runtime = runpy.run_path(str(Path(__file__).with_name("eval-runtime.py")))
 
@@ -71,9 +68,10 @@ class Provider(runtime["Fixture"]):
             if not self.server.release.wait(10):
                 return
             status = self.server.refusal
-            code = {400: "invalid_model", 429: "insufficient_quota", 503: "upstream_error"}[status]
+            code = {400: "invalid_model", 401: "invalid_api_key", 403: "permission_denied",
+                    404: "model_not_found", 429: "insufficient_quota", 503: "upstream_error"}[status]
             try:
-                return self.reply({"error": {"code": code, "message": code}}, status)
+                return self.reply({"error": {"code": code, "message": "Unavailable" if status in (400, 404) else code}}, status)
             except (BrokenPipeError, ConnectionResetError):
                 return  # Stopped while waiting for this response.
         protocol = "anthropic" if self.path.endswith("/messages") else (
@@ -83,43 +81,9 @@ class Provider(runtime["Fixture"]):
         self.reply("".join("data: " + (f if isinstance(f, str) else json.dumps(f)) + "\n\n" for f in frames))
 
 
-def wait_for(check, label):
-    deadline = time.monotonic() + 20
-    while time.monotonic() < deadline:
-        value = check()
-        if value:
-            return value
-        time.sleep(0.1)
-    raise AssertionError(f"Timeout waiting for {label}")
-
-
-def exercise(binary, work, upstream):
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    origin = f"http://127.0.0.1:{port}"
-    headers = {"Content-Type": "application/json", "Origin": origin}
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    tools = work / "bin"
-    tools.mkdir()
-    env = dict(HOME=str(work), GENMUBOT_PORT=str(port), TMPDIR=str(work), PATH=f"{tools}:/usr/bin:/bin",
-               LANG="en_US.UTF-8", SHELL="/bin/sh", NO_PROXY="127.0.0.1,localhost",
-               HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1")
-    server = subprocess.Popen([binary], cwd=work, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def exercise(api, work, upstream):
     calls = upstream.calls
-
-    def api(path, data=None, method=None):
-        payload = None if data is None else json.dumps(data).encode()
-        request = urllib.request.Request(f"{origin}/api/{path}", payload, method=method, headers=headers)
-        with opener.open(request, timeout=10) as response:
-            return json.load(response)
-
-    def bootstrap():
-        assert server.poll() is None, "fixture server exited"
-        try:
-            return api("bootstrap")
-        except urllib.error.URLError:
-            return None
+    tools = work / "bin"
 
     def vendor(name, engine, path):
         address = f"http://127.0.0.1:{upstream.server_port}/{name}{path}"
@@ -157,10 +121,15 @@ def exercise(binary, work, upstream):
         events = wait_for(terminal, prompt)
         print(prompt, events[-1]["kind"], [path for path, _ in calls], flush=True)
         assert events[-1]["kind"] == expected, prompt
+        if expected == "failed" and refusal:
+            expected_code = {400: "model_unavailable", 401: "api_key_refused",
+                             403: "model_unavailable", 404: "model_unavailable", 503: "upstream"}
+            assert events[-1]["data"].get("failure_code") == expected_code[refusal], events[-1]["data"]
+        elif expected != "failed":
+            assert "failure_code" not in events[-1]["data"]
         return [e["data"]["vendor"] for e in events if e["kind"] == "fallback"]
 
     try:
-        headers["x-csrf-token"] = wait_for(bootstrap, "server")["csrf_token"]
         first = vendor("primary", "codex", "/v1/chat/completions")
         second = vendor("backup", "claude", "/v1/messages")
 
@@ -184,7 +153,10 @@ def exercise(binary, work, upstream):
         assert "Outage" in json.dumps(calls[0][1])
         assert turn(key, "Quota", 429) == [second]
         assert len(calls) == 2
-        assert not turn(key, "Invalid model", 400, expected="failed")
+        for refusal in (403, 400, 404, 401):
+            assert not turn(key, "Denied " + str(refusal), refusal, expected="failed")
+            assert len(calls) == 1
+        assert not turn(key, "Recovered after denial")
         assert len(calls) == 1
         assert not turn(key, "Stopped", 503, lambda path: api(path + "/stop", {}), "stopped")
         assert len(calls) == 1
@@ -357,12 +329,6 @@ esac
         assert agy_ready()
     finally:
         upstream.release.set()
-        server.terminate()
-        try:
-            server.wait(5)
-        except subprocess.TimeoutExpired:
-            server.kill()
-            server.wait()
 
 
 FAKE_CLI = r"""#!/bin/sh
@@ -389,6 +355,7 @@ if __name__ == "__main__":
         service.release.set()
         threading.Thread(target=service.serve_forever, daemon=True).start()
         try:
-            exercise(Path(sys.argv[1]).resolve(strict=True), Path(tmp).resolve(), service)
+            with workbench(Path(sys.argv[1]).resolve(strict=True), Path(tmp).resolve()) as (api, _):
+                exercise(api, Path(tmp).resolve(), service)
         finally:
             service.shutdown()

@@ -84,9 +84,17 @@ pub(crate) fn face(k: &Kit, inner: El, size: f32, done: usize, total: usize) -> 
     use std::f32::consts::{FRAC_PI_2, TAU};
     let half = size / 2.0;
     let r = half - 1.0;
+    // The ring's two ends stop on the first and the last step done; where the newest step
+    // meets the ones before it, the caps overlap and nothing is trimmed.
+    let (first, last) = super::parts::capped_arc(
+        -FRAC_PI_2,
+        TAU * done as f32 / total as f32 - FRAC_PI_2,
+        2.0,
+        r,
+    );
     let arc = |from: usize, to: usize| {
         let angle = |i: usize| TAU * i as f32 / total as f32 - FRAC_PI_2;
-        let (start, end) = (angle(from), angle(to));
+        let (start, end) = (angle(from).max(first), angle(to).min(last).max(first));
         let n = (r * (end - start) / 2.0).ceil().max(2.0) as usize;
         let points = (0..=n)
             .map(|i| {

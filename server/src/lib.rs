@@ -78,6 +78,8 @@ pub mod task_context;
 pub mod time_util;
 pub mod tool_proxy;
 mod turn_engine;
+#[path = "../../shared/turn_failure.rs"]
+mod turn_failure;
 pub mod upgrade;
 pub mod usage;
 pub mod vault;
@@ -603,7 +605,11 @@ pub fn event(c: &Connection, id: &str, kind: &str, data: Value) -> rusqlite::Res
     bot_workbench::record(c, id, event_id)
 }
 /// Save an event without indexing it as a chat entry.
-pub fn store_event(c: &Connection, id: &str, kind: &str, data: Value) -> rusqlite::Result<i64> {
+pub fn store_event(c: &Connection, id: &str, kind: &str, mut data: Value) -> rusqlite::Result<i64> {
+    // Preflight failures can end a turn before the worker starts.
+    if kind == "failed" && data.is_object() && data.get("failure_code").is_none() {
+        data["failure_code"] = json!(turn_failure::TurnFailure::saved(&data));
+    }
     insert_event(c, id, kind, &data)
 }
 pub(crate) fn insert_event(

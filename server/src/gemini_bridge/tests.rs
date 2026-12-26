@@ -1015,6 +1015,15 @@ proptest! {
 }
 
 #[test]
+fn error_types_are_not_hidden_by_numeric_status_codes() {
+    let body = json!({"error":{"code":404,"type":"model_not_found","message":"Unavailable"}});
+    assert_eq!(
+        extract_api_error_message(&body.to_string(), &[]),
+        "model_not_found"
+    );
+}
+
+#[test]
 fn gemini_key_rejections_use_structured_details_in_http_and_stream_errors() {
     let chunk = json!({"error":{"code":400,"message":"private detail",
         "details":[{}, {"reason":"API_KEY_INVALID"}]}});

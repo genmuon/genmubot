@@ -1614,6 +1614,13 @@ pub(super) fn composer(
                 crate::hooks::default_hooks().mobile().dictate(_s, _tx);
             }),
         );
+    // The options key appears beside Send on the first keystroke. If this
+    // row slides in, its new hit target briefly sits on top of Send.
+    let actions = if s.running {
+        actions.instant_changes()
+    } else {
+        actions
+    };
     let (queue_send, primary, stopping) =
         composer_send_controls(s, k, narrow, key, (active, draft, options));
     // An empty one-line box has nothing to send, but a run to stop; a word there does.

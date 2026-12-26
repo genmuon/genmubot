@@ -30,12 +30,7 @@ pub(super) fn scope_ask_cat(allowed: bool) -> AskCatGuard {
 // Errors may be fresh server text or an already localized ending in a saved turn.
 // Keep retries on the existing, explicitly retryable turn or the reconnect bar.
 fn mentions(message: &str, causes: &[&str]) -> bool {
-    let matches = |pattern: &str| match pattern.split_once("{0}") {
-        Some((before, after)) => message
-            .split_once(before)
-            .is_some_and(|(_, rest)| rest.contains(after)),
-        None => message.contains(pattern),
-    };
+    let matches = |pattern: &str| crate::turn_failure::matches_notice(message, pattern);
     causes
         .iter()
         .any(|&key| matches(key) || matches(&genmubot_client_core::i18n::t_server(key)))
@@ -64,56 +59,23 @@ pub(super) fn connector_auth_error(message: &str) -> bool {
         )
 }
 
-const MODEL_ACCESS_DENIED: &str = "模型供应商拒绝了访问，请确认账号有权使用这个模型，或切换模型";
+use crate::turn_failure::{MODEL_ACCESS_DENIED, TurnFailure};
 
-fn provider_action(message: &str) -> Option<String> {
-    if message.contains("Cannot launch ")
-        || mentions(
-            message,
-            &[
-                "这个模型的程序还没装好",
-                "这个模型的程序还没装好，到设置的模型页安装",
-                "这个 CLI 还没有安装",
-                "请先安装这个 CLI",
-            ],
-        )
-    {
-        Some(tr("安装 CLI"))
-    } else if mentions(
-        message,
-        &[
-            "这个模型还没有登录，或登录已经失效",
-            "执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态",
-            "请在「模型供应商」里这台 Mac 的分页登录对应 CLI，然后重试。",
-            "无法确认这台 Mac 的 Codex 订阅登录。",
-        ],
-    ) {
-        Some(tr("检查 CLI 登录"))
-    } else if mentions(
-        message,
-        &[
-            "模型供应商拒绝了这次请求，可能是 API Key 失效，或不能用这个模型",
-            "模型供应商拒绝了这次请求，到设置的模型供应商页检查 API Key 和模型",
-            "该节点尚未配置这个供应商的 API Key",
-            "还没给 {0} 填 API Key，到设置的模型供应商页填上再发消息",
-            "这个 API Key 被拒绝了",
-            "公司的 API Key 无效",
-            "读不到公司的 API Key",
-        ],
-    ) {
-        Some(tr("检查 API Key"))
-    } else {
-        mentions(
-            message,
-            &[
-                MODEL_ACCESS_DENIED,
-                "请在「模型供应商」开启「用于团队」并至少开放一个模型",
-                "请先在设置中配置至少一个模型或 CLI",
-                "本机 Claude Code 版本过旧，不支持当前模型。请到「设置 › 模型供应商」升级 Claude Code，或在终端运行 claude update 后重试。",
-            ],
-        )
-        .then(|| tr("配置模型供应商"))
-    }
+fn failure_code(turn: Option<&Value>, message: &str) -> Option<TurnFailure> {
+    turn.and_then(TurnFailure::read)
+        .filter(|code| *code != TurnFailure::Other)
+        .or_else(|| TurnFailure::from_notice(message, mentions))
+}
+
+fn provider_action(code: Option<TurnFailure>) -> Option<String> {
+    use TurnFailure::*;
+    Some(match code? {
+        CliMissing => tr("安装 CLI"),
+        CliAuthExpired => tr("检查 CLI 登录"),
+        ApiKeyRefused => tr("检查 API Key"),
+        ModelUnavailable => tr("配置模型供应商"),
+        _ => return None,
+    })
 }
 
 fn manages_providers(s: &State) -> bool {
@@ -191,7 +153,7 @@ pub(super) fn provider_handoff(
     if !crate::model::chat_only(bot) && manages_providers(s) {
         return None;
     }
-    let action = provider_action(error)?;
+    let action = provider_action(failure_code(Some(turn), error))?;
     let node = turn["run"]["execution_node"]
         .as_str()
         .or_else(|| bot["computer"].as_str())
@@ -240,37 +202,13 @@ pub(super) fn recovery_button(
             },
         ));
     }
-    let setup = provider_action(message);
-    let permission = (turn.is_some_and(|m| m["execution_permission"] == true)
-        && setup.is_none()
-        && !mentions(message, &[CLAUDE_DENIED, NOT_ALLOWED]))
-        || mentions(
-            message,
-            &[
-                "文件权限超出当前团队 Bot 的可用范围，请查看权限上限",
-                "Grok Build 只能用「完全」文件权限运行，所以这次没有启动。",
-                "主人没让这个 Bot 用这个邮箱。要用的话，请主人到这个 Bot 的设置、权限和连接里打开",
-                "这个 bot 是只读权限，只能看应用窗口，不能操作。告诉用户需要做什么，由用户调高权限。",
-                "这个 bot 是只读权限，不能往工作目录存文件。",
-                "这个 Bot 未获授权使用 {0}，请在权限和连接中检查。",
-                "This bot has not been given that connector",
-                // The Bot's own daily cap is set on the same page.
-                "今天的用量到上限了，明天自动恢复，也可以在 Bot 设置里调高上限",
-            ],
-        );
-    if permission
-        || mentions(
-            message,
-            &[
-                "执行节点不在线。",
-                "没有这个执行节点",
-                "这台电脑已不在团队执行节点中",
-                "执行节点发生变化，请重新检查。",
-                "选的电脑不在线，这段运行没有开始。",
-                "没有找到这台电脑。请先在那台电脑上打开 Genmubot 并登录同一个账号。",
-            ],
-        )
-    {
+    let code = failure_code(turn, message);
+    let setup = provider_action(code);
+    let permission = code == Some(TurnFailure::PermissionDenied)
+        || (turn.is_some_and(|m| m["execution_permission"] == true)
+            && code.is_none()
+            && !mentions(message, &[CLAUDE_DENIED, NOT_ALLOWED]));
+    if permission || code == Some(TurnFailure::NodeOffline) {
         // Never switch away from a room or discard its draft to inspect a speaker.
         if s.selected.as_deref() != Some(id) {
             return None;
@@ -346,13 +284,15 @@ pub(super) fn recovery_button(
         ));
     }
     // A spent plan or balance: the usage page says when it resets, or another model runs now.
-    let limit = mentions(
-        message,
-        &[
-            crate::presentation::LIMIT_UNKNOWN,
-            crate::presentation::SPEND_LIMIT,
-        ],
-    ) && setup.is_none();
+    let limit = matches!(code, Some(TurnFailure::RateLimited | TurnFailure::Quota))
+        || (code.is_none()
+            && mentions(
+                message,
+                &[
+                    crate::presentation::LIMIT_UNKNOWN,
+                    crate::presentation::SPEND_LIMIT,
+                ],
+            ));
     // The usage page leaves the conversation and its draft alone, so a room's member offers it too.
     let usage = limit.then(|| {
         super::compact_off(
@@ -367,16 +307,21 @@ pub(super) fn recovery_button(
         )
     });
     if (limit
-        || mentions(
-            message,
-            &[
-                crate::composition::models::GEMINI_SOURCE_REQUIRED,
-                MODEL_ACCESS_DENIED,
-                "模型供应商无法处理这次请求，请检查所选模型和参数",
-                "模型供应商服务暂时异常，请稍后重试或切换其他模型",
-                "模型服务暂时异常，请稍后重试",
-            ],
-        ))
+        || matches!(
+            code,
+            Some(TurnFailure::ModelUnavailable | TurnFailure::Upstream)
+        )
+        || (code.is_none()
+            && mentions(
+                message,
+                &[
+                    crate::composition::models::GEMINI_SOURCE_REQUIRED,
+                    MODEL_ACCESS_DENIED,
+                    "模型供应商无法处理这次请求，请检查所选模型和参数",
+                    "模型供应商服务暂时异常，请稍后重试或切换其他模型",
+                    "模型服务暂时异常，请稍后重试",
+                ],
+            )))
         && s.selected.as_deref() == Some(id)
         && !bot["team"].is_object()
         && bot["can_change_provider"] != false
@@ -868,6 +813,24 @@ mod tests {
     }
 
     #[test]
+    fn the_admin_handoff_follows_the_recorded_failure_over_stale_cli_text() {
+        let s = State::default();
+        let bot = json!({"id":"helper","team":{"role":"member"},"computer":"other"});
+        let mut turn = json!({"failure_code":"api_key_refused","run":{"execution_node":"server"}});
+        let stale = "Cannot launch codex; install the official CLI";
+        let device = execution_device(&s, &bot, "server");
+        assert_eq!(
+            provider_handoff(&s, Some(&bot), &turn, stale),
+            Some(genmubot_client_core::i18n::t(
+                "请管理员在「{0}」{1}。",
+                &[&device, &tr("检查 API Key")],
+            ))
+        );
+        turn["failure_code"] = json!("rate_limited");
+        assert!(provider_handoff(&s, Some(&bot), &turn, stale).is_none());
+    }
+
+    #[test]
     fn recovery_keeps_the_device_and_action_inside_a_narrow_reply() {
         let name = "MacStudio-Operations-Second-Floor";
         let mut s = State {
@@ -1063,6 +1026,28 @@ mod tests {
     }
 
     #[test]
+    fn failure_codes_win_over_stale_wording_and_unknown_codes_are_compatible() {
+        let saved = |code: &str| serde_json::json!({"failure_code":code});
+        let old = "这个模型还没有登录，或登录已经失效";
+        assert_eq!(
+            provider_action(failure_code(Some(&saved("api_key_refused")), old)),
+            Some(tr("检查 API Key"))
+        );
+        assert_eq!(
+            provider_action(failure_code(Some(&saved("cli_missing")), old)),
+            Some(tr("安装 CLI"))
+        );
+        assert_eq!(
+            provider_action(failure_code(Some(&saved("rate_limited")), old)),
+            None
+        );
+        assert_eq!(
+            provider_action(failure_code(Some(&saved("future_code")), old)),
+            Some(tr("检查 CLI 登录"))
+        );
+    }
+
+    #[test]
     fn recovery_keeps_transient_errors_and_member_permissions_separate_from_setup() {
         for (cause, label) in [
             ("Cannot launch codex; install the official CLI", "安装 CLI"),
@@ -1082,9 +1067,12 @@ mod tests {
             ),
             ("无法确认这台 Mac 的 Codex 订阅登录。", "检查 CLI 登录"),
         ] {
-            assert_eq!(provider_action(cause), Some(tr(label)));
+            assert_eq!(provider_action(failure_code(None, cause)), Some(tr(label)));
             assert_eq!(
-                provider_action(&genmubot_client_core::i18n::t_server(cause)),
+                provider_action(failure_code(
+                    None,
+                    &genmubot_client_core::i18n::t_server(cause)
+                )),
                 Some(tr(label))
             );
         }
@@ -1093,7 +1081,7 @@ mod tests {
             "连不上模型服务，检查网络后重试",
             "模型供应商服务暂时异常，请稍后重试或切换其他模型",
         ] {
-            assert!(provider_action(&tr(cause)).is_none());
+            assert!(provider_action(failure_code(None, &tr(cause))).is_none());
         }
         let mut s = State {
             ready: true,

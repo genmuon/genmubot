@@ -1345,6 +1345,9 @@ fn ending_note_row(
         "id": format!("ending:{task}"), "task_id": task, "role": "assistant",
         "text": lines.join("\n"), "failed": failed, "notice": true, "retryable": retryable,
     });
+    if let Some(code) = ending.failure_code {
+        note["failure_code"] = json!(code);
+    }
     if ending.capped {
         note["continue"] = json!(true);
     }

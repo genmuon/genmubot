@@ -558,6 +558,20 @@ pub(crate) fn extract_upstream_error_message(
     {
         return "invalid_api_key".into();
     }
+    // Some providers localize the description and send the cause only in the code.
+    if let Some(code) = root.and_then(|r| r.get("error")).and_then(|error| {
+        ["code", "type"]
+            .into_iter()
+            .filter_map(|field| error[field].as_str())
+            .find(|code| {
+                matches!(
+                    *code,
+                    "model_not_found" | "invalid_model" | "invalid_api_key"
+                )
+            })
+    }) {
+        return code.to_owned();
+    }
     let scrubbed = if single_line {
         let msg = root
             .and_then(|r| r.pointer("/error/message").and_then(Value::as_str))

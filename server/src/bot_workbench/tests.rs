@@ -1352,6 +1352,65 @@ async fn live_input_waits_without_occupying_tools_and_a_decline_preserves_one_ed
 }
 
 #[tokio::test]
+async fn lost_receipts_recover_three_inputs_across_one_checkpoint() {
+    let (a, _d) = fixture();
+    let _busy = hold_busy(&a);
+    let read = |key: &str| {
+        receipt(
+            State(a.clone()),
+            Path("b".into()),
+            Query(serde_json::from_value(json!({"request_id":key,"status":true})).unwrap()),
+            HeaderMap::new(),
+        )
+    };
+    let keys = ["desktop-1", "desktop-2", "desktop-3"];
+    let post = |key: &str| send(State(a.clone()), Path("b".into()), Json(request(key)));
+    for key in keys {
+        let sent = post(key).await.unwrap();
+        let recovered = read(key).await.unwrap();
+        assert_eq!(sent["task"]["id"], recovered["task_id"]);
+        assert_eq!(sent["message"]["follow_up"], "busy");
+        assert_eq!(recovered["message"]["follow_up"], "busy");
+        assert_eq!(recovered["message"]["queue"], true);
+        assert!(recovered["message"].get("content").is_none());
+    }
+    let checkpoint = |reply: Value| follow_up_at_checkpoint(&a, "b", "busy", &reply).unwrap();
+    let offered = checkpoint(Value::Null);
+    assert_eq!(
+        offered["text"],
+        "message desktop-1\n\nmessage desktop-2\n\nmessage desktop-3"
+    );
+    for key in keys {
+        let recovered = read(key).await.unwrap();
+        assert_eq!(recovered["message"]["receiving"], true);
+        assert!(recovered["message"]["follow_up"].is_null());
+    }
+    let ack = json!({"received": offered["receipt"]});
+    assert_eq!(checkpoint(ack.clone()), true);
+    assert_eq!(checkpoint(ack), true);
+    for key in keys {
+        let recovered = read(key).await.unwrap();
+        assert_eq!(recovered["status"], "completed");
+        assert_eq!(recovered["message"]["follow_up_to"], "busy");
+        assert!(recovered["message"]["queue"].is_null());
+        assert_eq!(post(key).await.unwrap()["task"]["id"], recovered["task_id"]);
+    }
+    assert!(messages::queued_in(&a.db(), "b", "", None)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        a.db()
+            .query_row(
+                "SELECT count(*) FROM bot_messages WHERE request_id LIKE 'desktop-%'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        3
+    );
+}
+
+#[tokio::test]
 async fn checkpoint_takes_one_follow_up_without_interrupting_or_claiming_the_explicit_queue() {
     let (a, _d) = fixture();
     let busy = hold_busy(&a);

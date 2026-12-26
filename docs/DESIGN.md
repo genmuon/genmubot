@@ -68,6 +68,9 @@ regression test for the failing case and a passing control in [properties](prope
   panel moves and resizes nothing in the toolbar. With less room it says less and keeps every key.
 - A share of a whole in a key is a ring: a faint track and a round-ended line over it, in the
   icons' ink. Never a filled wedge inside an outline, which weighs more than the icons beside it.
+  The line's round caps end on the share (`parts::capped_arc`): each end is drawn half a line
+  short, so 88% leaves 12% open and the two caps only meet at 100%. Every ring that stands for
+  a share is drawn so.
 - A form's primary key stays lit while something is still to fill in. Pressing it goes to the
   first missed field and marks it (`view::field::ask_for`). It is disabled only when pressing it
   could not help: no permission, offline, a wrong value already marked.
@@ -227,7 +230,12 @@ between Chinese or Japanese and Latin letters or digits, a number stays on one l
 and a finished paragraph doesn't end on a lone word. Never type a space to get the first.
 Edges line up. Replies, the owner's messages, the date and the composer share one column
 (`conversation::chat_column`); a scrolling list keeps the same inset on both sides, with the
-scrollbar running inside it.
+scrollbar running inside it. In the Bot list the panel's title, the headings, the words of the
+approval tray and the avatars start on one line, 16 in, and what ends a row (an unread dot, a
+count, a heading's chevron) is centred in one 22-wide column (`sidebar::mark`); a longer count
+grows to the left. The list's insets are the scroll viewport's own and 2 stand above the first
+row (`LIST_TOP`): a bordered card on the edge the viewport clips at loses a line of its outline
+when the display's scale puts that edge between two pixels.
 Focusable controls use `theme::focus_ring` or a component that draws its own ring, including
 `theme::well_state` and `list_row::boxed`. Give icon-only actions a translated name and hover
 hint. Distinguish adjacent actions by their glyphs as well as their names.

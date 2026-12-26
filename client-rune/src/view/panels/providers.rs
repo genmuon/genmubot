@@ -678,14 +678,7 @@ fn default_provider(s: &State) -> Option<&str> {
 
 /// Whether new Bots could run on this CLI: installed, signed in, and open to Bots here.
 fn can_be_default(provider: &Value) -> bool {
-    provider["installed"] == true
-        && provider["enabled"] == true
-        && provider["signed_in"] != false
-        && provider["login_unconfirmed"] != true
-        && provider["team_console"] != true
-        && provider["bots_unavailable"]
-            .as_str()
-            .is_none_or(str::is_empty)
+    provider["team_console"] != true && crate::composition::models::cli_ready(provider)
 }
 
 fn default_badge(k: &Kit) -> El {
