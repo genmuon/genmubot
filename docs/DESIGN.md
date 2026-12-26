@@ -233,7 +233,9 @@ Edges line up. Replies, the owner's messages, the date and the composer share on
 scrollbar running inside it. In the Bot list the panel's title, the headings, the words of the
 approval tray and the avatars start on one line, 16 in, and what ends a row (an unread dot, a
 count, a heading's chevron) is centred in one 22-wide column (`sidebar::mark`); a longer count
-grows to the left.
+grows to the left. The list's insets are the scroll viewport's own and 2 stand above the first
+row (`LIST_TOP`): a bordered card on the edge the viewport clips at loses a line of its outline
+when the display's scale puts that edge between two pixels.
 Focusable controls use `theme::focus_ring` or a component that draws its own ring, including
 `theme::well_state` and `list_row::boxed`. Give icon-only actions a translated name and hover
 hint. Distinguish adjacent actions by their glyphs as well as their names.
