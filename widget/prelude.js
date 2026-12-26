@@ -68,7 +68,7 @@
     select: ["value", "options", "change", "key"], tabs: ["value", "options", "change", "key"],
     toggle: ["label", "value", "change", "key"], check: ["label", "value", "change", "key"],
     slider: ["label", "value", "min", "max", "step", "change", "key"],
-    bars: ["values", "labels", "height"], line: ["values", "labels", "height"],
+    bars: ["values", "labels", "label", "unit", "height"], line: ["values", "labels", "label", "unit", "height"],
     ring: ["value", "max", "label", "tone", "center", "size"], progress: ["value", "max", "label", "tone"],
     draw: ["width", "height", "shapes", "press", "move", "key"],
     image: ["src", "alt", "size", "ratio", "round", "caption", "dark"],
@@ -258,7 +258,7 @@
   const bool = (p, k, t) => { if (p[k] !== undefined && typeof p[k] !== "boolean") fail(`${t}.${k} must be a boolean`); };
   const url = (p, k, t) => { if (p[k] !== undefined && !allowed(p[k])) fail(`${t}.${k} can't take ${p[k]}`); };
   function props(t, p) {
-    for (const k of ["source", "title", "hero", "label", "meta", "tag", "placeholder", "alt", "caption", "center"]) str(p, k, t);
+    for (const k of ["source", "title", "hero", "label", "meta", "tag", "placeholder", "alt", "caption", "center", "unit"]) str(p, k, t);
     for (const k of ["fold", "folded", "lined", "disabled"]) bool(p, k, t);
     for (const k of ["clamp", "current", "min", "max", "step", "width", "height"]) num(p, k, t);
     for (const k of ["logo", "cover", "image", "open"]) url(p, k, t);
@@ -268,7 +268,7 @@
     else str(p, "value", t);
     if (t === "image") url(p, "src", t);
     if (t === "link") url(p, "url", t);
-    const tones = [...({ __proto__: null, text: ["muted", "strong"], icon: ["muted"] }[t] ?? []), ...TONES];
+    const tones = [...({ __proto__: null, text: ["muted", "strong"], icon: ["muted", "info"] }[t] ?? []), ...TONES];
     if (p.tone !== undefined && !arrInc(tones, p.tone)) fail(`${t}.tone is one of ${tones}`);
     if (t === "icon" ? !setHas(ICONS, p.name) : p.icon !== undefined && !setHas(ICONS, p.icon)) fail(`An icon is one of ${[...ICONS].join(", ")}`);
     for (const k of ["size", "align", "variant", "kind", "ratio"]) {

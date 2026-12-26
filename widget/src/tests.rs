@@ -1004,12 +1004,13 @@ fn enhanced_slider_charts_ring_and_button_props_are_checked() {
         r#"widget({
   view: () => stack(
     slider({ label: "Offset", value: -2.5, min: -10, max: 10, step: 0.5, change: () => {} }),
-    bars([1, 2, 3], ["a", "b", "c"], { height: 120 }),
+    bars([1, 2, 3], ["a", "b", "c"], { label: "Sales", unit: "kg", height: 120 }),
     bars([4, 5], { height: 48 }),
-    line([1, 3, 2], ["m", "t", "w"], { height: 220 }),
+    line([1, 3, 2], ["m", "t", "w"], { label: "Week", unit: "%", height: 220 }),
     line({ values: [[1, 2], [2, 1]], labels: ["1", "2"], height: 96 }),
     ring({ value: 75, max: 100, label: "Focus", center: "18:45", size: 88, tone: "iris" }),
     button("Pause", () => {}, { icon: "pause", disabled: true, variant: "primary" }),
+    icon("mail", { tone: "info" }),
   ),
 });"#,
     )
@@ -1022,19 +1023,26 @@ fn enhanced_slider_charts_ring_and_button_props_are_checked() {
     assert_eq!(tree["c"][0]["p"]["step"], 0.5);
     assert_eq!(tree["c"][1]["p"]["height"], 120);
     assert_eq!(tree["c"][1]["p"]["labels"], json!(["a", "b", "c"]));
+    assert_eq!(tree["c"][1]["p"]["label"], "Sales");
+    assert_eq!(tree["c"][1]["p"]["unit"], "kg");
     assert_eq!(tree["c"][2]["p"]["height"], 48);
     assert_eq!(tree["c"][2]["p"]["values"], json!([4, 5]));
     assert_eq!(tree["c"][3]["p"]["height"], 220);
+    assert_eq!(tree["c"][3]["p"]["label"], "Week");
+    assert_eq!(tree["c"][3]["p"]["unit"], "%");
     assert_eq!(tree["c"][4]["p"]["height"], 96);
     assert_eq!(tree["c"][5]["p"]["center"], "18:45");
     assert_eq!(tree["c"][5]["p"]["size"], 88);
     assert_eq!(tree["c"][6]["p"]["icon"], "pause");
     assert_eq!(tree["c"][6]["p"]["disabled"], true);
+    assert_eq!(tree["c"][7]["p"]["tone"], "info");
 
     for (part, want) in [
         ("bars([1, 2], ['a', 'b'], { height: 47 })", "bars.height"),
         ("bars([1, 2], ['a', 'b'], { height: 221 })", "bars.height"),
         ("bars([1, 2], ['a', 'b'], { height: NaN })", "bars.height"),
+        ("bars([1, 2], ['a', 'b'], { label: {} })", "bars.label"),
+        ("line([1, 2], ['a', 'b'], { unit: {} })", "line.unit"),
         ("line([1, 2], ['a', 'b'], { height: 10 })", "line.height"),
         (
             "line([1, 2], ['a', 'b'], { height: Infinity })",
