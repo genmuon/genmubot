@@ -41,6 +41,25 @@ pub(crate) fn closed_strip_width(count: usize) -> f32 {
     2.0 * INSET + count as f32 * CLOSED_WIDTH + count.saturating_sub(1) as f32 * GAP
 }
 
+/// Room for a named strip with the selected label and one other label under the pointer.
+/// Budget the two longest labels before the first frame so hovering never changes the layout.
+pub fn named_width(k: &Kit, names: impl Iterator<Item = impl AsRef<str>>) -> f32 {
+    let font = crate::theme::font(k, 12.0, 500.0);
+    let (mut first, mut second) = (0.0_f32, 0.0_f32);
+    let mut count = 0;
+    for name in names {
+        let width = 14.0
+            + 5.0
+            + 2.0 * TEXT_PAD
+            + rune::text::measure(name.as_ref(), &[], font, None).0.ceil();
+        let extra = width - CLOSED_WIDTH;
+        second = second.max(first.min(extra));
+        first = first.max(extra);
+        count += 1;
+    }
+    closed_strip_width(count) + first + second
+}
+
 /// The strip the tabs stand in, one sunken track under all of them, so a tab not chosen is still
 /// part of a control and not a word loose on the background: arrows move between them.
 ///
@@ -669,6 +688,26 @@ mod tests {
         assert!((left + width / 2. - x).abs() < 0.5);
         assert!((top + height / 2. - y).abs() < 0.5);
         assert!(width <= CLOSED_WIDTH + GAP);
+    }
+
+    #[test]
+    fn named_width_fits_the_selected_tab_and_the_longest_hover_label() {
+        let mut state = State::default();
+        state
+            .edits
+            .insert("test-tab".into(), rune::TextEdit::new("c"));
+        state.tab_hover = Some(("test-strip".into(), "tab-b".into()));
+        let mut rt = Runtime::new(
+            state,
+            named_strip_view,
+            (640.0, 120.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let actual = rt.presented("test-strip").unwrap().0[2];
+        let k = crate::theme::kit(false);
+        let expected = named_width(&k, ["全部", "未读邮件列表", "已归档"].into_iter());
+        assert!((actual - expected).abs() <= 2.0, "{actual} vs {expected}");
     }
 
     #[test]

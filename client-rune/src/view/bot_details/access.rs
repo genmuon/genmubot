@@ -1232,7 +1232,9 @@ fn ssh_card(s: &State, k: &Kit, bot: &Value, path: String) -> El {
             .collect::<Vec<_>>();
         let mut rows = Vec::new();
         let empty = entries.is_empty();
-        if !empty && answer["ssh_enabled"] == false {
+        if empty {
+            rows.push(muted(tr("未配置"), k).px(10.0).py(6.0));
+        } else if answer["ssh_enabled"] == false {
             rows.push(
                 muted(tr("SSH / SFTP 已关闭，以下授权暂不生效。"), k)
                     .wrap_anywhere()
@@ -1269,8 +1271,12 @@ fn ssh_card(s: &State, k: &Kit, bot: &Value, path: String) -> El {
                     .py(6.0),
             );
         }
-        section =
-            section.child(panels::section(k, "SSH 服务器", action, rows).key("bot-ssh-deployment"));
+        let key = if empty {
+            "bot-ssh-empty"
+        } else {
+            "bot-ssh-deployment"
+        };
+        section = section.child(panels::section(k, "SSH 服务器", action, rows).key(key));
     } else if let Some(err) = error(s, &path, k) {
         let retry =
             super::super::compact_off("bot-ssh-retry", tr("重试"), k, !s.ready, move |s| {
