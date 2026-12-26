@@ -165,14 +165,16 @@ fn values(line: &str) -> &str {
         .unwrap_or(line)
 }
 
+fn cells_text(line: &str) -> String {
+    line.replace(" | ", "\u{2003}")
+}
+
 fn field_row(k: &Kit, line: &str) -> El {
     let cells = row().w_full().min_w(0.0).gap(8.0).py(4.0).px(6.0);
     if let Some(key) = label(line) {
-        cells.child(copy(key, k).min_w(0.0).grow(1.0)).child(
-            copy(values(line).replace(" | ", " · "), k)
-                .min_w(0.0)
-                .shrink(),
-        )
+        cells
+            .child(copy(key, k).min_w(0.0).grow(1.0))
+            .child(copy(cells_text(values(line)), k).min_w(0.0).shrink())
     } else {
         cells.child(copy(line, k).min_w(0.0).grow(1.0))
     }
@@ -256,7 +258,7 @@ fn comparison(
         let item = match (change.before, change.now) {
             (Some(old), Some(new)) => {
                 let value = delta(values(old), values(new)).unwrap_or_else(|| {
-                    format!("{} → {}", values(old), values(new)).replace(" | ", " · ")
+                    format!("{} → {}", cells_text(values(old)), cells_text(values(new)))
                 });
                 let title = change.key.to_owned();
                 let disclosure = row()
@@ -294,7 +296,7 @@ fn comparison(
                                 .gap(8.0)
                                 .px(6.0)
                                 .child(muted(tr(title), k).grow(1.0))
-                                .child(copy(line.replace(" | ", " · "), k).min_w(0.0).shrink()),
+                                .child(copy(cells_text(line), k).min_w(0.0).shrink()),
                         );
                     }
                 }
