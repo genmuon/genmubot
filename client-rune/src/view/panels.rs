@@ -2787,6 +2787,30 @@ mod tests {
     }
 
     #[test]
+    fn empty_mail_settings_keep_add_available_without_an_empty_notice_on_failure() {
+        let mut state = State {
+            panel: Some("settings".into()),
+            ready: true,
+            ..State::default()
+        };
+        state.mail.session = Some(7);
+        let mut rt = Runtime::new(state, mobile, (360.0, 700.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        tap(&mut rt, "settings-mail");
+        assert!(rt.find("mail-settings-empty").is_some());
+        rt.update(|s, _| s.mail.error = Some("Mailbox unavailable".into()));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.find("mail-settings-empty").is_none());
+        tap(&mut rt, "mail-settings-add");
+        assert!(rt.state.mail.actions.iter().any(|action| matches!(
+            action,
+            crate::mail_operations::MailAction::CreateMailbox { settings: true }
+        )));
+    }
+
+    #[test]
     fn opening_mail_from_settings_selects_a_mailbox_and_closing_clears_the_password() {
         let mut state = State {
             panel: Some("settings".into()),

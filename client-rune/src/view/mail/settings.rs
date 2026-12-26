@@ -32,7 +32,7 @@ pub(super) fn settings_body(s: &View<'_>, k: &Kit) -> El {
     );
     let mut rows = Vec::new();
     if let Some(error) = &s.mail.error {
-        let mut alert = row().w_full().center_y().gap(8.0).child(
+        let mut alert = row().w_full().px(10.0).py(6.0).center_y().gap(8.0).child(
             crate::view::notice::danger(k, error.as_str())
                 .grow(1.0)
                 .w(0.0),
@@ -54,6 +54,8 @@ pub(super) fn settings_body(s: &View<'_>, k: &Kit) -> El {
     if let Some(notice) = &s.mail.notice {
         rows.push(
             crate::view::notice::success(k, genmubot_client_core::i18n::t_server(notice))
+                .px(10.0)
+                .py(6.0)
                 .key("mail-settings-notice"),
         );
     }
@@ -150,14 +152,14 @@ pub(super) fn settings_body(s: &View<'_>, k: &Kit) -> El {
         }
         rows.push(account);
     }
-    if !has_accounts {
-        rows.push(crate::view::empty_state(
-            s,
-            k,
-            &crate::view::panels::icons::MAIL,
-            &tr("还没有邮箱"),
-            true,
-        ));
+    if !has_accounts && s.mail.error.is_none() {
+        rows.push(
+            crate::view::muted(tr("还没有邮箱"), k)
+                .key("mail-settings-empty")
+                .role("status")
+                .px(10.0)
+                .py(8.0),
+        );
     }
     crate::view::panels::section(k, "账号", Some(add), rows).key("mail-settings-page")
 }
