@@ -167,7 +167,7 @@ Genmubot 是装在用户自己电脑上的 Bot 工作台：把 Codex、Claude Co
 - 换引擎时会自动衔接最近的对话，不用从头说起。
 - 出现{正在切换模型…}时仍可继续编辑草稿，切换完成后再发送。若显示{模型切换失败，请重新选择。}，打开模型菜单重选，草稿会保留。正在生成的回复会继续执行，切换设置在后续执行中生效。
 - 模型支持多个档位时会显示{思考强度}滑条。拖动时，标题旁实时显示档位，松手后生效。也可直接点刻度。切回最近用过的模型时，只恢复该模型仍支持的档位。团队 Bot 的更改需要管理员确认，对所有对话生效。
-- 输入框右下角的闪电是{速度}。点一下切到下一档，快速档用一个闪电，再快一档用两个。最后一档之后回到{标准}，实际档位视模型而定。
+- 当前供应商和模型提供加速档位时，输入框右下角会显示闪电{速度}按钮。点一下切到下一档，快速档用一个闪电，再快一档用两个。最后一档之后回到{标准}，实际档位按当前供应商和模型自动适配。
 - 点右侧盾牌{批准方式}，可以选{每次都问}、{自动}或{不问}。菜单会说明各档在什么情况下询问，设置作用于整个 Bot。新建 Bot 时也可以选。
   - 团队版的{自动}只对已识别的低风险写入免审批。新的写操作会先请你批准。
   - 一个 Bot 把活派给别的 Bot 时，整串活都按最先接活的那个 Bot 的批准方式算，接活的 Bot 自己的设置不管。想让派出去的活也不问，把派活的 Bot 设成{不问}。
@@ -204,7 +204,7 @@ Genmubot 是装在用户自己电脑上的 Bot 工作台：把 Codex、Claude Co
   - 团队管理员在{公司}→{模型供应商}→{主服务器}选 OpenCode，点{安装}。安装后在同一项填入团队 OpenCode Console 的 API Key，点{登录}，再选择要给团队开放的模型。团队 Bot 在 Linux 主服务器上可以使用这些模型。Mac 执行节点支持按需安装 OpenCode，团队任务暂时在主服务器运行。
 - **内置 API 预设**：右侧支持直接填 API Key 接入 Anthropic、OpenAI、OpenRouter、DeepSeek、Kimi、Z.ai、Qwen、Doubao、MiniMax、SiliconFlow、xAI Grok、Google（AI Studio）、Google Vertex AI 等（有{获取 API Key}链接，保存时自动探测模型，Key 加密存在本设备、不回显）。Google（AI Studio）与 Google Vertex AI（支持 Express API Key 与 GCP 服务账号 JSON）走 Genmubot 内置原生 Gemini 引擎，**无需安装任何外部 CLI**，在 Mac、Windows、Linux 和团队版上均可直接使用；高频自动化任务或团队共用场景推荐优先使用 Google AI Studio / Google Vertex AI，而非个人 Antigravity 订阅。
   - Google AI Studio 的 API Key 填在{模型供应商}里的 Google。保存后，回到对话，在输入框旁的模型菜单中选择 Google 下的具体型号。旧版个人 Bot 如果丢失了供应商，本机只配置了一个可用的 Gemini 来源时，发消息会自动恢复。若 Google 和 Vertex AI 都已配置，点{选择模型}指定来源。删除 Google 的 Key 会停止使用它，Bot 不会自行改用 Vertex AI。
-  - {快速模式}只有 Anthropic 和走 Codex 的供应商有。
+  - 内置供应商会按所选模型自动识别可用的速度档位；自定义 OpenAI 兼容接口可在设置中开关{快速模式}。
 - **自定义 API**：在{模型供应商}中选好运行电脑，点{自定义}，填写{接口地址}和 API Key，点{保存}。{名称}留空时使用地址里的主机名。个人工作台、团队主服务器和支持自定义 API 的执行节点都可以自动识别。保存时只读取模型列表，不发送测试对话。识别失败后可以在{接口类型}里选择服务商指定的 OpenAI 或 Anthropic 再保存。更换地址时请重新填写 API Key。
   - 同一中转服务通过根地址或共用的 `/v1` 地址提供 GPT 和 Claude 时，只需添加一次。切换模型时优先使用服务商为该模型标明的接口，其次参考 GPT、Claude、Opus 等型号。无法识别时沿用保存的类型。若服务商指定了 `/v1/messages`、`/v1/chat/completions` 或 `/v1/responses`，请填写完整地址。
   - API Key 供应商无需另装 Claude Code 或 Codex CLI。已安装时，部分供应商会使用对应的 CLI。个人 Claude、Codex、Antigravity 订阅仍通过官方 CLI 运行。

@@ -5670,29 +5670,37 @@ fn close_thread(
     if saved && !confirmed {
         return Err("对话已保存，请确认后关闭。".into());
     }
-    if saved {
+    if saved || confirmed {
         // Close the server thread before touching drafts so a refusal (e.g. 409 while a
         // background thread is still running) never destroys staged draft attachments.
-        let reply = api.delete(
+        // An unsent tab whose speed or model was preselected already exists in `bot_threads`
+        // even before `chat.body["threads"]` refreshes, so delete it when confirmed.
+        match api.delete(
             &format!(
                 "/bots/{}/threads/{}",
                 encode(&target.bot),
                 encode(&target.thread)
             ),
             None,
-        )?;
-        if reply["closed"] != target.thread {
-            return Err("关闭结果尚不确定，请重新读取对话。".into());
+        ) {
+            Ok(reply) if reply["closed"] == target.thread => {}
+            Ok(_) => return Err("关闭结果尚不确定，请重新读取对话。".into()),
+            Err(err) if !saved && err.contains("找不到这段对话") => {}
+            Err(err) => return Err(err),
         }
-        // Best-effort draft cleanup once the thread is already closed on the server.
-        if let Ok(files) = crate::attachments::load_drafts(api, &target.bot, Some(&target.thread)) {
-            for file in files {
-                let id = file["id"].as_str().expect("validated draft metadata");
-                let reply = crate::attachments::remove(api, &target.bot, id);
-                removed(id.to_owned(), reply);
+        if saved {
+            // Best-effort draft cleanup once the thread is already closed on the server.
+            if let Ok(files) =
+                crate::attachments::load_drafts(api, &target.bot, Some(&target.thread))
+            {
+                for file in files {
+                    let id = file["id"].as_str().expect("validated draft metadata");
+                    let reply = crate::attachments::remove(api, &target.bot, id);
+                    removed(id.to_owned(), reply);
+                }
             }
+            return Ok(());
         }
-        return Ok(());
     }
     // Unsent local tab: read its current drafts rather than deleting stale local IDs. A
     // failed cleanup keeps the tab open and its unremoved attachments recoverable.

@@ -916,6 +916,7 @@ fn cli_logout_and_uninstall_confirmations_dispatch_and_effort_pills_stay_single_
     rt.frame(0.0);
     assert!(rt.find("vendor-efforts-toggle-openai").is_none());
     assert!(rt.find("vendor-effort-openai-low").is_none());
+    assert!(rt.find("vendor-fast-openai").is_none());
 
     rt.update(|s, _| {
         s.edits
@@ -923,6 +924,7 @@ fn cli_logout_and_uninstall_confirmations_dispatch_and_effort_pills_stay_single_
     });
     rt.settle_all();
     rt.frame(0.0);
+    assert!(rt.find("vendor-fast-custom-relay").is_some());
     assert!(rt.find("vendor-effort-custom-relay-low").is_none());
     let (tx, ty) = rt
         .find("vendor-efforts-toggle-custom-relay")

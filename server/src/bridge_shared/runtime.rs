@@ -614,10 +614,17 @@ pub(crate) struct UsageTotals {
     pub(crate) cache_read_input_tokens: u64,
     pub(crate) cache_creation_input_tokens: u64,
     pub(crate) last_main_context_tokens: u64,
+    pub(crate) pricing_speed: Option<&'static str>,
 }
 
 impl UsageTotals {
     pub(crate) fn add_from(&mut self, other: &Self) {
+        if let Some(speed) = other.pricing_speed {
+            self.pricing_speed = Some(match self.pricing_speed {
+                Some(previous) if previous != speed => "mixed",
+                _ => speed,
+            });
+        }
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.cache_read_input_tokens = self
@@ -657,6 +664,9 @@ impl UsageTotals {
                 "cache_read_input_tokens": self.cache_read_input_tokens,
             })
         };
+        if let Some(speed) = self.pricing_speed {
+            obj["pricing_speed"] = json!(speed);
+        }
         if self.last_main_context_tokens > 0 {
             obj["context_tokens"] = json!(self.last_main_context_tokens);
         }

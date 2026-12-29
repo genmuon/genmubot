@@ -41,6 +41,22 @@ pub(super) struct Preset {
     /// the word, the first that does ("" is any model). No word, no level offered.
     pub(super) efforts: &'static [(&'static str, &'static [&'static str])],
 }
+fn strip_dated_snapshot(name: &str) -> &str {
+    name.rsplit_once("-20")
+        .filter(|(_, date)| {
+            let digits = date.replace('-', "");
+            digits.len() == 6 && digits.bytes().all(|c| c.is_ascii_digit())
+        })
+        .map_or(name, |(id, _)| id)
+}
+
+fn strip_model_decorations(name: &str) -> &str {
+    let bare = name.rsplit('/').next().unwrap_or(name);
+    let bare = bare.split(':').next().unwrap_or(bare);
+    let bare = bare.strip_suffix("[1m]").unwrap_or(bare);
+    strip_dated_snapshot(bare)
+}
+
 // Model lists from these APIs may carry only an ID. Match documented models,
 // including dated snapshots, without applying a provider-wide scale to unknown IDs.
 pub(super) fn documented_effort(
@@ -53,19 +69,17 @@ pub(super) fn documented_effort(
     const OFF: &[&str] = &["none", "low", "medium", "high", "xhigh"];
     const MINIMAL: &[&str] = &["minimal", "low", "medium", "high"];
     let name = name.to_ascii_lowercase();
-    let id = name
-        .rsplit_once("-20")
-        .filter(|(_, date)| {
-            let digits = date.replace('-', "");
-            digits.len() == 6 && digits.bytes().all(|c| c.is_ascii_digit())
-        })
-        .map_or(name.as_str(), |(id, _)| id);
+    let base = name.split(':').next().unwrap_or(name.as_str());
+    let base = base.strip_suffix("[1m]").unwrap_or(base);
+    let id = strip_dated_snapshot(base);
     let high = Some("high");
     let medium = Some("medium");
+    let low = Some("low");
     let rule: (&[&str], Option<&str>) = match vendor {
         "openai" => match id {
-            "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6-astra" => (FIVE, None),
-            "gpt-6.1-sol" => (FIVE, medium),
+            "gpt-6.3-astra" | "gpt-6-astra" => (FIVE, medium),
+            "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.1-terra" => (FIVE, low),
+            "gpt-6.1-sol" | "gpt-5.6-luna" | "gpt-5.6-terra" => (FIVE, medium),
             "gpt-6-sol" | "gpt-6-luna" | "gpt-5.6" | "gpt-5.6-sol" => {
                 (&["none", "low", "medium", "high", "xhigh", "max"], medium)
             }
@@ -81,9 +95,10 @@ pub(super) fn documented_effort(
         },
         "anthropic" => match id {
             "claude-opus-5-5" | "claude-haiku-5-5" => (FIVE, medium),
-            "claude-sonnet-5-5" | "claude-sonnet-5" | "claude-opus-5" | "claude-opus-4-8"
-            | "claude-opus-4-7" | "claude-fable-5" | "claude-fable-5-1" | "claude-fable-5-2"
-            | "claude-mythos-5" | "claude-mythos-5-1" | "claude-mythos-5-2" => (FIVE, high),
+            "claude-opus-5-6" | "claude-sonnet-5-6" | "claude-sonnet-5-5" | "claude-sonnet-5"
+            | "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-fable-5"
+            | "claude-fable-5-1" | "claude-fable-5-2" | "claude-mythos-5" | "claude-mythos-5-1"
+            | "claude-mythos-5-2" => (FIVE, high),
             "claude-sonnet-4-6" | "claude-opus-4-6" => (&["low", "medium", "high", "max"], high),
             "claude-opus-4-5" => (THREE, high),
             _ => return None,
@@ -102,7 +117,8 @@ pub(super) fn documented_effort(
         "xai" => match id {
             "grok-4.7" | "grok-4.6" => (FOUR, high),
             "grok-4.5" => (THREE, high),
-            "grok-4.3" => (&["none", "low", "medium"], Some("low")),
+            "grok-4.3" => (&["none", "low", "medium"], low),
+            "grok-3-mini" | "grok-3-mini-fast" => (&["low", "high"], high),
             _ => return None,
         },
         "deepseek" if id.starts_with("deepseek-v4") => (&["low", "high", "max"], high),
@@ -111,8 +127,169 @@ pub(super) fn documented_effort(
     Some(rule)
 }
 
+fn vendor_host(base_url: Option<&str>) -> Option<String> {
+    base_url
+        .and_then(|raw| reqwest::Url::parse(raw.trim()).ok())
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+}
+
+fn documented_model_effort(
+    vendor: &str,
+    base_host: Option<&str>,
+    model_id: &str,
+) -> Option<(&'static [&'static str], Option<&'static str>)> {
+    if let Some(rule) = documented_effort(vendor, model_id) {
+        return Some(rule);
+    }
+    match base_host {
+        Some("api.openai.com") => {
+            if let Some(rule) = documented_effort("openai", model_id) {
+                return Some(rule);
+            }
+        }
+        Some("api.anthropic.com") => {
+            if let Some(rule) = documented_effort("anthropic", model_id) {
+                return Some(rule);
+            }
+        }
+        _ => {}
+    }
+    if let Some((prefix, slug)) = model_id.split_once('/') {
+        let mapped = match prefix.to_ascii_lowercase().as_str() {
+            "openai" => Some("openai"),
+            "anthropic" => Some("anthropic"),
+            "google" => Some(GOOGLE),
+            "x-ai" | "xai" => Some("xai"),
+            "deepseek" => Some("deepseek"),
+            _ => None,
+        };
+        if let Some(mapped) = mapped {
+            return documented_effort(mapped, slug);
+        }
+    }
+    None
+}
+
 pub(crate) fn adaptive_claude(model: &str) -> bool {
     documented_effort("anthropic", model).is_some_and(|(levels, _)| levels.contains(&"max"))
+}
+
+pub fn vendor_can_fast(id: &str, engine: &str) -> bool {
+    engine == "codex" && !is_local_vendor(id) && !PRESETS.iter().any(|p| p.id == id)
+}
+
+pub(super) fn documented_ultrafast_openai(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        strip_model_decorations(&lower),
+        "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.1-sol" | "gpt-6-astra"
+    )
+}
+
+fn documented_openai_speeds(name: &str) -> Vec<Value> {
+    let lower = name.to_ascii_lowercase();
+    let id = strip_model_decorations(&lower);
+    if id.ends_with("-pro")
+        || id.contains("-pro-")
+        || id.ends_with("-nano")
+        || id.contains("-nano-")
+        || id == "o1"
+        || id.starts_with("o1-")
+        || id.starts_with("o3-mini")
+        || id.starts_with("gpt-3.5")
+        || id.starts_with("gpt-4-turbo")
+        || id == "gpt-4"
+        || id.starts_with("gpt-4-0")
+        || id.starts_with("gpt-4-32k")
+        || id.contains("search")
+    {
+        return Vec::new();
+    }
+    if documented_ultrafast_openai(&lower) {
+        return vec![
+            json!({"id": "priority", "name": "Fast"}),
+            json!({"id": "ultrafast", "name": "Ultrafast"}),
+        ];
+    }
+    if id.starts_with("gpt-6")
+        || id.starts_with("gpt-5")
+        || id.starts_with("gpt-4.1")
+        || id.starts_with("gpt-4o")
+        || id.starts_with("chatgpt-4o")
+        || id == "o3"
+        || id.starts_with("o4-mini")
+        || id.starts_with("codex-")
+        || id.starts_with("gpt-reserve")
+    {
+        return vec![json!({"id": "priority", "name": "Fast"})];
+    }
+    Vec::new()
+}
+
+fn documented_anthropic_speeds(name: &str) -> Vec<Value> {
+    let lower = name.to_ascii_lowercase();
+    let id = strip_model_decorations(&lower);
+    if id.starts_with("claude-fable-5")
+        || id.starts_with("claude-mythos-5")
+        || id == "claude-opus-5-5"
+        || id == "claude-opus-4-6"
+    {
+        vec![json!({"id": "fast", "name": "Fast"})]
+    } else {
+        Vec::new()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AutoSpeedKind {
+    OpenAi,
+    Anthropic,
+    OpenRouter,
+    Groq,
+}
+
+fn auto_speed_kind(id: &str, base_host: Option<&str>) -> Option<AutoSpeedKind> {
+    match id {
+        "openai" => Some(AutoSpeedKind::OpenAi),
+        "anthropic" => Some(AutoSpeedKind::Anthropic),
+        "openrouter" => Some(AutoSpeedKind::OpenRouter),
+        _ => match base_host {
+            Some("api.openai.com") => Some(AutoSpeedKind::OpenAi),
+            Some("api.anthropic.com") => Some(AutoSpeedKind::Anthropic),
+            Some("openrouter.ai") => Some(AutoSpeedKind::OpenRouter),
+            Some("api.groq.com") => Some(AutoSpeedKind::Groq),
+            _ => None,
+        },
+    }
+}
+
+fn normalize_vendor_speed_tier(
+    engine: &str,
+    raw_id: &str,
+    raw_name: Option<&str>,
+) -> Option<Value> {
+    let trimmed = raw_id.trim();
+    if !bot_config::valid_choice(trimmed) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "default" | "standard") {
+        return None;
+    }
+    let (id, default_name) = match lower.as_str() {
+        "fast" | "priority" if engine == "codex" => ("priority", "Fast"),
+        "fast" => ("fast", "Fast"),
+        "priority" => ("priority", "Fast"),
+        "performance" => ("performance", "Fast"),
+        "nitro" => ("nitro", "Fast"),
+        "ultrafast" | "ultra_fast" | "ultra-fast" => ("ultrafast", "Ultrafast"),
+        _ => (trimmed, trimmed),
+    };
+    let name = raw_name
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && n.len() <= 64)
+        .unwrap_or(default_name);
+    Some(json!({"id": id, "name": name}))
 }
 
 pub const OPENCODE_CONSOLE: &str = "opencode-console";
@@ -303,7 +480,10 @@ pub(super) const PRESETS: &[Preset] = &[
             "https://ark.cn-beijing.volces.com/api/compatible",
             "https://ark.cn-beijing.volces.com/api/v3/models",
         )],
-        efforts: &[],
+        efforts: &[
+            ("doubao-seed-2", &["minimal", "low", "medium", "high"]),
+            ("thinking", &["low", "medium", "high"]),
+        ],
     },
     Preset {
         id: "minimax",
@@ -460,6 +640,7 @@ pub(super) fn valid_vendor_key(id: &str, key: &str, allow_op: bool) -> Result<()
 pub(super) fn vendor_options(r: &rusqlite::Row, selected: Option<&str>) -> rusqlite::Result<Value> {
     let id: String = r.get(0)?;
     let engine: String = r.get(2)?;
+    let base_url: String = r.get(3)?;
     let listed: Vec<Value> = serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default();
     let chosen: Option<Vec<Value>> = r
         .get::<_, Option<String>>(6)?
@@ -472,9 +653,10 @@ pub(super) fn vendor_options(r: &rusqlite::Row, selected: Option<&str>) -> rusql
             .unwrap_or_default(),
         None => &listed,
     };
-    Ok(vendor_models(
+    Ok(vendor_models_at(
         &id,
         &engine,
+        Some(&base_url),
         models,
         chosen.as_ref(),
         r.get(7)?,
@@ -503,9 +685,21 @@ pub(super) fn vendor_row(a: &App, r: &rusqlite::Row) -> rusqlite::Result<Value> 
     Ok(row)
 }
 
+#[cfg(test)]
 pub(super) fn vendor_models(
     id: &str,
     engine: &str,
+    listed: &[Value],
+    chosen: Option<&Vec<Value>>,
+    fast: bool,
+) -> Value {
+    vendor_models_at(id, engine, None, listed, chosen, fast)
+}
+
+pub(super) fn vendor_models_at(
+    id: &str,
+    engine: &str,
+    base_url: Option<&str>,
     listed: &[Value],
     chosen: Option<&Vec<Value>>,
     fast: bool,
@@ -516,29 +710,34 @@ pub(super) fn vendor_models(
         "fast"
     };
     let preset = PRESETS.iter().find(|preset| preset.id == id);
-    // Claude Code asks Anthropic itself whether the key's organization has fast mode, so only
-    // Anthropic's own key gets it; Codex sends its tier to whoever it talks to (except local daemons).
-    let can_fast = (engine == "codex" && !is_local_vendor(id)) || id == "anthropic";
-    let speeds = if can_fast && fast {
-        json!([{"id":tier,"name":"Fast"}])
+    let base_host = vendor_host(base_url);
+    let auto_speed = auto_speed_kind(id, base_host.as_deref());
+    // Official presets and recognized API hosts auto-detect per-model speed tiers without a manual
+    // switch; generic custom Codex relays still expose `can_fast` for manual opt-in/out.
+    let can_fast = auto_speed.is_none() && vendor_can_fast(id, engine);
+    let base_speeds = if can_fast && fast {
+        vec![json!({"id": tier, "name": "Fast"})]
     } else {
-        json!([])
+        Vec::new()
     };
+    let mut all_speeds = base_speeds.clone();
     // These presets describe effort per model. A saved vendor filter can only narrow
     // that set. Custom relays can still use owner-supplied levels if discovery is silent.
     let per_model = matches!(
         id,
         "anthropic" | "openai" | "xai" | "deepseek" | GOOGLE | VERTEX
-    );
+    ) || !preset.is_none_or(|p| p.efforts.is_empty());
     let mut levels = [false; LEVELS.len()];
     let mut explicit = false;
     let models = listed
         .iter()
         .filter_map(|m| {
             let model_id = m["id"].as_str()?;
-            let documented = documented_effort(id, model_id);
+            let documented = documented_model_effort(id, base_host.as_deref(), model_id);
+            let generic_efforts = m["generic_efforts"] == true;
             let own = m["efforts"]
                 .as_array()
+                .filter(|_| !(generic_efforts && documented.is_some()))
                 .cloned()
                 .or_else(|| {
                     let levels = documented.map(|(levels, _)| levels).or_else(|| {
@@ -551,11 +750,63 @@ pub(super) fn vendor_models(
                     })?;
                     Some(levels.iter().map(|level| json!(level)).collect())
                 })
+                .or_else(|| m["efforts"].as_array().cloned())
                 .or_else(|| per_model.then(Vec::new));
             if let Some(own) = &own {
                 explicit = true;
                 for (index, level) in LEVELS.iter().enumerate() {
                     levels[index] |= own.iter().any(|l| l == level);
+                }
+            }
+            let model_speeds = if let Some(reported) = m["speeds"].as_array() {
+                let mut normalized = Vec::new();
+                for entry in reported {
+                    let raw_id = entry["id"].as_str().or_else(|| entry.as_str());
+                    if let Some(tier_val) = raw_id.and_then(|raw| {
+                        normalize_vendor_speed_tier(engine, raw, entry["name"].as_str())
+                    }) {
+                        if !normalized
+                            .iter()
+                            .any(|existing: &Value| existing["id"] == tier_val["id"])
+                        {
+                            normalized.push(tier_val);
+                        }
+                    }
+                }
+                normalized
+            } else {
+                match auto_speed {
+                    Some(AutoSpeedKind::OpenAi) => documented_openai_speeds(model_id),
+                    Some(AutoSpeedKind::Anthropic) => documented_anthropic_speeds(model_id),
+                    Some(AutoSpeedKind::OpenRouter) => {
+                        if !model_id.contains(':') {
+                            vec![json!({"id": "nitro", "name": "Fast"})]
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    Some(AutoSpeedKind::Groq) => {
+                        vec![json!({"id": "performance", "name": "Fast"})]
+                    }
+                    None if m["has_service_tier"] == true && !is_local_vendor(id) => {
+                        vec![json!({"id": tier, "name": "Fast"})]
+                    }
+                    None if can_fast && fast => {
+                        let mut fallback = base_speeds.clone();
+                        if engine == "codex" && documented_ultrafast_openai(model_id) {
+                            fallback.push(json!({"id": "ultrafast", "name": "Ultrafast"}));
+                        }
+                        fallback
+                    }
+                    None => Vec::new(),
+                }
+            };
+            for tier_val in &model_speeds {
+                if !all_speeds
+                    .iter()
+                    .any(|existing| existing["id"] == tier_val["id"])
+                {
+                    all_speeds.push(tier_val.clone());
                 }
             }
             let name = m["name"].as_str().unwrap_or(model_id);
@@ -569,12 +820,13 @@ pub(super) fn vendor_models(
                     name.into(),
                     "".into(),
                     Value::Array(efforts),
-                    speeds.clone(),
+                    Value::Array(model_speeds),
                 ),
                 default,
             ))
         })
         .collect();
+    let speeds = Value::Array(all_speeds);
     let discovered: Vec<_> = LEVELS
         .iter()
         .zip(levels)
@@ -681,7 +933,14 @@ pub fn company_custom_vendor_row(
         .efforts
         .as_ref()
         .map(|levels| levels.iter().map(|level| json!(level)).collect());
-    let mut row = vendor_models(id, engine, models, efforts.as_ref(), choices.fast);
+    let mut row = vendor_models_at(
+        id,
+        engine,
+        Some(base_url),
+        models,
+        efforts.as_ref(),
+        choices.fast,
+    );
     row["name"] = json!(name);
     row["base_url"] = json!(base_url);
     row["has_key"] = json!(has_key);
@@ -972,6 +1231,7 @@ pub(super) fn listed_model(m: &Value) -> Option<Value> {
     .into_iter()
     .find_map(|key| m[key].as_array())
     .or_else(|| reasoning["supported_efforts"].as_array());
+    let mut generic_efforts = false;
     let efforts = if let Some(values) = reported {
         json!(allowed
             .filter(|&level| values.iter().any(|value| value == level
@@ -984,6 +1244,15 @@ pub(super) fn listed_model(m: &Value) -> Option<Value> {
                 && (levels[**l]["supported"] == true || levels[**l] == true)
         });
         json!(supported.collect::<Vec<_>>())
+    } else if let Some(variants) = m["variants"].as_object() {
+        let supported: Vec<&str> = allowed
+            .filter(|&level| variants.contains_key(level))
+            .collect();
+        if supported.is_empty() {
+            Value::Null
+        } else {
+            json!(supported)
+        }
     } else if reasoning.is_object() {
         // OpenRouter uses explicit null for all effort values and omission for no selector.
         if reasoning
@@ -999,10 +1268,14 @@ pub(super) fn listed_model(m: &Value) -> Option<Value> {
             .iter()
             .any(|p| p == "reasoning_effort" || p == "reasoning")
         {
+            generic_efforts = true;
             json!(["low", "medium", "high"])
         } else {
             json!([])
         }
+    } else if m["thinking"].as_bool() == Some(true) {
+        generic_efforts = true;
+        json!(["low", "medium", "high"])
     } else {
         Value::Null
     };
@@ -1020,10 +1293,50 @@ pub(super) fn listed_model(m: &Value) -> Option<Value> {
             .as_str()
             .filter(|_| reasoning["default_enabled"] != false)
     });
-    Some(with_default_effort(
-        json!({"id":id,"name":name,"efforts":efforts}),
-        default,
-    ))
+    let mut row = with_default_effort(json!({"id":id,"name":name,"efforts":efforts}), default);
+    if generic_efforts {
+        row["generic_efforts"] = json!(true);
+    }
+    let reported_speeds = ["service_tiers", "serviceTiers", "speeds"]
+        .into_iter()
+        .find_map(|key| m[key].as_array())
+        .or_else(|| {
+            ["additional_speed_tiers", "additionalSpeedTiers"]
+                .into_iter()
+                .find_map(|key| m[key].as_array())
+        });
+    if let Some(tiers) = reported_speeds {
+        let mut parsed = Vec::new();
+        for entry in tiers {
+            let raw_id = entry["id"].as_str().or_else(|| entry.as_str());
+            if let Some(tier_val) =
+                raw_id.and_then(|raw| normalize_vendor_speed_tier("", raw, entry["name"].as_str()))
+            {
+                if !parsed
+                    .iter()
+                    .any(|existing: &Value| existing["id"] == tier_val["id"])
+                {
+                    parsed.push(tier_val);
+                }
+            }
+        }
+        row["speeds"] = Value::Array(parsed);
+    } else if let Some(supports_fast) = m["supportsFastMode"]
+        .as_bool()
+        .or_else(|| m["supports_fast_mode"].as_bool())
+    {
+        row["speeds"] = if supports_fast {
+            json!([{"id": "fast", "name": "Fast"}])
+        } else {
+            json!([])
+        };
+    } else if m["supported_parameters"]
+        .as_array()
+        .is_some_and(|params| params.iter().any(|p| p == "service_tier"))
+    {
+        row["has_service_tier"] = json!(true);
+    }
+    Some(row)
 }
 pub(super) fn vendor_client() -> &'static reqwest::Client {
     crate::http_client::no_redirect()
@@ -1455,7 +1768,11 @@ pub(super) fn google_models(body: Value) -> (Vec<Value>, BTreeSet<String>) {
             {
                 return None;
             }
-            let model = listed_model(&json!({"id":id, "name":row["displayName"]}))?;
+            let model = listed_model(&json!({
+                "id": id,
+                "name": row["displayName"],
+                "thinking": row["thinking"]
+            }))?;
             if GOOGLE_TRANSITIONS.contains(&id.as_str())
                 && methods.iter().any(|op| op == "countTokens")
             {
@@ -1896,9 +2213,10 @@ async fn save_vendor_in(
             &serde_json::from_str::<Vec<Value>>(&models).unwrap_or_default(),
         )?);
     }
+    let initial_fast = vendor_can_fast(id, &engine);
     tx.execute(
-        "INSERT INTO model_vendors(id,name,engine,base_url,models,error) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET name=excluded.name,engine=excluded.engine,base_url=excluded.base_url,models=excluded.models,error=excluded.error",
-        params![id, name, engine, base_url, models, error],
+        "INSERT INTO model_vendors(id,name,engine,base_url,models,error,fast) VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(id) DO UPDATE SET name=excluded.name,engine=excluded.engine,base_url=excluded.base_url,models=excluded.models,error=excluded.error",
+        params![id, name, engine, base_url, models, error, initial_fast],
     )?;
     let save_key = || {
         if write_key {
