@@ -685,7 +685,7 @@ pub(super) fn vendor_row(a: &App, r: &rusqlite::Row) -> rusqlite::Result<Value> 
     Ok(row)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(super) fn vendor_models(
     id: &str,
     engine: &str,

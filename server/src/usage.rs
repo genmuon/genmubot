@@ -386,6 +386,7 @@ fn cost(table: &HashMap<String, Price>, tally: &Tally, model: &str, speed: &str)
         .or_else(|| table.get(&format!("vertex_ai/{clean}")))
         .or_else(|| clean.rsplit_once('/').and_then(|(_, m)| table.get(m)))?;
     let tier = match speed {
+        "mixed" => return None,
         "fast" | "priority" | "performance" => price.fast,
         "ultrafast" => price.ultrafast,
         _ => None,
@@ -808,7 +809,7 @@ impl Usage {
                     table,
                     &tally,
                     model,
-                    launch["speed"].as_str().unwrap_or_default(),
+                    pricing_speed(launch, usage),
                     launch["vendor"].as_str(),
                 );
             }
@@ -1354,10 +1355,16 @@ fn workbench_run_rows(
     Ok((runs, bots))
 }
 
+fn pricing_speed<'a>(launch: &'a Value, usage: &'a Value) -> &'a str {
+    usage["pricing_speed"]
+        .as_str()
+        .or_else(|| launch["speed"].as_str())
+        .unwrap_or_default()
+}
+
 /// A saved run as a usage report reads it: its day, engine, model, the speed it is priced at,
 /// its tokens and, when it was paid by the call, whose key paid (empty when nothing says which).
-/// A CLI records its real speed only in its transcript, so only a bridge run is priced at its
-/// launch speed. `None` when the run reported no tokens.
+/// A CLI records its real speed only in its transcript. Older bridge runs have only launch speed.
 fn run_row(
     day: String,
     kind: &str,
@@ -1372,7 +1379,7 @@ fn run_row(
     // Cursor and Antigravity keep their own sign-in; a local vendor always runs on the bridge.
     let keyed = vendor.is_some() && matches!(provider, "claude" | "codex" | "opencode" | "gemini");
     let speed = if bridge {
-        launch["speed"].as_str().unwrap_or("")
+        pricing_speed(launch, usage)
     } else {
         ""
     };

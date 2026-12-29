@@ -1780,6 +1780,11 @@ async fn call_anthropic(
     let mut decoder = SseDecoder::default();
     let mut blocks: BTreeMap<usize, AnthropicBlockAcc> = BTreeMap::new();
     let mut usage = UsageTotals::default();
+    let mut speed = if compat.speed && config.speed.as_deref() == Some("fast") {
+        "fast"
+    } else {
+        "standard"
+    };
     let mut stop_reason: Option<String> = None;
     let mut done_marker = false;
     let mut saw_any_event = false;
@@ -1812,6 +1817,13 @@ async fn call_anthropic(
             } else {
                 v["type"].as_str().unwrap_or(ev.event.as_str())
             };
+            if let Some(tier) = v["usage"]["speed"]
+                .as_str()
+                .or_else(|| v["message"]["usage"]["speed"].as_str())
+                .and_then(pricing_speed)
+            {
+                speed = tier;
+            }
             match kind {
                 "message_start" => {
                     let u = &v["message"]["usage"];
@@ -2045,6 +2057,9 @@ async fn call_anthropic(
         )));
     }
 
+    if usage != UsageTotals::default() {
+        usage.pricing_speed = Some(speed);
+    }
     let mut outcome = ApiStepOutcome {
         usage,
         truncated: matches!(
@@ -2111,6 +2126,15 @@ struct OpenAiToolCallAcc {
     arguments: String,
 }
 
+fn pricing_speed(tier: &str) -> Option<&'static str> {
+    match tier {
+        "fast" | "performance" | "priority" => Some("fast"),
+        "ultrafast" => Some("ultrafast"),
+        "standard" | "default" => Some("standard"),
+        _ => None,
+    }
+}
+
 fn openai_service_tier<'a>(base_url: &str, speed: &'a str) -> Option<&'a str> {
     let trimmed = speed.trim();
     if trimmed.is_empty() {
@@ -2160,6 +2184,10 @@ async fn call_openai(
         .as_deref()
         == Some("api.openai.com");
     let cache_key = openai_prompt_cache_key(&config.model, system, workspace, session_id, turns);
+    let service_tier = config
+        .speed
+        .as_deref()
+        .and_then(|speed| openai_service_tier(&config.base_url, speed));
 
     let extra_secrets = crate::bridge_extras::web_search_secret_values();
     let mut response = send_sse_with_status(
@@ -2188,13 +2216,8 @@ async fn call_openai(
                 compat.service_tier,
             );
             let effort = config.effort.as_deref().filter(|_| compat.reasoning_effort);
-            let service_tier = config
-                .speed
-                .as_deref()
-                .filter(|_| compat.service_tier && !had_nitro)
-                .and_then(|speed| openai_service_tier(&config.base_url, speed));
             let mut body = json!({"model": wire_model.as_ref(),"stream":true});
-            if let Some(tier) = service_tier {
+            if let Some(tier) = service_tier.filter(|_| compat.service_tier && !had_nitro) {
                 body["service_tier"] = tier.into();
             }
             if compat.prompt_cache_key {
@@ -2355,6 +2378,10 @@ async fn call_openai(
     .await?;
 
     let mut decoder = SseDecoder::default();
+    let mut speed = service_tier
+        .filter(|_| compat.service_tier)
+        .and_then(pricing_speed)
+        .unwrap_or("standard");
     let mut stream = OpenAiStream {
         emitter: StreamBlockEmitter::with_message_id(msg_id.to_owned()),
         ..Default::default()
@@ -2389,6 +2416,13 @@ async fn call_openai(
                 }
                 let detail = extract_error_message(trimmed, api_key);
                 return Err(in_stream_error(&v["error"], &detail));
+            }
+            if let Some(tier) = v["service_tier"]
+                .as_str()
+                .or_else(|| v["response"]["service_tier"].as_str())
+                .and_then(pricing_speed)
+            {
+                speed = tier;
             }
             if responses {
                 match stream.response_event(&mut out_events, v, &mut compat.replay, api_key) {
@@ -2480,7 +2514,7 @@ async fn call_openai(
         text: text_buf,
         refusal: refusal_buf,
         calls: tool_calls,
-        usage,
+        mut usage,
         truncated: stream_truncated,
         ..
     } = stream;
@@ -2515,6 +2549,9 @@ async fn call_openai(
         )));
     }
 
+    if usage != UsageTotals::default() {
+        usage.pricing_speed = Some(speed);
+    }
     let mut outcome = ApiStepOutcome {
         usage,
         truncated: stream_truncated || finish_reason.as_deref() == Some("length"),

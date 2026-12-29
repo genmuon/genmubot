@@ -7894,9 +7894,12 @@ async fn api_bridge_sends_per_vendor_speed_tiers_and_falls_back_on_rejection() {
                     (
                         StatusCode::OK,
                         [("content-type", "text/event-stream")],
-                        Body::from(
-                            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
-                        ),
+                        Body::from(format!(
+                            "data: {}\n\ndata: [DONE]\n\n",
+                            json!({"choices":[{"delta":{"content":"ok"}}],
+                                "usage":{"prompt_tokens":5,"completion_tokens":1},
+                                "service_tier":(idx == 3).then_some("default")})
+                        )),
                     )
                         .into_response()
                 }
@@ -7907,17 +7910,27 @@ async fn api_bridge_sends_per_vendor_speed_tiers_and_falls_back_on_rejection() {
         spawn_mock_server(Router::new().route("/v1/chat/completions", post(openai_handler))).await;
     let ws = tempfile::tempdir().unwrap();
     let mut cfg = fixture_config(Protocol::OpenAi, format!("{openai_base}/v1"));
-    cfg.speed = Some("ultrafast".into());
-    let mut out = Vec::new();
-    execute_run(&cfg, ws.path(), "hi", "sk-fixture", None, &mut out)
-        .await
-        .unwrap();
+    for (requested, expected) in [
+        ("ultrafast", "standard"),
+        ("priority", "fast"),
+        ("performance", "standard"),
+    ] {
+        cfg.speed = Some(requested.into());
+        let (result, events) = fixture_run(&cfg, ws.path()).await;
+        result.unwrap();
+        let step = events.iter().find(|e| e["type"] == "assistant").unwrap();
+        let done = events.iter().find(|e| e["type"] == "result").unwrap();
+        assert_eq!(step["runtime"]["usage"]["pricing_speed"], expected);
+        assert_eq!(done["usage"]["pricing_speed"], expected);
+    }
     openai_srv.abort();
     {
         let reqs = openai_reqs.lock().unwrap();
-        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs.len(), 4);
         assert_eq!(reqs[0]["service_tier"], "ultrafast");
         assert!(reqs[1].get("service_tier").is_none());
+        assert_eq!(reqs[2]["service_tier"], "priority");
+        assert_eq!(reqs[3]["service_tier"], "performance");
     }
 
     // 2. Groq host maps Fast/priority to `service_tier: "performance"`, while OpenRouter `:nitro`
@@ -7997,17 +8010,10 @@ async fn api_bridge_sends_per_vendor_speed_tiers_and_falls_back_on_rejection() {
     let mut anth_cfg = fixture_config(Protocol::Anthropic, anth_base);
     anth_cfg.model = "claude-fable-5-2".into();
     anth_cfg.speed = Some("fast".into());
-    let mut anth_out = Vec::new();
-    execute_run(
-        &anth_cfg,
-        ws.path(),
-        "hi",
-        "sk-ant-fixture",
-        None,
-        &mut anth_out,
-    )
-    .await
-    .unwrap();
+    let (result, events) = fixture_run(&anth_cfg, ws.path()).await;
+    result.unwrap();
+    let done = events.iter().find(|e| e["type"] == "result").unwrap();
+    assert_eq!(done["usage"]["pricing_speed"], "standard");
     anth_srv.abort();
     {
         let reqs = anth_reqs.lock().unwrap();

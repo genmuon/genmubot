@@ -1888,6 +1888,41 @@ fn a_broken_output_does_not_hide_other_runs_or_block_an_upgrade() {
 }
 
 #[test]
+fn bridge_pricing_tracks_effective_speed_and_does_not_guess_a_mixed_rate() {
+    use crate::bridge_shared::UsageTotals;
+    let (_dir, usage) = fixture();
+    seed_prices(
+        &usage,
+        &json!({"test-model":{
+            "input_cost_per_token": 0.001, "output_cost_per_token": 0.01,
+            "provider_specific_entry":{"fast":2}
+        }}),
+    );
+    let mut estimate = usage.trace_estimator();
+    let mut spend = usage.run_spend("");
+    let mut total = UsageTotals::default();
+    for (speed, cost) in [("fast", 4.0), ("standard", 2.0)] {
+        let step = UsageTotals {
+            input_tokens: 1000,
+            output_tokens: 100,
+            pricing_speed: Some(speed),
+            ..Default::default()
+        };
+        total.add_from(&step);
+        let used = step.to_json(true);
+        for requested in ["priority", "performance"] {
+            let launch = json!({"model":"test-model","speed":requested});
+            let trace = estimate(&launch, &used).unwrap();
+            assert_eq!(trace["cost"], cost);
+            assert_eq!(spend("result", &used, &launch).unwrap().api_usd, cost);
+        }
+    }
+    let launch = json!({"model":"test-model","speed":"priority"});
+    let mixed = spend("result", &total.to_json(true), &launch).unwrap();
+    assert_eq!((mixed.tokens, mixed.api_unpriced), (2200, 2200));
+}
+
+#[test]
 fn run_spend_counts_every_token_and_only_paid_dollars() {
     let (_dir, usage) = fixture();
     seed_run_prices(&usage);
