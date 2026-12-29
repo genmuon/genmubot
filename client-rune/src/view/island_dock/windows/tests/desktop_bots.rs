@@ -1,0 +1,647 @@
+//! Run the shared windows through the same input dispatch as detached widgets.
+use super::*;
+use crate::model::Action;
+use rune::Runtime;
+
+fn screens() -> Vec<rune::Display> {
+    vec![rune::Display {
+        id: None,
+        name: None,
+        primary: true,
+        position: (0, 0),
+        size: (1920, 1080),
+        scale: 1.25,
+    }]
+}
+fn sync(rt: &mut Runtime<State>) {
+    rt.update(|s, tx| {
+        companions::poll_on(s, tx, screens);
+    });
+    rt.frame(0.);
+}
+
+fn setup() -> Runtime<State> {
+    let mut rt = runtime();
+    rt.state.bots_loaded = true;
+    rt.state.boot = json!({"_desktop_bots":true});
+    rt.state.bots = vec![
+        json!({"id":"art","name":"Studio","team":{"private":true}}),
+        json!({"id":"home","name":"Home","main":true}),
+        json!({"id":"room","provider":"room","members":["home","art"]}),
+        json!({"id":"unavailable","hidden":true}),
+    ];
+    rt.state.selected = Some("home".into());
+    sync(&mut rt);
+    rt
+}
+
+fn first(rt: &Runtime<State>) -> String {
+    rt.shared_window_keys()[0].to_string()
+}
+
+fn popup(rt: &Runtime<State>, face: &str) -> String {
+    rt.shared_window_keys()
+        .into_iter()
+        .find(|k| *k != face)
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn defaults_to_main_and_keeps_the_choice_after_hiding() {
+    let mut rt = setup();
+    assert_eq!(rt.shared_window_keys().len(), 1);
+    let face = first(&rt);
+    let saved = |rt: &Runtime<State>| {
+        serde_json::to_value(&rt.state.island_dock.companions.settings).unwrap()
+    };
+    assert!(saved(&rt)["places"]["home"].is_object());
+    for id in ["room", "unavailable", "art"] {
+        companions::toggle(&mut rt.state, id);
+    }
+    sync(&mut rt);
+    assert_eq!(rt.shared_window_keys().len(), 2);
+    let places = saved(&rt);
+    let frame = |id: &str| {
+        places["places"][id]["frame"]["position"][1]
+            .as_i64()
+            .unwrap()
+    };
+    assert!(frame("art").abs_diff(frame("home")) >= 100);
+    rt.state.island_dock.companions.set_enabled(false);
+    sync(&mut rt);
+    assert!(rt.shared_window_keys().is_empty());
+    rt.state.island_dock.companions.set_enabled(true);
+    sync(&mut rt);
+    assert_eq!(saved(&rt), places);
+    assert!(!rt.shared_window_keys().contains(&face.as_str()));
+    rt.state.bots.remove(0);
+    sync(&mut rt);
+    assert_eq!(rt.shared_window_keys().len(), 1);
+    rt.state.ready = false;
+    sync(&mut rt);
+    assert!(rt.shared_window_keys().is_empty());
+}
+
+#[test]
+fn a_carried_bot_follows_before_release_and_disposes_only_the_preview() {
+    let mut rt = setup();
+    rt.set_window_pixels(Some((680, 120)));
+    rt.state.bots.push(json!({"id":"guest","name":"Guest"}));
+    rt.frame(0.);
+    rt.settle_all();
+    let saved = |rt: &Runtime<State>| {
+        serde_json::to_value(&rt.state.island_dock.companions.settings).unwrap()
+    };
+    let before = saved(&rt);
+    let original = first(&rt);
+    for cancel in [true, false] {
+        let (x, y) = rt.find("bot-guest").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_move(x - 2., y);
+        rt.frame(0.);
+        assert_eq!(rt.shared_window_keys(), [original.as_str()]);
+        rt.pointer_move(x - 15., y);
+        rt.frame(0.);
+        let preview = popup(&rt, &original);
+        for at in [-8., 7., -144.] {
+            rt.pointer_move(at, y);
+            rt.frame(0.);
+            assert_eq!(rt.shared_window_keys().len(), 2);
+            assert_eq!(popup(&rt, &original), preview);
+            assert_eq!(saved(&rt), before);
+        }
+        rt.with_window(&preview, |w| {
+            w.frame(0.);
+            assert!(w.find("desktop-drag").is_some());
+            assert!(w.find("desktop-face").is_none());
+        })
+        .unwrap();
+        if cancel {
+            rt.cancel_pointer();
+        } else {
+            rt.pointer_move(x, y);
+            rt.pointer_up(x, y);
+        }
+        rt.frame(0.);
+        assert!(rt.state.bot_carried.is_none());
+        assert_eq!(rt.shared_window_keys(), [original.as_str()]);
+        assert_eq!(saved(&rt), before);
+        assert_eq!(rt.state.selected.as_deref(), Some("home"));
+    }
+}
+
+#[test]
+fn dropped_links_text_and_files_go_to_the_face_and_wait_for_send() {
+    let mut rt = setup();
+    let face = first(&rt);
+    rt.state.selected = Some("art".into());
+    rt.state.composer = rune::TextEdit::new("other");
+    rt.with_window(&face, |w| {
+        w.frame(0.);
+        w.drop_text("https://example.org/a", Some((40., 40.)));
+        w.frame(0.);
+    })
+    .unwrap();
+    sync(&mut rt);
+    assert_eq!(rt.state.selected.as_deref(), Some("home"));
+    assert_eq!(rt.state.composer.text, "https://example.org/a");
+    let panel = popup(&rt, &face);
+    rt.with_window(&panel, |w| {
+        w.frame(0.);
+        assert!(w.find("desktop-input").is_some());
+        w.drop_text("notes", Some((115., 108.)));
+        w.frame(0.);
+    })
+    .unwrap();
+    assert_eq!(rt.state.composer.text, "https://example.org/a\nnotes");
+    rt.with_window(&face, |w| {
+        w.frame(0.);
+        let at = w.find("desktop-face").unwrap();
+        let path = std::env::temp_dir().join("preview.png");
+        w.drag_files(vec![path.clone()], Some(at));
+        w.frame(0.);
+        assert_eq!(w.drop_hovered().as_deref(), Some("desktop-face"));
+        w.drop_files(vec![path], Some(at));
+        w.frame(0.);
+    })
+    .unwrap();
+    sync(&mut rt);
+    assert_eq!(rt.state.pending_uploads().len(), 1, "{:?}", rt.state.error);
+    assert!(
+        rt.state
+            .actions
+            .iter()
+            .any(|a| matches!(a,Action::UploadFiles{scope,files}
+        if scope.bot=="home" && files.len()==1))
+    );
+    assert!(
+        !rt.state
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::Send { .. }))
+    );
+    rt.state.select_bot("art".into());
+    sync(&mut rt);
+    assert_eq!(rt.state.composer.text, "other");
+    assert_eq!(rt.shared_window_keys().len(), 1);
+}
+
+fn right_click(rt: &mut Runtime<State>, face: &str) -> String {
+    rt.with_window(face, |w| {
+        w.frame(0.);
+        w.secondary_down(40., 40.);
+        w.secondary_up(40., 40.);
+        w.frame(0.);
+    })
+    .unwrap();
+    sync(rt);
+    popup(rt, face)
+}
+
+fn choose_action(rt: &mut Runtime<State>, face: &str, key: &str) {
+    let menu = right_click(rt, face);
+    rt.with_window(&menu, |w| press(w, key)).unwrap();
+    sync(rt);
+}
+
+#[test]
+fn hovering_invites_a_message_without_switching_until_invoked() {
+    let mut rt = setup();
+    let face = first(&rt);
+    rt.state.selected = Some("art".into());
+    rt.state.composer = rune::TextEdit::new("other draft");
+    rt.with_window(&face, |w| {
+        w.frame(0.);
+        w.pointer_move(40., 40.);
+        w.frame(0.18);
+    })
+    .unwrap();
+    sync(&mut rt);
+    assert_eq!(rt.shared_window_keys().len(), 1);
+    rt.with_window(&face, |w| {
+        w.frame(0.45);
+    })
+    .unwrap();
+    sync(&mut rt);
+    let hint = popup(&rt, &face);
+    assert_eq!(rt.state.selected.as_deref(), Some("art"));
+    assert!(rt.state.actions.is_empty());
+    rt.with_window(&face, |w| {
+        w.pointer_move(-1., -1.);
+        w.frame(0.);
+    })
+    .unwrap();
+    sync(&mut rt);
+    rt.with_window(&hint, |w| {
+        w.frame(0.);
+        assert!(w.find("desktop-input").is_none());
+        assert!(w.find("desktop-hint-open").is_some());
+        press(w, "desktop-hint-action");
+    })
+    .unwrap();
+    sync(&mut rt);
+    assert_eq!(rt.state.selected.as_deref(), Some("home"));
+    let editor = popup(&rt, &face);
+    rt.with_window(&editor, |w| {
+        w.frame(0.);
+        assert!(w.find("desktop-input").is_some());
+    })
+    .unwrap();
+    rt.state.select_bot("art".into());
+    assert_eq!(rt.state.composer.text, "other draft");
+}
+
+#[test]
+fn menu_goes_back_and_reminders_are_muted_for_one_bot_only() {
+    let mut rt = setup();
+    let face = first(&rt);
+    choose_action(&mut rt, &face, "desktop-switch");
+    let picker = popup(&rt, &face);
+    rt.with_window(&picker, |w| {
+        w.frame(0.);
+        assert!(w.find("desktop-switch-art").is_some());
+        assert!(w.find("desktop-switch-room").is_none());
+        press(w, "desktop-back");
+    })
+    .unwrap();
+    sync(&mut rt);
+    let menu = popup(&rt, &face);
+    rt.with_window(&menu, |w| {
+        press(w, "desktop-announce");
+        press(w, "desktop-close");
+    })
+    .unwrap();
+    sync(&mut rt);
+    let saved = serde_json::to_value(&rt.state.island_dock.companions.settings).unwrap();
+    assert_eq!(saved["quiet"], json!(["home"]));
+    rt.state.island_dock.companions.restore(&saved);
+    rt.state.bots[1]["unread"] = true.into();
+    rt.state.bots[1]["unread_cursor"] = 11.into();
+    sync(&mut rt);
+    assert_eq!(rt.shared_window_keys().len(), 1);
+    choose_action(&mut rt, &face, "desktop-announce");
+    let menu = popup(&rt, &face);
+    rt.with_window(&menu, |w| press(w, "desktop-close"))
+        .unwrap();
+    sync(&mut rt);
+    assert_eq!(rt.shared_window_keys().len(), 1);
+    rt.state.bots[1]["unread_cursor"] = 12.into();
+    sync(&mut rt);
+    assert_eq!(rt.shared_window_keys().len(), 2);
+}
+
+#[test]
+fn only_fresh_reader_activity_speaks_and_read_elsewhere_dismisses_it() {
+    let mut rt = setup();
+    rt.state.selected = Some("art".into());
+    rt.state.composer = rune::TextEdit::new("unfinished");
+    rt.state.island_dock.companions.set_enabled(false);
+    rt.state.bots[1]["unread"] = true.into();
+    rt.state.bots[1]["unread_cursor"] = 43.into();
+    rt.state.island_dock.companions.set_enabled(true);
+    sync(&mut rt);
+    let face = first(&rt);
+    for (cursor, unread) in [(43, true), (44, false), (43, true)] {
+        rt.state.bots[1]["unread_cursor"] = cursor.into();
+        rt.state.bots[1]["unread"] = unread.into();
+        sync(&mut rt);
+        assert_eq!(rt.shared_window_keys().len(), 1);
+    }
+    rt.state.bots[1]["unread_cursor"] = 45.into();
+    sync(&mut rt);
+    let hint = popup(&rt, &face);
+    rt.with_window(&hint, |w| {
+        w.frame(0.);
+        assert!(w.find("desktop-hint-close").is_some());
+        assert!(w.find("desktop-input").is_none());
+    })
+    .unwrap();
+    assert_eq!(rt.state.selected.as_deref(), Some("art"));
+    assert_eq!(rt.state.composer.text, "unfinished");
+    assert!(rt.state.actions.is_empty());
+    rt.state.bots[1]["unread"] = false.into();
+    sync(&mut rt);
+    assert_eq!(rt.shared_window_keys().len(), 1);
+    rt.state.waiting = vec![approval()];
+    rt.state.bots[1]["pending_actions"] = 1.into();
+    sync(&mut rt);
+    let hint = popup(&rt, &face);
+    rt.with_window(&hint, |w| press(w, "desktop-hint-action"))
+        .unwrap();
+    sync(&mut rt);
+    assert!(
+        rt.state
+            .island_dock
+            .companions
+            .reviewing("pending", "accepted-payload")
+    );
+    assert_eq!(rt.state.selected.as_deref(), Some("art"));
+    assert!(rt.state.actions.is_empty());
+}
+
+#[test]
+fn a_new_reply_does_not_replace_the_editor_or_replay_on_close() {
+    let mut rt = setup();
+    let face = first(&rt);
+    choose_action(&mut rt, &face, "desktop-chat");
+    let editor = popup(&rt, &face);
+    rt.state.composer = rune::TextEdit::new("a draft");
+    rt.state.bots[1]["unread"] = true.into();
+    rt.state.bots[1]["unread_cursor"] = 20.into();
+    rt.state.bots[1]["unread_failed"] = true.into();
+    sync(&mut rt);
+    assert_eq!(popup(&rt, &face), editor);
+    rt.with_window(&editor, |w| press(w, "desktop-close"))
+        .unwrap();
+    sync(&mut rt);
+    assert_eq!(rt.shared_window_keys().len(), 1);
+    assert_eq!(rt.state.composer.text, "a draft");
+}
+
+#[test]
+fn selecting_a_region_never_navigates_or_sends_before_a_successful_capture() {
+    let mut rt = setup();
+    let face = first(&rt);
+    rt.state.selected = Some("art".into());
+    rt.state.composer = rune::TextEdit::new("not sent");
+    for exit in ["escape", "secondary", "drag", "account"] {
+        rt.update(|s, tx| companions::capture::begin(s, "home", tx, &screens()));
+        sync(&mut rt);
+        let surface = popup(&rt, &face);
+        rt.with_window(&surface, |w| {
+            w.frame(0.);
+            w.pointer_move(67., 87.);
+            w.frame(0.);
+            assert!(w.find("desktop-region-marker").is_some());
+            assert!(w.find("desktop-region-target").is_none());
+            match exit {
+                "escape" => {
+                    w.key(rune::KeyEvent::from(rune::Key::Escape));
+                }
+                "secondary" => {
+                    w.secondary_down(67., 87.);
+                    w.secondary_up(67., 87.);
+                }
+                "drag" => {
+                    w.pointer_down(67., 87.);
+                    w.pointer_move(405., 222.);
+                    w.frame(0.);
+                    assert!(w.find("desktop-region-target").is_some());
+                    w.pointer_up(405., 222.);
+                }
+                _ => {
+                    w.state.backend_session = Some(23);
+                }
+            }
+            w.frame(0.);
+        })
+        .unwrap();
+        sync(&mut rt);
+        assert_eq!(rt.shared_window_keys().len(), 1, "{exit}");
+        assert_eq!(rt.state.selected.as_deref(), Some("art"));
+        assert_eq!(rt.state.composer.text, "not sent");
+        assert!(rt.state.pending_uploads().is_empty());
+        assert!(rt.state.actions.is_empty());
+    }
+}
+
+#[test]
+fn cancelling_a_selection_restores_the_same_editor() {
+    let mut rt = setup();
+    let face = first(&rt);
+    choose_action(&mut rt, &face, "desktop-chat");
+    let editor = popup(&rt, &face);
+    rt.state.composer = rune::TextEdit::new("keep this");
+    rt.update(|s, tx| companions::capture::begin(s, "home", tx, &screens()));
+    sync(&mut rt);
+    let surface = rt
+        .shared_window_keys()
+        .into_iter()
+        .find(|k| *k != face && *k != editor)
+        .unwrap()
+        .to_owned();
+    rt.with_window(&surface, |w| {
+        w.frame(0.);
+        w.key(rune::KeyEvent::from(rune::Key::Escape));
+        w.frame(0.);
+    })
+    .unwrap();
+    sync(&mut rt);
+    assert_eq!(popup(&rt, &face), editor);
+    assert_eq!(rt.state.composer.text, "keep this");
+    assert!(rt.state.actions.is_empty());
+}
+
+fn approval() -> Value {
+    json!({"id":"pending","home":"home","bot_id":"home","status":"pending",
+           "can_decide":true,"payload_hash":"accepted-payload","connector":"github",
+           "request":{"connector":"github","method":"POST","path":"/repos/example/site/issues",
+               "body":{"title":"Weekly review"}}})
+}
+
+#[test]
+fn approval_matches_identity_and_payload_without_navigating() {
+    for (button, approved) in [("approve-pending", true), ("reject-pending", false)] {
+        let mut rt = setup();
+        let face = first(&rt);
+        rt.state.selected = Some("art".into());
+        rt.state.waiting = vec![approval()];
+        sync(&mut rt);
+        choose_action(&mut rt, &face, "desktop-review");
+        sync(&mut rt);
+        let panel = popup(&rt, &face);
+        rt.with_window(&panel, |w| press(w, button)).unwrap();
+        assert_eq!(rt.state.selected.as_deref(), Some("art"));
+        assert!(rt.state.actions.iter().any(|a|matches!(a,Action::Approve{bot,id,payload_hash,allow}
+            if bot=="home" && id=="pending" && payload_hash=="accepted-payload" && *allow==approved)));
+    }
+}
+
+#[test]
+fn a_stale_approval_closes_on_revocation_expiry_and_replacement() {
+    for (field, value) in [
+        ("payload_hash", json!("new")),
+        ("status", json!("executed")),
+        ("can_decide", json!(false)),
+        ("expires_at", json!(1)),
+        ("home", json!("art")),
+    ] {
+        let mut rt = setup();
+        let face = first(&rt);
+        rt.state.waiting = vec![approval()];
+        sync(&mut rt);
+        choose_action(&mut rt, &face, "desktop-review");
+        sync(&mut rt);
+        assert_eq!(rt.shared_window_keys().len(), 2);
+        rt.state.waiting[0][field] = value;
+        sync(&mut rt);
+        assert_eq!(rt.shared_window_keys().len(), 1, "{field}");
+        assert!(
+            !rt.state
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::Approve { .. }))
+        );
+    }
+}
+
+#[test]
+fn right_click_hides_only_this_bot_and_keeps_its_identity() {
+    let mut rt = setup();
+    let face = first(&rt);
+    let menu = right_click(&mut rt, &face);
+    rt.with_window(&menu, |w| press(w, "desktop-hide")).unwrap();
+    sync(&mut rt);
+    assert!(rt.shared_window_keys().is_empty());
+    assert!(!rt.state.island_dock.companions.enabled());
+    assert_eq!(rt.state.bots.len(), 4);
+    assert!(rt.state.actions.is_empty());
+}
+
+#[test]
+fn review_takes_priority_over_an_open_draft_and_preserves_it() {
+    let mut rt = setup();
+    let face = first(&rt);
+    choose_action(&mut rt, &face, "desktop-chat");
+    sync(&mut rt);
+    rt.with_window(&face, |w| {
+        for _ in 0..10 {
+            w.frame(0.1);
+        }
+    })
+    .unwrap();
+    rt.state.composer = rune::TextEdit::new("still writing");
+    rt.state.waiting = vec![approval()];
+    sync(&mut rt);
+    choose_action(&mut rt, &face, "desktop-review");
+    sync(&mut rt);
+    let panel = popup(&rt, &face);
+    rt.with_window(&panel, |w| press(w, "reject-pending"))
+        .unwrap();
+    assert_eq!(rt.state.composer.text, "still writing");
+    assert!(
+        !rt.state
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::Send { .. }))
+    );
+}
+
+#[test]
+fn a_different_account_or_thread_cannot_receive_input_from_an_open_panel() {
+    for changed_session in [false, true] {
+        let mut rt = setup();
+        let face = first(&rt);
+        choose_action(&mut rt, &face, "desktop-chat");
+        sync(&mut rt);
+        let panel = popup(&rt, &face);
+        if changed_session {
+            rt.state.backend_session = Some(2);
+        } else {
+            rt.state.thread = Some("second".into());
+        }
+        sync(&mut rt);
+        assert!(!rt.shared_window_keys().contains(&panel.as_str()));
+        assert!(
+            !rt.state
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::Send { .. }))
+        );
+    }
+}
+
+#[test]
+fn widget_drop_preserves_the_source_and_the_other_bots_draft() {
+    let mut rt = setup();
+    let face = first(&rt);
+    rt.state.selected = Some("art".into());
+    rt.state.composer = rune::TextEdit::new("unfinished");
+    let item = || crate::view::chat_drop::Item::Card {
+        island: "item".into(),
+        name: "Counter".into(),
+        quote: "Shared".into(),
+        card: crate::view::source_card::summary("widget", "Counter", "Shared"),
+    };
+    rt.update(|s, tx| companions::drop_item(s, "home", item(), tx));
+    sync(&mut rt);
+    assert_eq!(rt.state.selected.as_deref(), Some("home"));
+    assert!(item().included(&rt.state));
+    assert!(rt.state.composer.text.is_empty());
+    assert!(
+        !rt.state
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::Send { .. }))
+    );
+    let ask = popup(&rt, &face);
+    rt.with_window(&ask, |w| {
+        w.frame(0.);
+        assert!(w.find("desktop-input").is_some());
+    })
+    .unwrap();
+    rt.state.select_bot("art".into());
+    sync(&mut rt);
+    assert_eq!(rt.state.composer.text, "unfinished");
+    assert!(!item().included(&rt.state));
+}
+
+#[test]
+fn a_single_available_bot_needs_no_switch_menu() {
+    let mut rt = setup();
+    rt.state.bots.remove(0);
+    sync(&mut rt);
+    let face = first(&rt);
+    let menu = right_click(&mut rt, &face);
+    rt.with_window(&menu, |w| {
+        w.frame(0.);
+        assert!(w.find("desktop-switch").is_none());
+        assert!(w.find("desktop-settings").is_some());
+        assert!(w.find("desktop-hide").is_some());
+    })
+    .unwrap();
+}
+
+#[test]
+fn a_letter_uses_its_original_mailbox_but_the_faces_own_conversation() {
+    use crate::mail_operations::{MailAction, MailRef, MailStatus, Mailbox};
+    let mut rt = setup();
+    rt.state.selected = Some("art".into());
+    rt.state.mail.session = Some(0);
+    rt.state.mail.boxes.insert(
+        "work".into(),
+        Mailbox {
+            status: Some(MailStatus {
+                address: Some("inbox@example.invalid".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    let scope = rt.state.mail.folder_scope("work", "INBOX").unwrap();
+    let letter = MailRef {
+        island: "work".into(),
+        folder: "INBOX".into(),
+        id: "123".into(),
+    };
+    let item = crate::view::chat_drop::Item::Letter(letter.clone(), scope);
+    assert!(item.available(&rt.state));
+    rt.update(|s, tx| companions::drop_item(s, "home", item, tx));
+    sync(&mut rt);
+    assert_eq!(rt.state.selected.as_deref(), Some("home"));
+    assert_eq!(rt.state.mail.current, None);
+    let Some(MailAction::ToChat { transfer, .. }) = rt.state.mail.actions.pop_front() else {
+        panic!("the original letter must use the normal mail transfer");
+    };
+    assert_eq!(transfer.reference, letter);
+    assert_eq!(transfer.account.as_deref(), Some("inbox@example.invalid"));
+    assert_eq!(transfer.target.bot, "home");
+    assert_eq!(transfer.target.key, rt.state.draft_key());
+    assert!(
+        !rt.state
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::Send { .. }))
+    );
+}

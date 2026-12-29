@@ -618,7 +618,7 @@ pub(in crate::view) fn sent_chips(s: &State, mentions: &Value, k: &Kit) -> Optio
     Some(line)
 }
 
-pub(super) fn chips(s: &State, k: &Kit) -> El {
+pub(in crate::view) fn chips(s: &State, k: &Kit) -> El {
     let Some(mentions) = s.selected_references().mentions else {
         return el();
     };

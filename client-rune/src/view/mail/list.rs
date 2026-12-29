@@ -1036,7 +1036,7 @@ pub(super) fn mail_row(s: &View<'_>, k: &Kit, item: &Summary) -> El {
                             drag.data = 1.0;
                             s.mail.dragging = Some(reference.clone());
                         }
-                        crate::view::chat_drop::track_cross(s, loc.workbench, drag, |s| {
+                        crate::view::chat_drop::track_cross(s, loc.workbench, drag, tx, |s| {
                             Some(crate::view::chat_drop::Item::Letter(
                                 reference.clone(),
                                 s.mail.scope()?,
@@ -1056,8 +1056,7 @@ pub(super) fn mail_row(s: &View<'_>, k: &Kit, item: &Summary) -> El {
                     if drag.data < 1.0 {
                         return;
                     }
-                    let target = (!drag.cancelled()).then_some(loc.workbench).flatten();
-                    crate::view::chat_drop::finish(s, target, tx);
+                    crate::view::chat_drop::finish(s, loc.workbench, drag, false, tx);
                 }
             }
         }));

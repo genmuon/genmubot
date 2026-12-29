@@ -1986,3 +1986,41 @@ fn receipts_open_for_the_requester_without_decision_controls() {
         }
     }
 }
+
+#[test]
+fn unknown_sender_allows_retry_or_rejection_but_never_sends_mail() {
+    let mut state = State {
+        backend_session: Some(7),
+        ..State::default()
+    };
+    state.mail.session = Some(7);
+    let mut rt = runtime_in(
+        state,
+        json!({"id":"out","connector":"mail","status":"pending","payload_hash":"h",
+            "request":{"method":"POST","path":"/unopened/send","body":{
+                "to":"to@example.invalid","text":"正文"}}}),
+    );
+    rt.update(|s, _| {
+        s.mail.actions.clear();
+        let b = s.mail.boxes.get_mut("unopened").unwrap();
+        b.approval_reads.values_mut().next().unwrap().1 = Some(Value::Null);
+    });
+    rt.frame(0.);
+    assert_eq!(
+        fact_value(&rt, "approval-mail-sender").as_deref(),
+        Some("未连接")
+    );
+    assert!(rt.find("reject-out").is_some());
+    tap(&mut rt, "approve-out");
+    assert!(rt.state.actions.is_empty());
+    assert!(rt.state.mail.actions.is_empty());
+    tap(&mut rt, "retry-letter-out");
+    assert!(matches!(
+        rt.state.mail.actions.front(),
+        Some(MailAction::ReadApproval {scope, ids:None}) if scope.island=="unopened" && scope.session==7
+    ));
+    assert_eq!(
+        fact_value(&rt, "approval-mail-sender").as_deref(),
+        Some("正在读取")
+    );
+}

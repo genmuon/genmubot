@@ -36,6 +36,7 @@ pub(crate) mod edge;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod instance;
 pub mod notifications;
+pub(crate) mod region;
 #[cfg(updates)]
 mod release_notes;
 #[cfg(any(updates, target_os = "ios", target_os = "android"))]
@@ -251,7 +252,7 @@ fn reply_to(
 }
 
 /// Opens the conversation a native notification points at.
-fn go_to(state: &mut State, target: notifications::Target) {
+pub(crate) fn go_to(state: &mut State, target: notifications::Target) {
     if state.fixture || !state.ready {
         return;
     }

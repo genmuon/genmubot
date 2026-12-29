@@ -19,6 +19,7 @@ const NAVIGATION_KEYS: &[&str] = &[
     "chatSide",
     "shelfPreferences",
     "desktopWidgets",
+    "desktopBots",
     "replyCards",
     "usageNarrow",
     "selectionBar",
@@ -336,11 +337,16 @@ mod tests {
         profile
             .save_snapshot(
                 &a,
-                &serde_json::json!({"modelHistory":[{"model":"version-a"}],"shelfPreferences":{"combinations":{"bot":["inbox","notion"]}},"drafts":{"bot":"private-a"},"selected":"bot","selectionBar":["copy","bot:b"],"desktopWidgets":{"timer":{"frame":null}},"dockLayouts":{"writing":{"columns":[["bots"]]}},"replyCards":{"edits":[["reply-1",{"read":true}]],"pins":[{"source":"private reply"}]}}),
+                &serde_json::json!({"modelHistory":[{"model":"version-a"}],"shelfPreferences":{"combinations":{"bot":["inbox","notion"]}},"drafts":{"bot":"private-a"},"selected":"bot","selectionBar":["copy","bot:b"],"desktopBots":{"hidden":true,"bots":["bot"]},"desktopWidgets":{"timer":{"frame":null}},"dockLayouts":{"writing":{"columns":[["bots"]]}},"replyCards":{"edits":[["reply-1",{"read":true}]],"pins":[{"source":"private reply"}]}}),
             )
             .unwrap();
         let loaded = Preferences::load(Some(home.path())).unwrap();
         assert_eq!(loaded.navigation(&a)["drafts"]["bot"], "private-a");
+        assert_eq!(loaded.navigation(&a)["desktopBots"]["bots"][0], "bot");
+        assert_eq!(loaded.navigation(&a)["desktopBots"]["hidden"], true);
+        assert!(crate::workbench_preferences(&loaded.navigation(&a))
+            .get("desktopBots")
+            .is_none());
         assert_eq!(
             loaded.navigation(&a)["shelfPreferences"]["combinations"]["bot"],
             serde_json::json!(["inbox", "notion"])
@@ -490,7 +496,7 @@ mod tests {
             .is_err());
         profile.save_snapshot(&scope, &navigation).unwrap();
         assert!(profile.navigation(&scope).get("composerHeight").is_none());
-        assert_eq!(NAVIGATION_KEYS.len(), 16);
+        assert_eq!(NAVIGATION_KEYS.len(), 17);
     }
 
     #[test]

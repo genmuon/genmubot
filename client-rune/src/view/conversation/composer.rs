@@ -18,7 +18,7 @@ fn has_draft_content(s: &State) -> bool {
         || !s.selected_repositories().is_empty()
 }
 
-pub(super) fn composer_send_enabled(s: &State) -> bool {
+pub(in crate::view) fn composer_send_enabled(s: &State) -> bool {
     conversation_send_ready(s)
         && !s.long_send_active()
         && s.attachments_ready()
@@ -26,7 +26,7 @@ pub(super) fn composer_send_enabled(s: &State) -> bool {
         && has_draft_content(s)
 }
 
-fn submits_on_enter(s: &State, event: &rune::KeyEvent) -> bool {
+pub(in crate::view) fn submits_on_enter(s: &State, event: &rune::KeyEvent) -> bool {
     !cfg!(any(target_os = "ios", target_os = "android"))
         && if s.send_key == "mod" {
             event.mods.cmd || event.mods.ctrl
@@ -35,7 +35,7 @@ fn submits_on_enter(s: &State, event: &rune::KeyEvent) -> bool {
         }
 }
 
-fn chat_text_input(
+pub(in crate::view) fn chat_text_input(
     k: &Kit,
     edit: &rune::TextEdit,
     style: rune::TextStyle,

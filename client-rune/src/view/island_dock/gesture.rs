@@ -8,6 +8,7 @@ const NEEDS_BESIDE: f32 = 600.0;
 
 pub(super) struct Carry {
     id: String,
+    shelf: bool,
     stays: bool,
     preview: Option<windows::Preview>,
     pub(super) moved: bool,
@@ -20,9 +21,29 @@ pub(super) struct Carry {
     owner: Option<String>,
 }
 
-pub(super) fn preview_id<'a>(s: &'a State, key: Option<&str>) -> Option<&'a String> {
+pub(super) fn preview<'a>(
+    s: &'a State,
+    key: Option<&str>,
+) -> Option<(&'a String, &'a windows::Preview)> {
     let c = s.island_dock.carry.as_ref()?;
-    (c.session == s.backend_session && c.preview.as_ref()?.follows(key?)).then_some(&c.id)
+    let preview = c.preview.as_ref()?;
+    (c.session == s.backend_session && preview.follows(key?)).then_some((&c.id, preview))
+}
+
+pub(super) fn presented(s: &mut State, key: &str) -> bool {
+    let Some(c) = &mut s.island_dock.carry else {
+        return false;
+    };
+    let Some(p) = c.preview.as_mut().filter(|p| p.follows(key) && p.live()) else {
+        return false;
+    };
+    if c.session != s.backend_session {
+        return false;
+    }
+    p.shown = true;
+    p.expand();
+    c.opacity.set(0.);
+    true
 }
 
 #[derive(PartialEq)]
@@ -193,6 +214,7 @@ fn bind_source(
                 drag.set_data_xy([drag.start_x, drag.w]);
                 s.island_dock.carry = Some(Carry {
                     id: id.clone(),
+                    shelf,
                     stays: glance::link(s, &id).is_some()
                         || (shelf && glance::group(s, &id).is_some()),
                     preview: None,
@@ -261,28 +283,30 @@ fn bind_source(
                 .screen_point()
                 .filter(|_| can_detach && !on_rail && !detached(s, &id));
             let detach = detach || (pane.is_none() && pv_pt.is_some() && at_edge(28.0 * zoom));
+            // A bookmark can belong to a pane that is already open. Its grab
+            // point is relative to the small tab, not the pane beside it.
+            let pane = pane.filter(|_| !shelf);
             let over = (moved && !on_rail && !detach && !carry.stays)
                 .then(|| target(s, &carry, chat_drop::pointer(s, drag), &lanes))
                 .flatten();
             let only_pos = carry.over == over && carry.sort == sort && (!shelf || carry.moved);
             (carry.moved, carry.sort) = (carry.moved | moved, sort);
-            let wants_pv = pv_pt.is_some_and(|pt| {
-                detach
-                    || (pane.is_some()
-                        && (carry
-                            .preview
-                            .as_ref()
-                            .is_some_and(|p| p.reaches_edge([x, y], vp))
-                            || windows::Preview::begin(s, pane, carry.start, pt, tx.scale())
-                                .reaches_edge([x, y], vp)))
-            });
-            if let Some(pt) = pv_pt.filter(|_| wants_pv) {
+            if let Some(pt) = pv_pt {
                 let pv = carry.preview.get_or_insert_with(|| {
                     windows::Preview::begin(s, pane, carry.start, pt, tx.scale())
                 });
-                pv.follow(pt, tx.scale());
-                if !pv.live() && drag.phase == Phase::Move {
-                    pv.show(s, &id, tx);
+                let near = if pane.is_some() {
+                    pv.near_edge([x, y], vp, [drag.dx, drag.dy])
+                } else {
+                    at_edge(if pv.live() { 72. } else { 48. } * zoom)
+                };
+                if detach || near {
+                    pv.follow(pt, tx.scale());
+                    if !pv.live() && drag.phase == Phase::Move {
+                        pv.show(s, &id, shelf, tx);
+                    }
+                } else {
+                    carry.preview = None;
                 }
             } else {
                 carry.preview = None;
@@ -298,10 +322,10 @@ fn bind_source(
                 }
                 carry.shift.set([dx, dy]);
                 carry.opacity.set(
-                    if carry.preview.as_ref().is_some_and(windows::Preview::live) {
+                    if carry.preview.as_ref().is_some_and(|p| p.shown && p.live()) {
                         0.
                     } else {
-                        0.9
+                        1.
                     },
                 );
                 s.island_dock.carry = Some(carry);
@@ -355,7 +379,7 @@ pub(super) fn lift(s: &State, id: &str, shelf: bool, element: El) -> El {
         .island_dock
         .carry
         .as_ref()
-        .filter(|c| c.id == id && (shelf || !c.stays))
+        .filter(|c| c.id == id && c.shelf == shelf && (shelf || !c.stays))
     else {
         return element;
     };
@@ -369,6 +393,10 @@ pub(super) fn lift(s: &State, id: &str, shelf: bool, element: El) -> El {
 pub(in crate::view) fn ends_drag(s: &mut State, id: &str, tx: &rune::Tx) -> bool {
     tx.press_point().is_some()
         && (carried(s, id) || s.island_dock.dropped.take().as_deref() == Some(id))
+}
+
+pub(super) fn carried_bookmark(s: &State, id: &str) -> bool {
+    s.island_dock.carry.as_ref().is_some_and(|c| c.shelf) && carried(s, id)
 }
 
 pub(super) fn carried(s: &State, id: &str) -> bool {
@@ -455,13 +483,40 @@ mod tests {
             rt.frame(0.);
             let edge = size.0 - 28. * zoom / 100.;
             let y = size.1 * 0.5;
-            rt.pointer_move(edge - 1., y);
+            rt.pointer_move(edge - 42., y);
             rt.frame(0.);
             assert!(rt.shared_window_keys().is_empty());
-            rt.pointer_move(edge + 1., y);
+            rt.pointer_move(edge - 1., y);
             rt.frame(0.);
-            assert!(rt.find("dock-drop-indicator").is_none());
+            let warm = rt.shared_window_keys()[0].to_owned();
+            assert!(rt.state.island_dock.windows.is_empty());
+            rt.pointer_up(edge - 1., y);
+            rt.frame(0.);
+            assert!(
+                rt.shared_window_keys().is_empty(),
+                "warming up must not detach"
+            );
+
+            let (x, start_y) = rt.find("island-bookmark-one").unwrap();
+            rt.pointer_down(x, start_y);
+            rt.frame(0.);
+            rt.pointer_move(edge - 1., y);
+            rt.frame(0.);
             let key = rt.shared_window_keys()[0].to_owned();
+            assert_ne!(warm, key);
+            // The previous preview can finish presenting during the next drag.
+            assert!(!presented(&mut rt.state, &warm));
+            let opacity = rt.state.island_dock.carry.as_ref().unwrap().opacity.clone();
+            assert_eq!(opacity.get(), 1.);
+            assert!(presented(&mut rt.state, &key));
+            assert_eq!(opacity.get(), 0.);
+            for at in [edge + 1., edge - 22. * zoom / 100., edge + 1.] {
+                rt.pointer_move(at, y);
+                rt.frame(0.);
+                assert_eq!(rt.shared_window_keys(), [key.as_str()]);
+                assert_eq!(opacity.get(), 0.);
+            }
+            assert!(rt.find("dock-drop-indicator").is_none());
             rt.pointer_up(edge + 1., y);
             rt.frame(0.);
             assert_eq!(rt.state.island_dock.window("one").unwrap().key(), key);

@@ -1793,6 +1793,7 @@ pub(crate) enum Event {
         value: Result<Value, String>,
     },
     Sent {
+        task_id: Option<String>,
         key: String,
         sent: String,
         attachment_ids: Vec<String>,
@@ -2391,6 +2392,7 @@ fn saved(state: &State) -> Value {
     let mut saved = json!({"selected":state.help_return.as_ref().or(state.selected.as_ref()),"selectionCleared":state.selection_explicitly_cleared,"threadOf":state.thread_of,"modelHistory":state.model_history,"drafts":drafts,"composerHeight":state.composer_height,"pending":state.pending,"islandOrder":state.island_dock.order,"foldedGroups":state.folded_groups,"dockColumns":state.island_dock.layout.columns,"dockLayouts":state.island_dock.layouts,"shelfPreferences":state.island_dock.glance.saved,"desktopWidgets":state.island_dock.windows,"replyCards":state.replies.saved(),"dockPanel":state.island_dock.panel,"dockSecondWidth":state.island_dock.layout.second,"dockHeights":state.island_dock.layout.heights,"projectUpdateRepos":state.repositories.chosen,"projectUpdateCount":state.repositories.pr_count,"theme":if state.dark {"dark"}else{"light"},"language":state.language,"developerMode":if state.developer {"on"}else{"off"},"glassMode":state.glass_mode,"colourTheme":state.colour_theme,"glassTint":state.glass_tint,"fontSize":state.font_size,"uiSize":state.ui_size,"avatarsOwner":state.avatars_owner,"ownerBar":state.owner_bar,"usageEdgeHidden":state.usage_edge_hidden,"selectionBar":state.selection_bar,"usageNarrow":!state.usage.wide,"avatarsBot":state.avatars_bot,"notify":if state.notify {"on"}else{"off"},"notificationPreview":state.notification_preview,"send":state.send_key,"themeMode":state.theme_mode,"downloadFolder":state.download_folder});
     // One more key above is more than the macro takes.
     saved["chatSide"] = json!(state.chat_side_saved);
+    saved["desktopBots"] = json!(state.island_dock.companions.settings);
     if let Some(unsent) = crate::view::space::unsent(state) {
         saved["unsent"] = unsent;
     }
@@ -2669,6 +2671,7 @@ fn preferences_fingerprint(state: &State) -> (u64, u64) {
     state.ui_size.to_bits().hash(&mut h);
     state.avatars_owner.hash(&mut h);
     state.owner_bar.hash(&mut h);
+    let _ = serde_json::to_writer(HashWriter(&mut h), &state.island_dock.companions.settings);
     state.usage_edge_hidden.hash(&mut h);
     state.selection_bar.hash(&mut h);
     state.usage.wide.hash(&mut h);
@@ -3033,18 +3036,15 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 if state.replies.revision != 0 {
                     value["replyCards"] = current["replyCards"].clone();
                 }
-                // Same-workbench reconnect: preserve live desktopWidgets and shelfPreferences
-                // directly if still loaded, or from the pre-reset snapshot captured before
-                // SessionReset cleared island_dock.
-                if bridge.preferences_loaded {
-                    value["desktopWidgets"] = current["desktopWidgets"].clone();
-                    value["shelfPreferences"] = current["shelfPreferences"].clone();
-                } else if bridge.last_preferences.is_object() {
-                    if let Some(widgets) = bridge.last_preferences.get("desktopWidgets") {
-                        value["desktopWidgets"] = widgets.clone();
-                    }
-                    if let Some(shelf) = bridge.last_preferences.get("shelfPreferences") {
-                        value["shelfPreferences"] = shelf.clone();
+                // Only a same-workbench reconnect may reuse the desktop layout.
+                let local = if bridge.preferences_loaded {
+                    &current
+                } else {
+                    &bridge.last_preferences
+                };
+                for key in ["desktopWidgets", "desktopBots", "shelfPreferences"] {
+                    if let Some(saved) = local.get(key) {
+                        value[key] = saved.clone();
                     }
                 }
             }
@@ -3135,6 +3135,7 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 let current = saved(state);
                 json!({
                     "desktopWidgets": current["desktopWidgets"],
+                    "desktopBots": current["desktopBots"],
                     "shelfPreferences": current["shelfPreferences"],
                 })
             } else {
@@ -4650,11 +4651,17 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
         }
         Event::Panel { path, value } => apply_displayed_panel(state, path, value, tx),
         Event::Sent {
+            task_id,
             key,
             sent,
             attachment_ids,
             snapshot,
-        } => apply_sent(state, key, sent, attachment_ids, *snapshot),
+        } => {
+            if let Some(task) = task_id {
+                crate::view::island_dock::companions::accepted(state, &key, task);
+            }
+            apply_sent(state, key, sent, attachment_ids, *snapshot)
+        }
         Event::WidgetSent {
             scope,
             key,
@@ -7036,6 +7043,7 @@ fn apply_layout(state: &mut State, value: &Value) {
     state.island_dock.glance.restore(&value["shelfPreferences"]);
     state.replies = crate::view::widget::Replies::restore(&value["replyCards"]);
     state.island_dock.restore_windows(&value["desktopWidgets"]);
+    state.island_dock.companions.restore(&value["desktopBots"]);
     state.selection_bar = match value["selectionBar"].as_array() {
         Some(picks) => crate::view::selection_bar::one_ask(
             picks
@@ -7677,6 +7685,7 @@ mod unread_divider_tests {
                     apply_queued_promoted(s, scope);
                 } else {
                     let event = Event::Sent {
+                        task_id: None,
                         key: s.draft_key(),
                         sent: "Earlier".into(),
                         attachment_ids: vec![],

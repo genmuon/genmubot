@@ -185,6 +185,96 @@ pub(super) fn ask_select(s: &State, k: &Kit, layer: Option<&mut Vec<El>>) -> El 
     )
 }
 
+fn desktop_bots(s: &State, k: &Kit, rows: &mut Vec<El>) {
+    use crate::view::{checkbox, island_dock::companions, list_row};
+    let desk = &s.island_dock.companions;
+    rows.push(switch_row(
+        k,
+        "general-desktop-bots",
+        "桌面 Bot",
+        desk.enabled(),
+        false,
+        |s| {
+            let desktop = &mut s.island_dock.companions;
+            desktop.set_enabled(!desktop.enabled());
+        },
+    ));
+    if !desk.enabled() {
+        return;
+    }
+    let bots: Vec<_> = s.bots.iter().filter(|b| companions::eligible(b)).collect();
+    if bots.is_empty() {
+        return;
+    }
+    let names = bots
+        .iter()
+        .filter(|b| desk.selected(b))
+        .map(|b| b.str_nonempty("name").unwrap_or("Bot"))
+        .collect::<Vec<_>>();
+    let summary = match names.as_slice() {
+        [] => tr("选择 Bot"),
+        [name] => name.to_string(),
+        [name, ..] => format!("{name} +{}", names.len() - 1),
+    };
+    let title = row()
+        .min_h(32.)
+        .gap(8.)
+        .center_y()
+        .child(label("显示的 Bot", k).min_w(0.).max_lines(1))
+        .child(rune::el().grow(1.))
+        .child(
+            text(summary)
+                .shrink()
+                .min_w(0.)
+                .max_lines(1)
+                .font(crate::theme::font(k, 13., 400.))
+                .color(k.c.text_muted),
+        );
+    rows.push(crate::view::disclosure(
+        k,
+        "general-desktop-pick",
+        title,
+        None,
+        is_open(s, "general-desktop-open"),
+        |s| toggle_open(s, "general-desktop-open"),
+        || {
+            super::list_rows(
+                k,
+                col().w_full(),
+                bots.into_iter().map(|b| {
+                    let id = b["id"].as_str().unwrap_or_default().to_owned();
+                    let name = b.str_nonempty("name").unwrap_or("Bot");
+                    let selected = desk.selected(b);
+                    list_row::pressable(k, false)
+                        .key(format!("desktop-pick-{id}"))
+                        .role("checkbox")
+                        .label(name)
+                        .checked(selected)
+                        .min_h(36.)
+                        .gap(8.)
+                        .px(10.)
+                        .child(crate::art::avatar(s, b, 24., k.dark))
+                        .child(
+                            text(name)
+                                .font(label_font(k))
+                                .color(k.c.text_base)
+                                .min_w(0.)
+                                .grow(1.)
+                                .max_lines(1),
+                        )
+                        .children((b["main"] == true).then(|| {
+                            text(tr("主 Bot"))
+                                .font(crate::theme::font(k, 12., 500.))
+                                .color(k.c.text_muted)
+                        }))
+                        .child(checkbox::mark(k, selected))
+                        .on_press(move |s: &mut State, _: &mut rune::Tx| companions::toggle(s, &id))
+                }),
+            )
+        },
+    ));
+}
+
 fn current_keep_awake(s: &State) -> bool {
     s.boot["keep_awake"] == true
 }
@@ -275,6 +365,7 @@ pub(super) fn general(s: &State, k: &Kit) -> El {
     // This computer's own switches, where it keeps its data and how to remove it.
     let mut computer: Vec<El> = Vec::new();
     if cfg!(any(target_os = "macos", target_os = "windows")) {
+        desktop_bots(s, k, &mut computer);
         let edge_active = s.usage_edge && !crate::view::island_dock::usage_present(s);
         computer.push(switch_row_hint(
             k,

@@ -201,11 +201,11 @@ fn line(s: &State, k: &Kit, id: &str, index: usize, entry: &rows::Row) -> El {
                     );
                     match d.phase {
                         Phase::Move if valid && d.dx.hypot(d.dy) >= 6.0 => {
-                            chat_drop::track(s, at, d, |_| item.resolve());
+                            chat_drop::track(s, at, d, tx, |_| item.resolve());
                             tx.instant();
                         }
                         Phase::Up => {
-                            chat_drop::finish(s, (valid && !d.cancelled()).then_some(at), tx);
+                            chat_drop::finish(s, Some(at), d, !valid, tx);
                             leave(s, tx);
                         }
                         _ => (),

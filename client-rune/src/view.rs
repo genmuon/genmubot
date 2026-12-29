@@ -1144,7 +1144,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         window = window.children(widget::carried(s, &k, preview_width).into_iter().flatten());
     }
     if owns_carry && (s.bot_carried.is_none() || !island_dock::detached(s, island_dock::BOT)) {
-        window = window.children(mail::drag_chip(s, &k, preview_width).into_iter().flatten());
+        window = window.children(mail::drag_chip(s, &k, preview_width));
     }
     if !narrow && s.island_dock.collapsed {
         window = window.child(

@@ -1190,12 +1190,13 @@ fn finish_send(
     unsent: Option<Event>,
     reply: Result<SendReceipt, String>,
 ) {
+    let mut sent = sent;
+    if let (Ok(receipt), Some(Event::Sent { task_id, .. } | Event::WidgetSent { task_id, .. })) =
+        (&reply, &mut sent)
+    {
+        *task_id = Some(receipt.task_id.clone());
+    }
     match (&reply, sent, unsent) {
-        (Ok(receipt), Some(Event::WidgetSent { scope, key, .. }), _) => emit(Event::WidgetSent {
-            scope,
-            key,
-            task_id: Some(receipt.task_id.clone()),
-        }),
         (Ok(_), Some(event), _) => emit(event),
         (Err(error), Some(Event::WidgetSent { scope, key, .. }), _) => emit(Event::WidgetFailed {
             scope,
@@ -2876,6 +2877,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
             | SendOrigin::QueuedComposer
             | SendOrigin::FollowUpComposer(_)
             | SendOrigin::SupplementComposer(_) => Event::Sent {
+                task_id: None,
                 key,
                 sent,
                 attachment_ids,

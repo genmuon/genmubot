@@ -39,6 +39,9 @@ fn plan_step(text: &str, status: &str, secs: u64, tools: &[&str]) -> crate::pres
 /// call one tool after another, `fan` has it hand out three subtasks, `plan` walks its plan
 /// step by step with the chat's side panel open, and `update` fills a download.
 pub fn play(s: &mut State, time: f64, tx: &mut rune::Tx) -> bool {
+    if s.fixture && s.boot["_desktop_bots"] == true {
+        return view::island_dock::companions::poll(s, tx);
+    }
     static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let Some(mode) = MODE.get_or_init(|| std::env::var("GENMUBOT_SCENE_PLAY").ok()) else {
         return false;
@@ -1877,6 +1880,12 @@ pub fn long_chat(s: &mut State) {
 pub fn animated_chat(s: &mut State) {
     chat(s);
     s.boot["_rune_fixture_animation"] = true.into();
+}
+
+/// Live, native auxiliary windows with synthetic data only.
+pub fn desktop_bots(s: &mut State) {
+    animated_chat(s);
+    s.boot["_desktop_bots"] = true.into();
 }
 
 pub fn animated_long_chat(s: &mut State) {

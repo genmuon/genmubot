@@ -180,17 +180,20 @@ pub(super) fn track(
     s: &mut State,
     point: [f32; 2],
     drag: &Drag,
+    tx: &Tx,
     item: impl FnOnce(&State) -> Option<Item>,
 ) {
-    track_cross(s, Some(point), drag, item);
+    track_cross(s, Some(point), drag, tx, item);
 }
 
 pub(super) fn track_cross(
     s: &mut State,
     workbench: Option<[f32; 2]>,
     drag: &Drag,
+    tx: &Tx,
     item: impl FnOnce(&State) -> Option<Item>,
 ) {
+    s.island_dock.companions.track(drag, tx);
     let next = workbench.unwrap_or(OUTSIDE_WORKBENCH);
     if let Some(carry) = &mut s.chat_carry {
         if carry.from == OUTSIDE_WORKBENCH
@@ -199,7 +202,9 @@ pub(super) fn track_cross(
             carry.from = p;
         }
         carry.point = next;
-    } else if let Some(bot) = target(s).and_then(|bot| bot["id"].as_str())
+    } else if let Some(bot) = target(s)
+        .and_then(|bot| bot["id"].as_str())
+        .or_else(|| s.island_dock.companions.live().then_some(""))
         && let Some(item) = item(s)
     {
         let zoom = crate::theme::zoom(s);
@@ -225,10 +230,31 @@ pub(super) fn over(s: &State) -> bool {
 
 /// Preserve the mailbox/file transfer paths. On compact layouts selecting a
 /// Bot first starts a draft read. Only that conversation may resume this drop.
-pub(super) fn finish(s: &mut State, point: Option<[f32; 2]>, tx: &mut Tx) -> bool {
+pub(super) fn finish(
+    s: &mut State,
+    point: Option<[f32; 2]>,
+    drag: &Drag,
+    cancelled: bool,
+    tx: &mut Tx,
+) -> bool {
+    s.island_dock.companions.over = None;
     let Some(carry) = s.chat_carry.take() else {
         return false;
     };
+    if cancelled || drag.cancelled() {
+        return false;
+    }
+    if let Some(id) = s.island_dock.companions.hit(drag, tx) {
+        // A drop on the face takes precedence over the chat beneath it, including
+        // when the source window is detached and there is no workbench point.
+        if carry.session == s.backend_session
+            && carry.view == s.chat_view
+            && carry.item.available(s)
+        {
+            dock::companions::drop_item(s, &id, carry.item, tx);
+        }
+        return true;
+    }
     let hit = point.is_some_and(|p| dock::over_drop_target(s, p)) && carry.valid(s);
     if !s.motion.reduced_motion() && hit == dock::over_drop_target(s, carry.point) {
         tx.animated();

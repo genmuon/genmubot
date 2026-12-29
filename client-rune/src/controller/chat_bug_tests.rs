@@ -943,6 +943,7 @@ fn confirmed(state: &mut State) -> Event {
         unreachable!()
     };
     Event::Sent {
+        task_id: None,
         key,
         sent,
         attachment_ids,

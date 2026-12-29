@@ -151,15 +151,33 @@ pub fn offer_answer(
     });
 }
 
+/// Read the same per-reader transitions for the native banner and the
+/// desktop face. Neither a busy flag nor a task ending implies a new reply.
+#[derive(Default)]
+pub(crate) struct Activity {
+    latest: Option<u64>,
+    waiting: u64,
+}
+
+impl Activity {
+    pub(crate) fn observe(&mut self, bot: &Value) -> (bool, bool) {
+        let pending = bot["pending_actions"].as_u64().unwrap_or(0);
+        let asks = pending > self.waiting;
+        self.waiting = pending;
+        // Reading on another device may lower the newest unread id. Don't
+        // treat an older reply as new a second time.
+        let cursor = bot["unread_cursor"].as_u64().unwrap_or(0);
+        let latest = self.latest.get_or_insert(cursor);
+        let done = cursor > *latest && bot["unread"] == true;
+        *latest = (*latest).max(cursor);
+        (asks, done)
+    }
+}
+
 pub struct Observer {
     instance: String,
     session: u32,
-    /// Highest delivered reply observed for this reader; reading on another device may
-    /// lower the server's newest *unread* id without making an older reply new again.
-    latest_reply: HashMap<String, u64>,
-    /// Approvals and questions each bot waits on, so a new one says "needs you" as the
-    /// server's push does for the web.
-    waiting: HashMap<String, u64>,
+    activity: HashMap<String, Activity>,
     /// The newest widget reminder already taken in, so each is shown once.
     reminded: u64,
     seeded: bool,
@@ -174,8 +192,7 @@ impl Default for Observer {
             // with a different profile, launch or observer in this process.
             instance: genmubot_client_core::api::Api::request_id(),
             session: 0,
-            latest_reply: HashMap::new(),
-            waiting: HashMap::new(),
+            activity: HashMap::new(),
             reminded: 0,
             seeded: false,
             // Suppress notices until the UI supplies a focus snapshot.
@@ -189,8 +206,7 @@ impl Observer {
     /// Call when the owned backend generation changes, before observing its first snapshot.
     pub fn reset(&mut self, session: u32) {
         self.session = session;
-        self.latest_reply.clear();
-        self.waiting.clear();
+        self.activity.clear();
         self.reminded = 0;
         self.seeded = false;
     }
@@ -260,12 +276,8 @@ impl Observer {
                     reply: None,
                 });
             }
-            let pending = bot["pending_actions"].as_u64().unwrap_or(0);
-            let asks = pending > self.waiting.insert(id.to_owned(), pending).unwrap_or(0);
-            let cursor = bot["unread_cursor"].as_u64().unwrap_or(0);
-            let latest = self.latest_reply.entry(id.to_owned()).or_insert(cursor);
-            let done = cursor > *latest && bot["unread"] == true;
-            *latest = (*latest).max(cursor);
+            let activity = self.activity.entry(id.to_owned()).or_default();
+            let (asks, done) = activity.observe(bot);
             if !self.seeded || !(asks || done) || !preferences.enabled || self.focused {
                 continue;
             }
@@ -288,8 +300,8 @@ impl Observer {
             };
             // A room has its own rules for who is spoken to, and next to something that waits
             // for a decision typed words could be read as that decision.
-            let reply =
-                (tab.is_some() && pending == 0 && !bot["members"].is_array()).then_some(Reply {
+            let reply = (tab.is_some() && activity.waiting == 0 && !bot["members"].is_array())
+                .then_some(Reply {
                     session: self.session,
                     question: None,
                 });
@@ -305,8 +317,7 @@ impl Observer {
                 reply,
             });
         }
-        self.waiting.retain(|id, _| seen.contains(id));
-        self.latest_reply.retain(|id, _| seen.contains(id));
+        self.activity.retain(|id, _| seen.contains(id));
         self.reminded = newest;
         self.seeded = true;
         notices

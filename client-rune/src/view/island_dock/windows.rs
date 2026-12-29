@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+pub(crate) mod companions;
 mod snap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +56,8 @@ pub(crate) struct WidgetWindow {
     side: Option<Side>,
     #[serde(skip)]
     tear: Option<([f32; 2], (f32, f32))>,
+    #[serde(skip)]
+    growth: Option<rune::Live<f32>>,
     #[serde(skip)]
     live: Live,
     #[serde(skip)]
@@ -205,6 +208,33 @@ impl Frame {
             .then_some(p)
     }
 
+    // Keep the same native window across a DPI boundary. The offset is in
+    // points while the work area and the saved frame are in display pixels.
+    fn fit_drop(
+        &mut self,
+        tear: Option<([f32; 2], (f32, f32))>,
+        display: &rune::Display,
+    ) -> Option<(f32, f32)> {
+        let resized = ((self.scale - display.scale).abs() > 1e-3).then(|| {
+            let size = (
+                self.size.0 as f64 / self.scale,
+                self.size.1 as f64 / self.scale,
+            );
+            self.scale = display.scale;
+            self.size = (
+                (size.0 * self.scale).ceil() as u32,
+                (size.1 * self.scale).ceil() as u32,
+            );
+            (size.0 as f32, size.1 as f32)
+        });
+        if let Some((grab, pointer)) = tear {
+            self.position = grabbed_origin(pointer, grab, self.scale);
+        }
+        let (origin, area) = display.work_area();
+        self.position = fit(self.position, self.size, origin, area);
+        resized
+    }
+
     fn placement(self) -> Option<WindowPlacement> {
         self.validated().filter(|p| {
             let (w, h) = p.logical_content_size();
@@ -227,9 +257,11 @@ impl DockState {
 
     #[cfg(any(target_os = "linux", feature = "fixtures"))]
     pub(crate) fn has_live_window(&self) -> bool {
-        self.windows
-            .values()
-            .any(|w| w.handle.as_ref().is_some_and(|h| !h.is_closed()))
+        self.companions.live()
+            || self
+                .windows
+                .values()
+                .any(|w| w.handle.as_ref().is_some_and(|h| !h.is_closed()))
     }
 
     pub(crate) fn has_mail_window(&self, islands: &[Value]) -> bool {
@@ -394,7 +426,8 @@ fn refresh_islands(s: &mut State, tx: &mut Tx) -> bool {
 }
 
 pub(crate) fn poll_windows(s: &mut State, tx: &mut Tx) -> bool {
-    let peek_changed = super::edge_peek::poll(s, tx) | super::forget_seen(s);
+    let peek_changed =
+        super::edge_peek::poll(s, tx) | super::forget_seen(s) | companions::poll(s, tx);
     if let Some(at) = s.island_dock.placement_due {
         if let Some(left) = at.checked_duration_since(Instant::now()) {
             tx.wake_after(left);
@@ -481,6 +514,7 @@ pub(super) fn tear_off(s: &mut State, id: &str, preview: Option<Preview>, tx: &m
     let entry = s.island_dock.windows.entry(id.to_owned()).or_default();
     let point = preview.as_ref().map(|p| p.point);
     if let Some(pv) = preview {
+        pv.expand();
         *entry = pv.window;
     }
     if !point.is_some_and(|pt| snap::park(s, id, pt, tx)) {
@@ -497,41 +531,21 @@ fn activate(s: &mut State, id: &str, tx: &mut Tx) {
         if w.scale().is_none() {
             return;
         }
-        let (tear, mut rescaled) = (entry.tear.take(), false);
+        let tear = entry.tear.take();
         if let Some(frame) = &mut entry.frame
             && let Some(d) = w.display()
         {
-            let (origin, area) = d.work_area();
-            if (frame.scale - d.scale).abs() > 1e-3 {
-                rescaled = true;
-                frame.size = (
-                    (frame.size.0 as f64 / frame.scale * d.scale).ceil() as u32,
-                    (frame.size.1 as f64 / frame.scale * d.scale).ceil() as u32,
-                );
-                if let Some((grab, pt)) = tear {
-                    let target = d.scale as f32;
-                    let raw = if cfg!(target_os = "macos") {
-                        (
-                            (pt.0 * target).round() as i32,
-                            (pt.1 * target).round() as i32,
-                        )
-                    } else {
-                        (pt.0.round() as i32, pt.1.round() as i32)
-                    };
-                    frame.position = grabbed_origin(raw, grab, target);
-                }
-                frame.scale = d.scale;
-                frame.position = fit(frame.position, frame.size, origin, area);
-            } else {
-                let bounded = fit(frame.position, frame.size, origin, area);
-                if frame.position != bounded {
-                    frame.position = bounded;
-                    let (x, y) = desktop_point(bounded, frame.scale as f32);
-                    move_window(w, x, y);
-                }
+            let before = *frame;
+            if let Some(size) = frame.fit_drop(tear, &d) {
+                w.resize_instant(size);
+            }
+            // A quick release may arrive before the first native move.
+            if tear.is_some() || before.position != frame.position {
+                let [x, y, ..] = snap::rect(*frame);
+                move_window(w, x, y);
             }
         }
-        if !rescaled && w.set_click_through(false).is_ok() {
+        if w.set_click_through(false).is_ok() {
             w.set_always_on_top(false);
             tx.focus_window(w.key());
             return;
@@ -542,7 +556,28 @@ fn activate(s: &mut State, id: &str, tx: &mut Tx) {
     spawn(s, id, tx);
 }
 
+// Opening a native window only queues its creation. Keep the original image
+// until the compositor displays the replacement, even on a slow first frame.
+fn present_preview(tx: &mut Tx, shown: fn(&mut State, &str) -> bool) {
+    let Some(key) = tx.window_key().map(str::to_owned) else {
+        return;
+    };
+    tx.after_presented(move |s: &mut State, outcome, tx| {
+        // A native surface may discard its initial drawable during a move.
+        // A visible, still-owned window also completes the hand-off then.
+        if (outcome.is_presented() || tx.window_visible()) && shown(s, &key) {
+            tx.instant();
+        } else {
+            tx.live_only();
+        }
+    });
+    tx.live_only();
+}
+
+const TAB_GRAB: f32 = 24.;
+
 pub(super) struct Preview {
+    pub(super) shown: bool,
     window: WidgetWindow,
     grab: [f32; 2],
     point: (f32, f32),
@@ -557,7 +592,7 @@ impl Preview {
         scale: f32,
     ) -> Self {
         let zoom = theme::zoom(s);
-        let (size, grab) = pane.map_or((Mode::Full.size(), [24., 24.]), |p| {
+        let (size, grab) = pane.map_or((Mode::Full.size(), [TAB_GRAB; 2]), |p| {
             (
                 (
                     (p.box_.width() * zoom).max(FULL_MIN.0),
@@ -566,17 +601,19 @@ impl Preview {
                 [start[0] - p.box_.left * zoom, start[1] - p.box_.top * zoom],
             )
         });
+        let desktop = desktop_point(point, scale);
         let frame = Frame {
-            position: grabbed_origin(point, grab, scale),
+            position: grabbed_origin(desktop, grab, scale.into()),
             size: (
                 (size.0 * scale).ceil() as u32,
                 (size.1 * scale).ceil() as u32,
             ),
             scale: f64::from(scale),
         };
-        let desktop = desktop_point(point, scale);
         Self {
+            shown: false,
             window: WidgetWindow {
+                growth: None,
                 handle: None,
                 frame: Some(frame),
                 tear: Some((grab, desktop)),
@@ -587,17 +624,37 @@ impl Preview {
         }
     }
 
-    pub(super) fn reaches_edge(&self, [x, y]: [f32; 2], [width, height]: [f32; 2]) -> bool {
+    pub(super) fn near_edge(
+        &self,
+        [x, y]: [f32; 2],
+        [width, height]: [f32; 2],
+        [dx, dy]: [f32; 2],
+    ) -> bool {
         let (l, t) = (x - self.grab[0], y - self.grab[1]);
         let (w, h) = self
             .window
             .placement()
             .map_or_else(|| Mode::Full.size(), |p| p.logical_content_size());
-        l <= 0. || t <= 0. || l + w >= width || t + h >= height
+        // Start a little ahead of the moving edge. A wider return band keeps
+        // the same handle if the pointer crosses back and forth.
+        let near = |gap: f32, travel: f32| {
+            gap <= 0. || (travel >= gesture::SLOP && gap <= if self.live() { 56. } else { 36. })
+        };
+        near(l, -dx) || near(t, -dy) || near(width - l - w, dx) || near(height - t - h, dy)
     }
 
-    pub(super) fn show(&mut self, s: &State, id: &str, tx: &mut Tx) {
+    pub(super) fn show(&mut self, s: &State, id: &str, shelf: bool, tx: &mut Tx) {
+        self.shown = false;
+        if shelf && !s.motion.reduced_motion() {
+            self.window.growth = Some(rune::Live::new(0.16));
+        }
         self.window.handle = Some(create(s, id, &self.window, true, tx));
+    }
+
+    pub(super) fn expand(&self) {
+        if let Some(growth) = &self.window.growth {
+            growth.set(1.);
+        }
     }
     pub(super) fn follows(&self, key: &str) -> bool {
         self.window.handle.as_ref().is_some_and(|w| w.key() == key)
@@ -609,24 +666,30 @@ impl Preview {
     pub(super) fn follow(&mut self, point: (i32, i32), scale: f32) {
         self.point = desktop_point(point, scale);
         self.window.tear = Some((self.grab, self.point));
-        let pos = grabbed_origin(point, self.grab, scale);
-        if let Some(f) = &mut self.window.frame
-            && f.position != pos
-        {
-            f.position = pos;
-            if let Some(w) = &self.window.handle {
-                let (x, y) = desktop_point(pos, scale);
-                move_window(w, x, y);
+        if let Some(f) = &mut self.window.frame {
+            let pos = grabbed_origin(self.point, self.grab, f.scale);
+            if f.position != pos {
+                f.position = pos;
+                if let Some(w) = &self.window.handle {
+                    follow_pointer(w, self.point, self.grab, scale);
+                }
             }
         }
     }
 }
 
-fn grabbed_origin(pt: (i32, i32), grab: [f32; 2], scale: f32) -> (i32, i32) {
+fn grabbed_origin(point: (f32, f32), grab: [f32; 2], scale: f64) -> (i32, i32) {
+    let d = unit(scale);
     (
-        pt.0.saturating_sub((grab[0] * scale).round() as i32),
-        pt.1.saturating_sub((grab[1] * scale).round() as i32),
+        px_i32(point.0 / d, scale).saturating_sub(px_i32(grab[0], scale)),
+        px_i32(point.1 / d, scale).saturating_sub(px_i32(grab[1], scale)),
     )
+}
+
+fn follow_pointer(w: &rune::WindowHandle, point: (f32, f32), grab: [f32; 2], source_scale: f32) {
+    let scale = w.scale().unwrap_or_else(|| source_scale.into());
+    let (x, y) = desktop_point(grabbed_origin(point, grab, scale), scale as f32);
+    move_window(w, x, y);
 }
 
 fn spawn(s: &mut State, id: &str, tx: &mut Tx) {
@@ -662,6 +725,16 @@ fn window_options(mode: Mode, preview: bool) -> rune::WindowOptions {
     }
 }
 
+fn pane_preview(s: &State, cx: &mut Cx<State>) -> El {
+    view(s, cx).on_mount(|s: &mut State, tx| {
+        if let Some(id) = current(s, tx.window_key()).cloned() {
+            activate(s, &id, tx);
+        } else {
+            present_preview(tx, gesture::presented);
+        }
+    })
+}
+
 fn create(
     s: &State,
     id: &str,
@@ -683,19 +756,7 @@ fn create(
         .map_or_else(|| mode.size(), WindowPlacement::logical_content_size);
     let parked = entry.mode == Mode::Icon && entry.side.is_some();
     let options = window_options(mode, preview).always_on_top(preview || parked);
-    let render = if preview {
-        |s: &State, cx: &mut rune::Cx<State>| {
-            view(s, cx).on_mount(|s: &mut State, tx| {
-                if let Some(id) = current(s, tx.window_key()).cloned() {
-                    activate(s, &id, tx);
-                } else {
-                    tx.live_only();
-                }
-            })
-        }
-    } else {
-        view
-    };
+    let render = if preview { pane_preview } else { view };
     let mut spec = popout::shared_window(key, title, size, render)
         .on_placement(placed)
         .on_close_request(popout::close_widget)
@@ -1074,8 +1135,9 @@ fn movable(header: El, id: &str) -> El {
 }
 
 fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
+    let preview = gesture::preview(s, cx.window_key());
     let Some(id) = current(s, cx.window_key())
-        .or_else(|| gesture::preview_id(s, cx.window_key()))
+        .or_else(|| preview.map(|(id, _)| id))
         .filter(|id| allowed(s, id))
     else {
         return el();
@@ -1121,11 +1183,7 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
                 super::super::bot_intro::peek(s, &k, size[1]).map(|p| p.anchored_in("bot-panel")),
             );
         if s.bot_carried.is_some() {
-            canvas = canvas.children(
-                super::super::mail::drag_chip(s, &k, size[0].min(220.))
-                    .into_iter()
-                    .flatten(),
-            );
+            canvas = canvas.children(super::super::mail::drag_chip(s, &k, size[0].min(220.)));
         }
     } else {
         canvas = canvas
@@ -1149,7 +1207,6 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
             .children(
                 (id != BOT || s.bot_carried.is_none())
                     .then(|| super::super::mail::drag_chip(s, &k, cw))
-                    .flatten()
                     .into_iter()
                     .flatten(),
             )
@@ -1194,7 +1251,20 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
             [0., 0.],
             wk,
         ));
-    popout::resizable(window.child(canvas))
+    let frame = popout::resizable(window.child(canvas));
+    let entry = preview
+        .map(|(_, p)| &p.window)
+        .or_else(|| s.island_dock.windows.get(id));
+    if let Some(growth) = entry.and_then(|e| e.growth.as_ref())
+        && !cx.is_reduced_motion()
+        && !s.motion.reduced_motion()
+    {
+        frame
+            .origin(TAB_GRAB / w.max(1.), TAB_GRAB / h.max(1.))
+            .live_scale(growth.smooth_with(crate::view::motion::CONTROL_SPRING))
+    } else {
+        frame
+    }
 }
 
 fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
@@ -1353,6 +1423,9 @@ mod tests {
     use super::*;
     use rune::{App, AppSpec, Env};
     use serde_json::json;
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    mod desktop_bots;
 
     fn state() -> State {
         let mut s = State {
@@ -1748,6 +1821,36 @@ mod tests {
     }
 
     #[test]
+    fn a_drop_preserves_the_grab_offset_and_logical_size_across_scales() {
+        for scale in [1., 1.25, 1.5, 2.] {
+            let display = rune::Display {
+                id: None,
+                name: None,
+                primary: false,
+                position: (-2560, -320),
+                size: (2560, 1600),
+                scale,
+            };
+            let pointer = desktop_point((-1440, 240), scale as f32);
+            let tear = Some(([84., 20.], pointer));
+            let mut frame = Frame {
+                position: (300, 100),
+                size: (400, 540),
+                scale: 1.,
+            };
+            let resized = frame.fit_drop(tear, &display);
+            assert_eq!(resized, (scale != 1.).then_some((400., 540.)));
+            let px = |n| px_i32(n, scale);
+            assert_eq!(frame.position, (-1440 - px(84.), 240 - px(20.)));
+            assert_eq!(frame.size, (px(400.) as u32, px(540.) as u32));
+            assert_eq!(frame.fit_drop(tear, &display), None);
+            let corner = desktop_point((-10, -311), scale as f32);
+            frame.fit_drop(Some(([84., 20.], corner)), &display);
+            assert_eq!(frame.position, (-px(400.), -320));
+        }
+    }
+
+    #[test]
     fn a_fast_drop_keeps_the_first_window_even_before_its_native_mount() {
         for first_move in [false, true] {
             let mut rt = runtime();
@@ -1941,6 +2044,39 @@ mod tests {
             } else {
                 assert!(rt.shared_window_keys().is_empty());
                 assert!(rt.find("widget-item").is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn a_pane_and_its_bookmark_do_not_drag_each_other() {
+        let mut rt = runtime();
+        rt.set_window_pixels(Some((600, 100)));
+        rt.settle_all();
+        rt.frame(0.);
+        let pane = "island-pane-item/content-dialog/content-header";
+        let tab = "island-bookmark-item";
+        for (source, fixed) in [(pane, tab), (tab, pane)] {
+            let original = rt.presented(fixed).unwrap().0;
+            let (x, y) = rt.find(source).unwrap();
+            rt.pointer_down(x, y);
+            rt.frame(0.);
+            rt.pointer_move(x + 80., y);
+            rt.frame(0.);
+            assert_eq!(rt.presented(fixed).unwrap().0, original);
+            if source == tab {
+                rt.pointer_move(-120., y);
+                rt.frame(0.);
+                let key = rt.shared_window_keys()[0].to_owned();
+                rt.pointer_up(-120., y);
+                rt.frame(0.);
+                let widget = &rt.state.island_dock.windows["item"];
+                assert_eq!(widget.handle.as_ref().unwrap().key(), key);
+                assert_eq!(widget.frame.unwrap().position.0, 600 - 120 - 24);
+            } else {
+                rt.cancel_pointer();
+                rt.frame(0.);
+                assert!(rt.shared_window_keys().is_empty());
             }
         }
     }
@@ -4011,6 +4147,7 @@ mod tests {
     #[test]
     fn a_fractional_display_scale_keeps_the_minimum_widget_size_valid() {
         let mut w = WidgetWindow {
+            growth: None,
             frame: Some(Frame {
                 position: (40, 40),
                 size: (280, 240),

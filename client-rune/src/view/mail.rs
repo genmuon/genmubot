@@ -1168,7 +1168,17 @@ fn foot(s: &View<'_>, k: &Kit) -> Option<El> {
 }
 
 /// The letter being carried: a small chip under the pointer, above everything else.
-pub(crate) fn drag_chip(s: &State, k: &Kit, width: f32) -> Option<[El; 2]> {
+pub(crate) fn drag_chip(s: &State, k: &Kit, width: f32) -> impl Iterator<Item = El> {
+    use super::island_dock::companions;
+    let chip = (!companions::dragging(s))
+        .then(|| chip(s, k, width))
+        .flatten();
+    companions::carried(s, k)
+        .into_iter()
+        .chain(chip.into_iter().flatten())
+}
+
+fn chip(s: &State, k: &Kit, width: f32) -> Option<[El; 2]> {
     let plain = |glyph| rune::icon(glyph, 15.0).color(k.c.icon_base);
     let ((point, subject), lead) = s
         .mail
