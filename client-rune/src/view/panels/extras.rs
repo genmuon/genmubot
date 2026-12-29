@@ -734,6 +734,24 @@ pub(crate) fn composer_catalogue_paths(s: &State) -> Vec<String> {
     vec![s.providers_path(bot["id"].as_str())]
 }
 
+fn speed_tier_label_and_rank<'a>(value: &'a str, raw_name: Option<&'a str>) -> (u8, &'a str) {
+    let lower_id = value.to_ascii_lowercase();
+    let lower_name = raw_name.unwrap_or(value).to_ascii_lowercase();
+    match lower_id.as_str() {
+        "fast" | "priority" | "performance" | "nitro" => (1, "快速"),
+        "ultrafast" | "ultra_fast" | "ultra-fast" | "fastest" | "turbo" | "instant" => (2, "极速"),
+        "extreme" | "ultra" => (3, "极限"),
+        _ => match lower_name.as_str() {
+            "fast" | "priority" | "performance" | "nitro" => (1, "快速"),
+            "ultrafast" | "ultra fast" | "ultra-fast" | "fastest" | "turbo" | "instant" => {
+                (2, "极速")
+            }
+            "extreme" | "ultra" => (3, "极限"),
+            _ => (4, raw_name.unwrap_or(value)),
+        },
+    }
+}
+
 /// A single step in the cycle, including where it will be saved.
 fn speed_step(s: &State, id: &str) -> Option<(usize, String, ModelTarget, Action)> {
     let bot = model_target(s, Some(id))?;
@@ -742,35 +760,29 @@ fn speed_step(s: &State, id: &str) -> Option<(usize, String, ModelTarget, Action
     }
     let groups = catalogue(s, &bot, s.catalogue(Some(id)));
     let current = models::current(&bot, &groups);
-    let mut speeds = vec![(None, "标准")];
-    for tier in current.list("speeds") {
+    let mut speeds: Vec<(Option<&str>, &str, u8, usize)> = vec![(None, "标准", 0, 0)];
+    for (order, tier) in current.list("speeds").iter().enumerate() {
         let Some(value) = tier["id"].as_str() else {
             continue;
         };
-        if !matches!(value, "default" | "standard")
-            && !speeds.iter().any(|(id, _)| *id == Some(value))
+        if !matches!(value.to_ascii_lowercase().as_str(), "default" | "standard")
+            && !speeds.iter().any(|(id, ..)| *id == Some(value))
         {
-            let label = match tier["name"].as_str().unwrap_or(value) {
-                "Fast" => "快速",
-                "Ultrafast" => "极速",
-                name => name,
-            };
-            speeds.push((Some(value), label));
+            let (rank, label) = speed_tier_label_and_rank(value, tier["name"].as_str());
+            speeds.push((Some(value), label, rank, order + 1));
         }
     }
     if speeds.len() == 1 {
         return None;
     }
-    // Some Codex replies list Ultrafast before priority.
-    speeds.sort_by_key(|(id, _)| match id {
-        None => 0,
-        Some("fast" | "priority") => 1,
-        Some("ultrafast") => 2,
-        _ => 3,
-    });
+    // Some Codex replies list Ultrafast before priority; keep slower-to-faster progression.
+    speeds.sort_by_key(|(_, _, rank, order)| (*rank, *order));
     let (target, _) = s.model_operation(&model_action(s, &bot, &json!({"speed":null})))?;
     let active = bot["speed"].as_str();
-    let index = speeds.iter().position(|(id, _)| *id == active).unwrap_or(0);
+    let index = speeds
+        .iter()
+        .position(|(id, ..)| *id == active)
+        .unwrap_or(0);
     let next = speeds[(index + 1) % speeds.len()].0;
     let body = models::speed(&bot, &groups, next).ok()?;
     Some((
@@ -799,6 +811,20 @@ fn cycle_speed(s: &mut State, id: &str) {
     s.dispatch(action);
 }
 
+fn loading_catalogue_reserves_speed_slot(s: &State, target: &Value, id: &str) -> bool {
+    if !s.catalogue(Some(id)).is_null() || s.stale_chat_models(id) {
+        return false;
+    }
+    let bot = model_target(s, Some(id)).unwrap_or_else(|| target.clone());
+    let vendor = bot["vendor"].as_str().filter(|v| !v.is_empty());
+    let provider = bot["provider"].as_str().unwrap_or("codex");
+    match vendor {
+        None => provider == "codex",
+        Some("openai" | "openrouter") => true,
+        Some(_) => false,
+    }
+}
+
 pub(in crate::view) fn composer_speed(s: &State, k: &Kit, key: f32) -> Option<El> {
     let bot = open_bot(s)?;
     let target = if bot["members"].is_array() {
@@ -806,18 +832,21 @@ pub(in crate::view) fn composer_speed(s: &State, k: &Kit, key: f32) -> Option<El
     } else {
         bot
     };
+    if crate::model::chat_only(target) {
+        return None;
+    }
     let id = target["id"].as_str()?;
     let step = speed_step(s, id);
-    let has_speeds = step.is_some();
-    let enabled = s.ready && has_speeds && s.model_change_status(id).is_none();
+    if step.is_none() && !loading_catalogue_reserves_speed_slot(s, target, id) {
+        return None;
+    }
+    let enabled = s.ready && step.is_some() && s.model_change_status(id).is_none();
     let index = step.as_ref().map_or(0, |(index, ..)| *index);
-    let shown = step.map_or_else(
+    let shown = step.as_ref().map_or_else(
         || tr("速度"),
         |(_, label, ..)| format!("{}, {label}", tr("速度")),
     );
-    let help = if !has_speeds {
-        tr("当前模型不支持速度调节")
-    } else if !s.ready {
+    let help = if !s.ready {
         tr("后台尚未连接")
     } else {
         shown.clone()
@@ -855,12 +884,19 @@ pub(in crate::view) fn composer_speed(s: &State, k: &Kit, key: f32) -> Option<El
         .center()
         .radius(crate::theme::radius::PILL)
         .fill(Color::TRANSPARENT)
-        .hover(crate::theme::hover_fill(k))
-        .press(k.c.pressed)
         .focus_halo(k, crate::theme::radius::PILL)
         .child(bolts);
+    if !enabled {
+        return Some(button);
+    }
     let id = id.to_owned();
-    Some(button.on_press(move |s: &mut State| cycle_speed(s, &id)))
+    Some(
+        button
+            .hover_group()
+            .hover(crate::theme::hover_fill(k))
+            .press(k.c.pressed)
+            .on_press(move |s: &mut State| cycle_speed(s, &id)),
+    )
 }
 
 fn company_thread(s: &State, bot: &Value) -> Option<String> {
@@ -1208,13 +1244,32 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
                 if level.is_some() {
                     body["effort"] = json!(level);
                 }
+                if let Some(speed) = bot["speed"].as_str().filter(|speed| {
+                    item.list("speeds")
+                        .iter()
+                        .any(|tier| tier["id"].as_str() == Some(*speed))
+                }) {
+                    body["speed"] = json!(speed);
+                }
                 Some(body)
             } else {
                 models::pick_listed(choice_base, group, item)
                     .ok()
                     .map(|mut body| {
                         if in_tab && !recover {
-                            json!({"model":body["model"], "effort":level})
+                            let mut tab_patch = json!({
+                                "model": body["model"],
+                                "effort": level,
+                            });
+                            if choice_base["speed"].as_str().is_some_and(|speed| {
+                                !item
+                                    .list("speeds")
+                                    .iter()
+                                    .any(|tier| tier["id"].as_str() == Some(speed))
+                            }) {
+                                tab_patch["speed"] = Value::Null;
+                            }
+                            tab_patch
                         } else {
                             body["effort"] = json!(level);
                             body

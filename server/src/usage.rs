@@ -372,6 +372,7 @@ fn cost(table: &HashMap<String, Price>, tally: &Tally, model: &str, speed: &str)
     // Claude's `[1m]` context variants are priced at the base tier.
     let name = model.trim().to_lowercase();
     let base = name.split('[').next().unwrap_or_default().trim();
+    let base = base.strip_suffix(":nitro").unwrap_or(base);
     let clean = base
         .strip_prefix("google/")
         .or_else(|| base.strip_prefix("models/"))
@@ -385,7 +386,7 @@ fn cost(table: &HashMap<String, Price>, tally: &Tally, model: &str, speed: &str)
         .or_else(|| table.get(&format!("vertex_ai/{clean}")))
         .or_else(|| clean.rsplit_once('/').and_then(|(_, m)| table.get(m)))?;
     let tier = match speed {
-        "fast" => price.fast,
+        "fast" | "priority" | "performance" => price.fast,
         "ultrafast" => price.ultrafast,
         _ => None,
     };

@@ -101,6 +101,7 @@ pub(crate) struct Config {
     pub(crate) offline_commands: bool,
     pub(crate) no_builtin_tools: bool,
     pub(crate) effort: Option<String>,
+    pub(crate) speed: Option<String>,
     pub(crate) resume: Option<String>,
     pub(crate) lease: Option<PathBuf>,
     pub(crate) sessions_dir: Option<PathBuf>,
@@ -208,6 +209,7 @@ impl Config {
         let mut offline_commands = false;
         let mut no_builtin_tools = false;
         let mut effort = None;
+        let mut speed = None;
         let mut resume = None;
         let mut lease = None;
         let mut sessions_dir = None;
@@ -252,6 +254,13 @@ impl Config {
                         return Err(format!("Invalid effort level: {v}"));
                     }
                     effort = Some(v);
+                }
+                "--speed" => {
+                    let v = next(&mut i)?;
+                    if !crate::bot_config::valid_choice(&v) {
+                        return Err(format!("Invalid speed tier: {v}"));
+                    }
+                    speed = Some(v);
                 }
                 "--resume" => {
                     let v = next(&mut i)?;
@@ -305,6 +314,7 @@ impl Config {
             offline_commands,
             no_builtin_tools,
             effort,
+            speed,
             resume,
             lease,
             sessions_dir,
@@ -346,6 +356,19 @@ pub(crate) fn anthropic_headers(
         request.bearer_auth(api_key)
     } else {
         request.header("x-api-key", api_key)
+    }
+}
+
+fn openrouter_wire_model<'a>(
+    base_url: &str,
+    model: &'a str,
+    speed: Option<&str>,
+    allow_speed: bool,
+) -> (std::borrow::Cow<'a, str>, bool) {
+    if allow_speed && speed == Some("nitro") && is_openrouter(base_url) && !model.contains(':') {
+        (std::borrow::Cow::Owned(format!("{model}:nitro")), true)
+    } else {
+        (std::borrow::Cow::Borrowed(model), false)
     }
 }
 
@@ -1139,6 +1162,7 @@ type ApiStepOutcome = StepOutcome<UsageTotals>;
 #[derive(Clone, Copy, Debug)]
 struct AnthropicCompat {
     thinking: bool,
+    speed: bool,
     cache_control: bool,
     pdf_documents: bool,
     /// Off only until one call succeeds without the thinking blocks the API rejected.
@@ -1150,6 +1174,7 @@ impl Default for AnthropicCompat {
     fn default() -> Self {
         Self {
             thinking: true,
+            speed: true,
             cache_control: true,
             pdf_documents: true,
             replay_thinking: true,
@@ -1167,6 +1192,7 @@ struct OpenAiCompat {
     no_reasoning: bool,
     reasoning_effort: bool,
     reasoning_summary: bool,
+    service_tier: bool,
     stream_options: bool,
     pdf_documents: bool,
     prompt_cache_key: bool,
@@ -1195,6 +1221,7 @@ impl Default for OpenAiCompat {
             no_reasoning: false,
             reasoning_effort: true,
             reasoning_summary: true,
+            service_tier: true,
             stream_options: true,
             pdf_documents: true,
             prompt_cache_key: true,
@@ -1263,6 +1290,7 @@ struct AnthropicRequestMeta {
     had_cache_control: bool,
     long_output: bool,
     had_thinking: bool,
+    had_speed: bool,
 }
 
 fn is_cacheable_anthropic_block(block: &Value) -> bool {
@@ -1348,6 +1376,7 @@ fn build_anthropic_request_body(
         active_attachments,
         tools,
         effort,
+        None,
         compat,
         None,
     )
@@ -1361,6 +1390,7 @@ fn build_anthropic_request_body_with_options(
     active_attachments: &[crate::bridge_extras::InlineAttachment],
     tools: &[Value],
     effort: Option<&str>,
+    speed: Option<&str>,
     compat: AnthropicCompat,
     max_tokens_cap: Option<u64>,
 ) -> (Value, AnthropicRequestMeta) {
@@ -1478,6 +1508,10 @@ fn build_anthropic_request_body_with_options(
         }
     }
     body["max_tokens"] = json!(max_toks);
+    let had_fast_speed = compat.speed && speed == Some("fast");
+    if had_fast_speed {
+        body["speed"] = json!("fast");
+    }
 
     (
         body,
@@ -1486,6 +1520,7 @@ fn build_anthropic_request_body_with_options(
             had_cache_control,
             long_output,
             had_thinking,
+            had_speed: had_fast_speed,
         },
     )
 }
@@ -1527,6 +1562,21 @@ fn choose_anthropic_400_fallback(
         compat.thinking = false;
         return true;
     }
+    if meta.had_speed
+        && compat.speed
+        && [
+            "speed",
+            "fast_mode",
+            "fast-mode",
+            "fast mode",
+            "anthropic-beta",
+        ]
+        .iter()
+        .any(|field| lower.contains(field))
+    {
+        compat.speed = false;
+        return true;
+    }
     if meta.had_pdf && compat.pdf_documents && (lower.contains("document") || lower.contains("pdf"))
     {
         compat.pdf_documents = false;
@@ -1536,6 +1586,10 @@ fn choose_anthropic_400_fallback(
     // narrow case only, retry without the hint, preserving the user's input.
     if meta.had_cache_control && compat.cache_control && lower.contains("invalid request body") {
         compat.cache_control = false;
+        return true;
+    }
+    if meta.had_speed && compat.speed {
+        compat.speed = false;
         return true;
     }
     // Known limit: a relay's output cap is guessed from its 400. Any other rejection of a
@@ -1557,6 +1611,27 @@ pub(crate) async fn send_sse<Compat, Meta>(
     call: &mut ModelCall,
     build: impl Fn(&Compat) -> (reqwest::RequestBuilder, Meta),
     fallback: impl Fn(&mut Compat, Meta, &str) -> bool,
+) -> Result<reqwest::Response, CallError> {
+    send_sse_with_status(
+        api_key,
+        extra_secrets,
+        compat,
+        call,
+        build,
+        move |compat, meta, status, text| {
+            status == reqwest::StatusCode::BAD_REQUEST && fallback(compat, meta, text)
+        },
+    )
+    .await
+}
+
+async fn send_sse_with_status<Compat, Meta>(
+    api_key: &str,
+    extra_secrets: &[String],
+    compat: &mut Compat,
+    call: &mut ModelCall,
+    build: impl Fn(&Compat) -> (reqwest::RequestBuilder, Meta),
+    fallback: impl Fn(&mut Compat, Meta, reqwest::StatusCode, &str) -> bool,
 ) -> Result<reqwest::Response, CallError> {
     let mut retries = 0;
     loop {
@@ -1596,7 +1671,7 @@ pub(crate) async fn send_sse<Compat, Meta>(
             let too_long = crate::bridge_extras::is_context_length_error(&text);
             // Prompt and reply together were too long: a smaller reply may fit the whole history.
             let with_reply = text.contains("exceed context limit");
-            if (!too_long || with_reply) && retries < 5 && fallback(compat, meta, &text) {
+            if (!too_long || with_reply) && retries < 5 && fallback(compat, meta, status, &text) {
                 retries += 1;
                 continue;
             }
@@ -1604,6 +1679,12 @@ pub(crate) async fn send_sse<Compat, Meta>(
                 let detail = extract_error_message_with_secrets(&text, api_key, extra_secrets);
                 return Err(CallError::ContextLength(format!("API Error: 400 {detail}")));
             }
+        } else if status == reqwest::StatusCode::NOT_FOUND
+            && retries < 5
+            && fallback(compat, meta, status, &text)
+        {
+            retries += 1;
+            continue;
         }
         if progress::transient_status(status.as_u16())
             && call.retry_rate_limit(retry_after.as_ref(), &text).await
@@ -1645,28 +1726,51 @@ async fn call_anthropic(
     let url = anthropic_messages_url(&config.base_url);
 
     let extra_secrets = crate::bridge_extras::web_search_secret_values();
-    let mut response = send_sse(
+    let mut response = send_sse_with_status(
         api_key,
         &extra_secrets,
         compat,
         call,
         |compat| {
-            let (body, meta) = build_anthropic_request_body_with_options(
-                &config.model,
+            let (wire_model, had_nitro) =
+                openrouter_wire_model(&url, &config.model, config.speed.as_deref(), compat.speed);
+            let (body, mut meta) = build_anthropic_request_body_with_options(
+                &wire_model,
                 system,
                 turns,
                 active_attachments,
                 tools,
                 config.effort.as_deref(),
+                if had_nitro {
+                    None
+                } else {
+                    config.speed.as_deref()
+                },
                 *compat,
                 max_tokens_cap,
             );
-            (
-                anthropic_headers(client.post(&url), api_key, &url).json(&body),
-                meta,
-            )
+            meta.had_speed |= had_nitro;
+            let mut request = anthropic_headers(client.post(&url), api_key, &url);
+            if meta.had_speed
+                && !had_nitro
+                && reqwest::Url::parse(&url)
+                    .ok()
+                    .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
+                    .as_deref()
+                    == Some("api.anthropic.com")
+            {
+                request = request.header("anthropic-beta", "fast-mode-2026-02-01");
+            }
+            (request.json(&body), meta)
         },
-        |compat, meta, text| {
+        |compat, meta, status, text| {
+            if status == reqwest::StatusCode::NOT_FOUND {
+                if is_openrouter(&url) && meta.had_speed && compat.speed {
+                    compat.speed = false;
+                    return true;
+                }
+                return false;
+            }
             let want_thinking = compat.thinking && config.effort.is_some();
             choose_anthropic_400_fallback(text, compat, meta, want_thinking)
         },
@@ -2007,6 +2111,26 @@ struct OpenAiToolCallAcc {
     arguments: String,
 }
 
+fn openai_service_tier<'a>(base_url: &str, speed: &'a str) -> Option<&'a str> {
+    let trimmed = speed.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let is_groq = reqwest::Url::parse(base_url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .as_deref()
+        == Some("api.groq.com");
+    match trimmed.to_ascii_lowercase().as_str() {
+        "default" | "standard" | "nitro" => None,
+        "fast" | "priority" if is_groq => Some("performance"),
+        "fast" | "priority" => Some("priority"),
+        "ultrafast" => Some("ultrafast"),
+        "performance" => Some("performance"),
+        _ => Some(trimmed),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn call_openai(
     client: &reqwest::Client,
@@ -2038,7 +2162,7 @@ async fn call_openai(
     let cache_key = openai_prompt_cache_key(&config.model, system, workspace, session_id, turns);
 
     let extra_secrets = crate::bridge_extras::web_search_secret_values();
-    let mut response = send_sse(
+    let mut response = send_sse_with_status(
         api_key,
         &extra_secrets,
         compat,
@@ -2057,8 +2181,22 @@ async fn call_openai(
                     message.remove("reasoning_content");
                 }
             }
+            let (wire_model, had_nitro) = openrouter_wire_model(
+                &config.base_url,
+                &config.model,
+                config.speed.as_deref(),
+                compat.service_tier,
+            );
             let effort = config.effort.as_deref().filter(|_| compat.reasoning_effort);
-            let mut body = json!({"model": config.model,"stream":true});
+            let service_tier = config
+                .speed
+                .as_deref()
+                .filter(|_| compat.service_tier && !had_nitro)
+                .and_then(|speed| openai_service_tier(&config.base_url, speed));
+            let mut body = json!({"model": wire_model.as_ref(),"stream":true});
+            if let Some(tier) = service_tier {
+                body["service_tier"] = tier.into();
+            }
             if compat.prompt_cache_key {
                 body["prompt_cache_key"] = cache_key.as_str().into();
             }
@@ -2101,13 +2239,27 @@ async fn call_openai(
             if !api_key.is_empty() {
                 req = req.header("authorization", format!("Bearer {api_key}"));
             }
-            (req, had_pdf)
+            (req, (had_pdf, had_nitro))
         },
-        |compat, had_pdf, error| {
+        |compat, (had_pdf, had_nitro), status, error| {
+            if status == reqwest::StatusCode::NOT_FOUND {
+                if had_nitro && compat.service_tier {
+                    compat.service_tier = false;
+                    return true;
+                }
+                return false;
+            }
             let error = error.to_ascii_lowercase();
             // A rejected option must not silently remove the user's attachment.
-            if compat.prompt_cache_key && error.contains("prompt_cache_key") {
+            if had_nitro && compat.service_tier {
+                compat.service_tier = false;
+            } else if compat.prompt_cache_key && error.contains("prompt_cache_key") {
                 compat.prompt_cache_key = false;
+            } else if compat.service_tier
+                && config.speed.is_some()
+                && (error.contains("service_tier") || error.contains("service tier"))
+            {
+                compat.service_tier = false;
             } else if !responses
                 && compat.stream_options
                 && (error.contains("stream_options") || error.contains("include_usage"))
@@ -2180,6 +2332,20 @@ async fn call_openai(
                 .any(|kw| error.contains(kw))
             {
                 compat.prompt_cache_key = false;
+            } else if compat.service_tier
+                && config.speed.is_some()
+                && [
+                    "unknown",
+                    "unrecognized",
+                    "extra",
+                    "additional properties",
+                    "additional_properties",
+                    "unexpected",
+                ]
+                .iter()
+                .any(|kw| error.contains(kw))
+            {
+                compat.service_tier = false;
             } else {
                 return false;
             }
@@ -2797,6 +2963,7 @@ async fn run_spawn_subagent(
         offline_commands: parent_config.offline_commands,
         no_builtin_tools: false,
         effort: Some("low".into()),
+        speed: None,
         resume: None,
         lease: None,
         sessions_dir: None,

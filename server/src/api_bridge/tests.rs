@@ -408,6 +408,7 @@ async fn ordered_calls_keep_ids_and_errors_across_reads_writes_and_resume() {
         offline_commands: true,
         no_builtin_tools: false,
         effort: None,
+        speed: None,
         resume: None,
         lease: None,
         sessions_dir: Some(sessions.path().to_owned()),
@@ -665,6 +666,7 @@ async fn anthropic_e2e_thinking_tools_mcp_resume_400_fallback_and_scrubbed_error
         offline_commands: false,
         no_builtin_tools: false,
         effort: Some("high".into()),
+        speed: None,
         resume: None,
         lease: Some(lease_file.clone()),
         sessions_dir: Some(sessions_dir.path().to_path_buf()),
@@ -727,6 +729,7 @@ async fn anthropic_e2e_thinking_tools_mcp_resume_400_fallback_and_scrubbed_error
     // Turn 2: resume the saved session.
     let resume_cfg = Config {
         effort: None,
+        speed: None,
         resume: Some(session_id.clone()),
         ..config.clone()
     };
@@ -886,6 +889,7 @@ async fn openai_e2e_reasoning_incremental_tools_usage_400_fallback_and_scrubbed_
         offline_commands: false,
         no_builtin_tools: false,
         effort: Some("xhigh".into()),
+        speed: None,
         resume: None,
         lease: None,
         sessions_dir: None,
@@ -958,6 +962,7 @@ async fn openai_e2e_reasoning_incremental_tools_usage_400_fallback_and_scrubbed_
     let err = execute_run(
         &Config {
             effort: None,
+            speed: None,
             ..config
         },
         ws.path(),
@@ -1101,6 +1106,7 @@ async fn invalid_or_missing_resume_never_starts_an_empty_conversation() {
             offline_commands: true,
             no_builtin_tools: true,
             effort: None,
+            speed: None,
             resume: Some("prior".into()),
             lease: None,
             sessions_dir: Some(dir.path().to_owned()),
@@ -1179,6 +1185,7 @@ async fn replay_of_an_interrupted_step_keeps_results_and_never_replays_tools() {
             offline_commands: true,
             no_builtin_tools: false,
             effort: None,
+        speed: None,
             resume: None,
             lease: None,
             // Simulate an unavailable checkpoint directory after successful inference.
@@ -1496,6 +1503,7 @@ async fn keyless_openai_local_run_omits_auth_header_and_decodes_empty_envelope()
         offline_commands: false,
         no_builtin_tools: true,
         effort: None,
+        speed: None,
         resume: None,
         lease: None,
         sessions_dir: None,
@@ -1805,6 +1813,7 @@ async fn openai_block_indices_do_not_collide_when_content_precedes_reasoning_and
         offline_commands: false,
         no_builtin_tools: false,
         effort: None,
+        speed: None,
         resume: None,
         lease: None,
         sessions_dir: None,
@@ -1988,6 +1997,7 @@ async fn a_dropped_stream_closes_its_message_before_the_silent_replay() {
             offline_commands: true,
             no_builtin_tools: true,
             effort: None,
+            speed: None,
             resume: None,
             lease: None,
             sessions_dir: None,
@@ -2195,6 +2205,7 @@ proptest! {
                 offline_commands: true,
                 no_builtin_tools: false,
                 effort: None,
+        speed: None,
                 resume: None,
                 lease: None,
                 sessions_dir: None,
@@ -2264,6 +2275,7 @@ async fn a_tool_input_cut_by_max_tokens_reports_the_output_limit() {
             offline_commands: true,
             no_builtin_tools: false,
             effort: None,
+            speed: None,
             resume: None,
             lease: None,
             sessions_dir: None,
@@ -2334,6 +2346,7 @@ async fn a_text_answer_cut_by_the_output_limit_says_so_on_its_result() {
             offline_commands: true,
             no_builtin_tools: false,
             effort: None,
+            speed: None,
             resume: None,
             lease: None,
             sessions_dir: None,
@@ -2786,6 +2799,7 @@ async fn non_sse_json_refusal_and_empty_eof_emit_error_instead_of_success() {
         offline_commands: false,
         no_builtin_tools: false,
         effort: None,
+        speed: None,
         resume: None,
         lease: None,
         sessions_dir: None,
@@ -2895,6 +2909,7 @@ async fn openai_400_retry_falls_back_independently_for_reasoning_effort_then_str
         offline_commands: false,
         no_builtin_tools: false,
         effort: Some("high".into()),
+        speed: None,
         resume: None,
         lease: None,
         sessions_dir: None,
@@ -2976,6 +2991,7 @@ async fn keyless_remote_https_and_blocked_loopback_ports_are_rejected() {
         offline_commands: false,
         no_builtin_tools: true,
         effort: None,
+        speed: None,
         resume: None,
         lease: None,
         sessions_dir: None,
@@ -3235,6 +3251,7 @@ async fn anthropic_multimodal_and_400_fallback_order_pdf_thinking_cache_control(
         offline_commands: false,
         no_builtin_tools: false,
         effort: Some("high".into()),
+        speed: None,
         resume: None,
         lease: None,
         sessions_dir: None,
@@ -3355,6 +3372,7 @@ async fn openai_multimodal_attaches_image_and_pdf_and_falls_back_on_400_for_pdf(
         offline_commands: false,
         no_builtin_tools: false,
         effort: None,
+        speed: None,
         resume: None,
         lease: None,
         sessions_dir: None,
@@ -3754,6 +3772,7 @@ async fn multimodal_attachments_load_once_and_resume_does_not_reinline_prior_tur
         offline_commands: false,
         no_builtin_tools: false,
         effort: None,
+        speed: None,
         resume: None,
         lease: None,
         sessions_dir: Some(sessions_dir.path().to_path_buf()),
@@ -3973,6 +3992,7 @@ proptest! {
                     offline_commands: true,
                     no_builtin_tools: false,
                     effort: None,
+        speed: None,
                     resume: None,
                     lease: None,
                     sessions_dir: None,
@@ -4146,6 +4166,7 @@ async fn anthropic_400_fallback_drops_cache_control_before_pdf_and_thinking() {
         offline_commands: false,
         no_builtin_tools: false,
         effort: Some("high".into()),
+        speed: None,
         resume: None,
         lease: None,
         sessions_dir: None,
@@ -4221,6 +4242,7 @@ async fn thinking_signature_400_retries_without_replayed_thinking() {
             offline_commands: true,
             no_builtin_tools: false,
             effort: effort.map(str::to_owned),
+            speed: None,
             resume: None,
             lease: None,
             sessions_dir: Some(sessions.path().to_owned()),
@@ -4319,6 +4341,7 @@ async fn a_relay_rejecting_64k_falls_back_to_16k_once() {
             offline_commands: true,
             no_builtin_tools: false,
             effort: Some("max".into()),
+            speed: None,
             resume: None,
             lease: None,
             sessions_dir: None,
@@ -4393,6 +4416,7 @@ fn anthropic_400_fallback_clears_one_flag_in_a_fixed_order() {
                         long_output: on(request, 1),
                         had_pdf: on(request, 2),
                         had_thinking: on(request, 3),
+                        had_speed: false,
                     };
                     let mut compat = AnthropicCompat {
                         replay_thinking: on(start, 0),
@@ -4400,6 +4424,7 @@ fn anthropic_400_fallback_clears_one_flag_in_a_fixed_order() {
                         long_output: on(start, 2),
                         thinking: on(start, 3),
                         pdf_documents: on(start, 4),
+                        speed: false,
                     };
                     let mut cleared = Vec::new();
                     loop {
@@ -4498,6 +4523,7 @@ async fn no_builtin_tools_skips_prompt_attachment_reads() {
         offline_commands: true,
         no_builtin_tools: true,
         effort: None,
+        speed: None,
         resume: None,
         lease: None,
         sessions_dir: None,
@@ -4936,6 +4962,7 @@ async fn spawn_subagent_anthropic_runs_concurrent_readonly_subagents_and_rolls_u
         offline_commands: false,
         no_builtin_tools: false,
         effort: None,
+        speed: None,
         resume: None,
         lease: None,
         sessions_dir: None,
@@ -5439,6 +5466,7 @@ async fn api_bridge_subagent_caps_usage_on_error_and_reactive_400_compaction() {
         offline_commands: false,
         no_builtin_tools: false,
         effort: None,
+        speed: None,
         resume: None,
         lease: None,
         sessions_dir: None,
@@ -5546,6 +5574,7 @@ async fn api_bridge_subagent_caps_usage_on_error_and_reactive_400_compaction() {
         offline_commands: false,
         no_builtin_tools: false,
         effort: Some("low".into()),
+        speed: None,
         resume: None,
         lease: None,
         sessions_dir: None,
@@ -6107,6 +6136,7 @@ async fn openai_skips_historical_reasoning_content_and_falls_back_on_prompt_cach
         offline_commands: true,
         no_builtin_tools: false,
         effort: None,
+        speed: None,
         resume: None,
         lease: None,
         sessions_dir: None,
@@ -6279,6 +6309,7 @@ async fn user_notes_keep_their_role_across_resume_and_lazy_tool_packs_activate_o
         offline_commands: true,
         no_builtin_tools: false,
         effort: None,
+        speed: None,
         resume: None,
         lease: Some(lease_path),
         sessions_dir: Some(sessions.path().to_path_buf()),
@@ -6499,6 +6530,7 @@ async fn anthropic_redacted_thinking_replays_without_visible_events_and_strips_o
         offline_commands: true,
         no_builtin_tools: false,
         effort: None,
+        speed: None,
         resume: None,
         lease: None,
         sessions_dir: None,
@@ -6735,6 +6767,7 @@ async fn responses_incomplete_max_output_tokens_empty_args_and_multipart_refusal
         offline_commands: true,
         no_builtin_tools: false,
         effort: None,
+        speed: None,
         resume: None,
         lease: None,
         sessions_dir: None,
@@ -6856,6 +6889,7 @@ async fn openai_parallel_tool_calls_without_index_allocate_distinct_slots() {
         offline_commands: true,
         no_builtin_tools: false,
         effort: None,
+        speed: None,
         resume: None,
         lease: None,
         sessions_dir: None,
@@ -6892,6 +6926,7 @@ async fn thinking_only_final_turn_fails_when_blank_or_truncated_after_pre_tool_t
         offline_commands: true,
         no_builtin_tools: false,
         effort: None,
+        speed: None,
         resume: None,
         lease: None,
         sessions_dir: None,
@@ -6976,6 +7011,7 @@ fn fixture_config(protocol: Protocol, base_url: String) -> Config {
         offline_commands: true,
         no_builtin_tools: false,
         effort: None,
+        speed: None,
         resume: None,
         lease: None,
         sessions_dir: None,
@@ -7831,4 +7867,152 @@ async fn cold_resume_compacts_stale_sessions_and_usage_scrubbing_and_cache_keys_
     assert_eq!(done["usage"]["cache_creation_input_tokens"], 80);
     assert_eq!(done["usage"]["output_tokens"], 19);
     assert_eq!(done["usage"]["context_tokens"], 1500);
+}
+
+#[tokio::test]
+async fn api_bridge_sends_per_vendor_speed_tiers_and_falls_back_on_rejection() {
+    // 1. OpenAI service_tier ("ultrafast") sends on first attempt and falls back cleanly on 400.
+    let openai_reqs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let openai_handler = {
+        let reqs = openai_reqs.clone();
+        move |Json(body): Json<Value>| {
+            let reqs = reqs.clone();
+            async move {
+                let idx = {
+                    let mut guard = reqs.lock().unwrap();
+                    let cur = guard.len();
+                    guard.push(body.clone());
+                    cur
+                };
+                if idx == 0 {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": {"message": "Unsupported service_tier: ultrafast"}})),
+                    )
+                        .into_response()
+                } else {
+                    (
+                        StatusCode::OK,
+                        [("content-type", "text/event-stream")],
+                        Body::from(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+                        ),
+                    )
+                        .into_response()
+                }
+            }
+        }
+    };
+    let (openai_base, openai_srv) =
+        spawn_mock_server(Router::new().route("/v1/chat/completions", post(openai_handler))).await;
+    let ws = tempfile::tempdir().unwrap();
+    let mut cfg = fixture_config(Protocol::OpenAi, format!("{openai_base}/v1"));
+    cfg.speed = Some("ultrafast".into());
+    let mut out = Vec::new();
+    execute_run(&cfg, ws.path(), "hi", "sk-fixture", None, &mut out)
+        .await
+        .unwrap();
+    openai_srv.abort();
+    {
+        let reqs = openai_reqs.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0]["service_tier"], "ultrafast");
+        assert!(reqs[1].get("service_tier").is_none());
+    }
+
+    // 2. Groq host maps Fast/priority to `service_tier: "performance"`, while OpenRouter `:nitro`
+    // formats wire model without sending `service_tier`.
+    assert_eq!(
+        openai_service_tier("https://api.groq.com/openai/v1", "priority"),
+        Some("performance")
+    );
+    assert_eq!(
+        openai_service_tier("https://api.openai.com/v1", "ultrafast"),
+        Some("ultrafast")
+    );
+    assert_eq!(
+        openai_service_tier("https://openrouter.ai/api/v1", "nitro"),
+        None
+    );
+    assert_eq!(
+        openrouter_wire_model(
+            "https://openrouter.ai/api/v1/messages",
+            "openai/gpt-6.2-astra",
+            Some("nitro"),
+            true,
+        ),
+        (
+            std::borrow::Cow::Owned("openai/gpt-6.2-astra:nitro".into()),
+            true
+        )
+    );
+    assert_eq!(
+        openrouter_wire_model(
+            "https://openrouter.ai/api/v1/messages",
+            "deepseek/deepseek-r1:free",
+            Some("nitro"),
+            true,
+        ),
+        (
+            std::borrow::Cow::Borrowed("deepseek/deepseek-r1:free"),
+            false
+        )
+    );
+
+    // 3. Anthropic Fast Mode sends `speed: "fast"` and drops it cleanly if rejected with 400.
+    let anth_reqs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let anth_handler = {
+        let reqs = anth_reqs.clone();
+        move |Json(body): Json<Value>| {
+            let reqs = reqs.clone();
+            async move {
+                let idx = {
+                    let mut guard = reqs.lock().unwrap();
+                    let cur = guard.len();
+                    guard.push(body.clone());
+                    cur
+                };
+                if idx == 0 {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": {"message": "fast mode is not enabled for this workspace"}})),
+                    )
+                        .into_response()
+                } else {
+                    let events = [
+                        json!({"type": "message_start", "message": {"usage": {"input_tokens": 5}}}),
+                        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}}),
+                        json!({"type": "content_block_stop", "index": 0}),
+                        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}}),
+                        json!({"type": "message_stop"}),
+                    ];
+                    ([("content-type", "text/event-stream")], sse_data(&events)).into_response()
+                }
+            }
+        }
+    };
+    let (anth_base, anth_srv) =
+        spawn_mock_server(Router::new().route("/v1/messages", post(anth_handler))).await;
+    let mut anth_cfg = fixture_config(Protocol::Anthropic, anth_base);
+    anth_cfg.model = "claude-fable-5-2".into();
+    anth_cfg.speed = Some("fast".into());
+    let mut anth_out = Vec::new();
+    execute_run(
+        &anth_cfg,
+        ws.path(),
+        "hi",
+        "sk-ant-fixture",
+        None,
+        &mut anth_out,
+    )
+    .await
+    .unwrap();
+    anth_srv.abort();
+    {
+        let reqs = anth_reqs.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0]["speed"], "fast");
+        assert!(reqs[1].get("speed").is_none());
+    }
 }

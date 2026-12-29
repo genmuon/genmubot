@@ -1577,7 +1577,7 @@ pub(super) fn composer(
     // Use the same row before and after the first keystroke.
     let (actions, settings) = if options_open {
         (
-            row().gap(gap).center_y(),
+            row().keeps_text_selection().gap(gap).center_y(),
             Some(
                 row()
                     .w_full()

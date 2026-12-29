@@ -78,44 +78,41 @@ pub(in crate::view) fn composer_approval(s: &State, k: &Kit, size: f32) -> Optio
     };
     s.motion.mark_mounted_anchor(APPROVAL_MENU);
     let approval_label = format!("{}, {}", tr("批准方式"), tr(caption));
+    let button = row()
+        .key(APPROVAL_MENU)
+        .role("button")
+        .label(approval_label.clone())
+        .help(approval_label)
+        .expanded(open)
+        .focusable(!disabled)
+        .disabled(disabled)
+        .size(size, size)
+        .center()
+        .radius(crate::theme::radius::PILL)
+        .fill(if open {
+            crate::theme::hover_fill(k)
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .focus_halo(k, crate::theme::radius::PILL)
+        .child(
+            rune::icon(&panels::icons::SHIELD_CHECK, 20.0)
+                .color(ink)
+                .group_color(hover_ink)
+                .a11y_hidden(),
+        )
+        .on_drawn_layout_tx(|s: &mut State, rect, tx| {
+            s.motion.record_anchor(APPROVAL_MENU, rect);
+            tx.live_only();
+        });
+    if disabled {
+        return Some(button);
+    }
     Some(
-        row()
-            .key(APPROVAL_MENU)
-            .role("button")
-            .label(approval_label.clone())
-            .help(approval_label)
-            .expanded(open)
-            .focusable(!disabled)
-            .disabled(disabled)
-            .size(size, size)
-            .center()
-            .radius(crate::theme::radius::PILL)
-            .fill(if open {
-                crate::theme::hover_fill(k)
-            } else {
-                rune::Color::TRANSPARENT
-            })
-            .hover(if disabled {
-                rune::Color::TRANSPARENT
-            } else {
-                crate::theme::hover_fill(k)
-            })
-            .press(if disabled {
-                rune::Color::TRANSPARENT
-            } else {
-                k.c.pressed
-            })
-            .focus_halo(k, crate::theme::radius::PILL)
-            .child(
-                rune::icon(&panels::icons::SHIELD_CHECK, 20.0)
-                    .color(ink)
-                    .group_color(hover_ink)
-                    .a11y_hidden(),
-            )
-            .on_drawn_layout_tx(|s: &mut State, rect, tx| {
-                s.motion.record_anchor(APPROVAL_MENU, rect);
-                tx.live_only();
-            })
+        button
+            .hover_group()
+            .hover(crate::theme::hover_fill(k))
+            .press(k.c.pressed)
             .on_press(|s: &mut State| {
                 if !locked(s) && approval_bot(s).is_some() {
                     if s.panel.as_deref() == Some(APPROVAL_MENU) {

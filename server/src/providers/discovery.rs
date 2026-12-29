@@ -1159,6 +1159,19 @@ fn worker_codex_files_accept_regular_data_and_reject_links_and_special_files() {
     assert!(crate::attachments::open_bounded_regular_file(&auth, 32).is_none());
 }
 
+pub(super) fn codex_speed_tier(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if !bot_config::valid_choice(trimmed) {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "default" | "standard" => None,
+        "fast" | "priority" => Some(json!({"id": "priority", "name": "Fast"})),
+        "ultrafast" => Some(json!({"id": "ultrafast", "name": "Ultrafast"})),
+        _ => Some(json!({"id": trimmed, "name": trimmed})),
+    }
+}
+
 pub(super) fn parse_codex(cache: &Value, config: &str) -> Vec<Value> {
     let mut listed: Vec<&Value> = cache["models"]
         .as_array()
@@ -1181,12 +1194,35 @@ pub(super) fn parse_codex(cache: &Value, config: &str) -> Vec<Value> {
             .collect()
     };
     let speeds = |m: &Value| -> Value {
-        m["service_tiers"]
+        let mut out: Vec<Value> = Vec::new();
+        for tier in m["service_tiers"].as_array().into_iter().flatten() {
+            let Some(id) = tier["id"]
+                .as_str()
+                .filter(|id| bot_config::valid_choice(id))
+            else {
+                continue;
+            };
+            if matches!(id.to_ascii_lowercase().as_str(), "default" | "standard")
+                || out.iter().any(|existing| existing["id"] == id)
+            {
+                continue;
+            }
+            let name = tier["name"].as_str().unwrap_or(id);
+            out.push(json!({"id": id, "name": name}));
+        }
+        for raw in m["additional_speed_tiers"]
             .as_array()
             .into_iter()
             .flatten()
-            .map(|tier| json!({"id":tier["id"],"name":tier["name"]}))
-            .collect()
+            .filter_map(Value::as_str)
+        {
+            if let Some(tier) = codex_speed_tier(raw) {
+                if !out.iter().any(|existing| existing["id"] == tier["id"]) {
+                    out.push(tier);
+                }
+            }
+        }
+        Value::Array(out)
     };
     // Only the top level: `model` inside a [profiles.x] table is not the default.
     let configured = |name| {
@@ -1308,6 +1344,7 @@ pub(super) fn codex_listed(reply: &Value) -> Value {
                     .map(|level| json!({"effort": level["reasoningEffort"].as_str().or_else(||level.as_str())}))
                     .collect::<Vec<_>>(),
                 "service_tiers": m["serviceTiers"],
+                "additional_speed_tiers": m["additionalSpeedTiers"],
             })
         })
         .collect();

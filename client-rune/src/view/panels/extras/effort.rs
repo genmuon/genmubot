@@ -16,10 +16,11 @@ pub(super) fn selection<'a>(
     bot: &'a Value,
     current: &'a Value,
 ) -> (Option<&'a str>, Option<&'a str>) {
-    let pending = s.model_menu.effort_pending.as_deref().filter(|_| {
-        s.panel.as_deref() == Some("composer-model")
-            && s.model_menu.target.as_deref() == bot["id"].as_str()
-    });
+    let pending = s
+        .model_menu
+        .effort_pending
+        .as_deref()
+        .filter(|_| s.model_menu.target.as_deref() == bot["id"].as_str());
     let explicit = pending
         .or_else(|| bot["effort"].as_str())
         .or_else(|| current["legacy_effort"].as_str());

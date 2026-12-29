@@ -12,10 +12,10 @@ fn list(value: &Value, key: &str) -> Vec<String> {
         .map(str::to_owned)
         .collect()
 }
-fn payload(value: &Value, vendor: bool) -> Value {
+fn payload(value: &Value, custom_vendor: bool) -> Value {
     // Other preference edits preserve model IDs saved by older clients.
     let mut body = json!({"preferred":value["preferred"],"hidden":list(value,"hidden"),"added":list(value,"added")});
-    if vendor {
+    if custom_vendor {
         body["efforts"] = json!(list(value, "efforts"));
         body["fast"] = json!(value["fast"] == true);
     }
@@ -23,6 +23,15 @@ fn payload(value: &Value, vendor: bool) -> Value {
         body["team_revision"] = revision.clone();
     }
     body
+}
+
+fn is_custom_vendor_row(data: &Value, id: &str) -> bool {
+    !matches!(id, "ollama" | "lmstudio" | "opencode-console")
+        && !data["presets"].as_array().is_some_and(|presets| {
+            presets
+                .iter()
+                .any(|preset| preset["id"].as_str() == Some(id))
+        })
 }
 pub(super) fn listed_models(value: &Value) -> impl Iterator<Item = &Value> {
     value["models"]
@@ -246,7 +255,8 @@ pub(super) fn overlays(s: &State, k: &Kit) -> Vec<El> {
         for provider in data[key].as_array().into_iter().flatten() {
             let id = provider["id"].as_str().unwrap_or("");
             if crate::view::select_open(s, &pref_key(id)) && !locked(s) {
-                let _ = preferred(s, k, provider, vendor, Some(&mut layer));
+                let custom = vendor && is_custom_vendor_row(data, id);
+                let _ = preferred(s, k, provider, custom, Some(&mut layer));
             }
         }
     }
@@ -314,7 +324,7 @@ pub(super) fn choices(
         } else {
             "首选模型"
         };
-        let control = preferred(s, k, p, vendor, None);
+        let control = preferred(s, k, p, custom_vendor, None);
         content.push(if paired {
             setting(
                 k,
@@ -385,7 +395,7 @@ pub(super) fn choices(
             }
             let pid = id.to_owned();
             let provider = p.clone();
-            let body = payload(p, vendor);
+            let body = payload(p, custom_vendor);
             let key = format!(
                 "provider-{id}-{}",
                 if hide { "hide-all" } else { "show-all" }
@@ -476,21 +486,26 @@ pub(super) fn choices(
                         move |_, i| Cow::Owned(format!("provider-model-{}", keys[i])),
                         move |s: &State, i| {
                             let models = &shown[i * across..];
-                            let line = if across == 1 {
-                                row()
-                                    .w_full()
-                                    .child(model_row(s, &kit, &record, vendor, &models[0]))
-                            } else {
-                                // The second column keeps its place under an odd count's last.
-                                row().w_full().gap(16.0).children((0..across).map(|at| {
-                                    // Both start from nothing, so they share the row evenly.
-                                    col().w(0.0).grow(1.0).min_w(0.0).children(
-                                        models.get(at).map(|model| {
-                                            model_row(s, &kit, &record, vendor, model)
-                                        }),
-                                    )
-                                }))
-                            };
+                            let line =
+                                if across == 1 {
+                                    row().w_full().child(model_row(
+                                        s,
+                                        &kit,
+                                        &record,
+                                        custom_vendor,
+                                        &models[0],
+                                    ))
+                                } else {
+                                    // The second column keeps its place under an odd count's last.
+                                    row().w_full().gap(16.0).children((0..across).map(|at| {
+                                        // Both start from nothing, so they share the row evenly.
+                                        col().w(0.0).grow(1.0).min_w(0.0).children(
+                                            models.get(at).map(|model| {
+                                                model_row(s, &kit, &record, custom_vendor, model)
+                                            }),
+                                        )
+                                    }))
+                                };
                             line.child(
                                 crate::theme::hairline(&kit)
                                     .pin(Some(0.0), Some(0.0), Some(0.0), None)
@@ -601,11 +616,11 @@ pub(super) fn choices(
             }
             content.push(section);
         }
-        let mut body = payload(p, true);
-        body["fast"] = json!(p["fast"] != true);
-        let pid = id.to_owned();
-        // Not where the switch would do nothing (the server says where).
-        if p["can_fast"] != false {
+        // Not where the switch would do nothing (official presets auto-detect per model).
+        if custom_vendor && p["can_fast"] != false {
+            let mut body = payload(p, true);
+            body["fast"] = json!(p["fast"] != true);
+            let pid = id.to_owned();
             content.push(
                 crate::view::list_row::switch_row(
                     k,

@@ -31,6 +31,7 @@ fn bridge_config(base_url: String, sessions: &Path) -> api_bridge::Config {
         offline_commands: false,
         no_builtin_tools: false,
         effort: None,
+        speed: None,
         resume: None,
         lease: None,
         sessions_dir: Some(sessions.to_path_buf()),
@@ -798,6 +799,7 @@ async fn end_to_end_mock_http_tool_loop_mcp_and_session_resume() {
     let base_url = format!("http://{addr}");
     let cli1 = api_bridge::Config {
         effort: Some("medium".into()),
+        speed: None,
         lease: Some(lease_file.clone()),
         ..bridge_config(base_url.clone(), sessions.path())
     };
@@ -3270,6 +3272,7 @@ async fn gemini_sse_multiline_done_flush_interleaved_shown_blocks_and_trailing_e
         offline_commands: true,
         no_builtin_tools: true,
         effort: None,
+        speed: None,
         resume: None,
         lease: None,
         sessions_dir: None,

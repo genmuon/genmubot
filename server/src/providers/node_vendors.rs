@@ -119,9 +119,10 @@ impl NodeVendor {
             .efforts
             .as_ref()
             .map(|levels| levels.iter().map(|level| json!(level)).collect());
-        vendor_models(
+        vendor_models_at(
             &v.id,
             &v.engine,
+            Some(&v.base_url),
             listed,
             efforts.as_ref(),
             self.choices.fast,
@@ -316,10 +317,11 @@ async fn discover(
     if let Some(old) = previous.as_ref().filter(|_| error.is_none()) {
         old.note_changes(&updated, &mut reply);
     }
+    let default_choices = ProviderChoices::initial_for(&updated.id, &updated.engine);
     let vendor = NodeVendor {
         vendor: updated,
         error,
-        choices: previous.map(|old| old.choices).unwrap_or_default(),
+        choices: previous.map_or(default_choices, |old| old.choices),
     };
     node.save(a, || {
         a.node_providers
@@ -453,10 +455,11 @@ pub async fn import(
                     if let Some(previous) = &prior {
                         previous.note_changes(&vendor, &mut reply);
                     }
+                    let default_choices = ProviderChoices::initial_for(&vendor.id, &vendor.engine);
                     NodeVendor {
                         vendor,
                         error: None,
-                        choices: prior.map(|p| p.choices).unwrap_or_default(),
+                        choices: prior.map_or(default_choices, |p| p.choices),
                     }
                     .put(entry)?;
                 }

@@ -1055,8 +1055,16 @@ fn claude_vendor_environment(
         }
         // Subagents and side jobs ask for Anthropic's own names, which other vendors don't all take.
         if let Some(model) = launch.choice.model.as_ref().filter(|_| !official_anthropic) {
+            let wire_model = if launch.choice.speed.as_deref() == Some("nitro")
+                && crate::api_bridge::is_openrouter(&vendor.base_url)
+                && !model.contains(':')
+            {
+                Cow::Owned(format!("{model}:nitro"))
+            } else {
+                Cow::Borrowed(model.as_str())
+            };
             for slot in VENDOR_MODEL_SLOTS {
-                command.env(slot, model);
+                command.env(slot, wire_model.as_ref());
             }
         }
     }
@@ -1506,6 +1514,17 @@ fn cli_model_args(
     }
     if team_opencode {
         team_opencode_args(launch.choice, args)?;
+    } else if provider == "claude"
+        && launch.choice.speed.as_deref() == Some("nitro")
+        && launch
+            .vendor
+            .is_some_and(|v| crate::api_bridge::is_openrouter(&v.base_url))
+    {
+        let mut adjusted = launch.choice.clone();
+        if let Some(model) = adjusted.model.as_deref().filter(|m| !m.contains(':')) {
+            adjusted.model = Some(format!("{model}:nitro"));
+        }
+        choice_args(provider, &adjusted, args);
     } else {
         choice_args(provider, launch.choice, args);
     }
@@ -2265,6 +2284,9 @@ async fn run_cold(
         }
         if let Some(effort) = launch.choice.effort.as_deref() {
             args.extend(["--effort".to_owned(), effort.to_owned()]);
+        }
+        if let Some(speed) = launch.choice.speed.as_deref() {
+            args.extend(["--speed".to_owned(), speed.to_owned()]);
         }
         if let Some(id) = resume {
             if !valid_session_id(id) {

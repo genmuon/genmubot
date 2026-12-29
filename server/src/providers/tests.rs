@@ -3244,3 +3244,112 @@ fn auto_effort_for_prompt_preserves_explicit_effort_and_tiers_prompt_complexity(
         }
     }
 }
+
+#[test]
+fn vendors_auto_detect_per_provider_and_per_model_speeds_and_efforts() {
+    let (a, _dir) = crate::tests::with_bot();
+    let c = a.db.lock().unwrap();
+    c.execute_batch(
+        r#"
+        INSERT INTO model_vendors(id,name,engine,base_url,models,fast) VALUES
+          ('openai','OpenAI','codex','https://api.openai.com/v1',
+           '[{"id":"gpt-6.2-astra"},{"id":"gpt-6.3-astra"},{"id":"gpt-5.4-pro"},{"id":"gpt-5.4-nano"}]',0),
+          ('anthropic','Anthropic','claude','https://api.anthropic.com',
+           '[{"id":"claude-fable-5-2"},{"id":"claude-opus-5-6"},{"id":"claude-opus-5-5"},{"id":"claude-sonnet-5-6"}]',0),
+          ('openrouter','OpenRouter','claude','https://openrouter.ai/api',
+           '[{"id":"openai/gpt-6.2-astra","supported_parameters":["reasoning"],"generic_efforts":true},{"id":"deepseek/deepseek-r1:free"}]',0),
+          ('groq-custom','Groq','codex','https://api.groq.com/openai/v1',
+           '[{"id":"llama-3.3-70b-versatile"}]',0),
+          ('xai','xAI Grok','codex','https://api.x.ai/v1',
+           '[{"id":"grok-4.7"},{"id":"grok-3-mini"}]',1),
+          ('custom-codex','My Relay','codex','https://relay.example.com/v1',
+           '[{"id":"gpt-6.2-astra"},{"id":"gpt-5.4"}]',1);
+        "#,
+    )
+    .unwrap();
+
+    let rows = vendor_rows(&a, &c).unwrap();
+    let by_id = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap().clone();
+    let speed_ids = |row: &Value, idx: usize| -> Vec<String> {
+        row["models"][idx]["speeds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // OpenAI preset auto-detects Fast + Ultrafast on GPT-6.2-Astra, Fast on GPT-6.3-Astra, and none on Pro/Nano,
+    // even when the legacy `fast` column in SQLite is 0.
+    let openai = by_id("openai");
+    assert_eq!(openai["can_fast"], false);
+    assert_eq!(speed_ids(&openai, 0), ["priority", "ultrafast"]);
+    assert_eq!(openai["models"][0]["default_effort"], "low");
+    assert_eq!(speed_ids(&openai, 1), ["priority"]);
+    assert_eq!(openai["models"][1]["default_effort"], "medium");
+    assert!(speed_ids(&openai, 2).is_empty());
+    assert!(speed_ids(&openai, 3).is_empty());
+
+    // Anthropic preset auto-detects Fast on Fable 5.2 and Opus 5.5, none on Opus 5.6 / Sonnet 5.6,
+    // and recognizes 5-level adaptive effort on Opus 5.6 / Sonnet 5.6.
+    let anthropic = by_id("anthropic");
+    assert_eq!(anthropic["can_fast"], false);
+    assert_eq!(speed_ids(&anthropic, 0), ["fast"]);
+    assert!(speed_ids(&anthropic, 1).is_empty());
+    assert_eq!(
+        anthropic["models"][1]["efforts"],
+        json!(["low", "medium", "high", "xhigh", "max"])
+    );
+    assert_eq!(speed_ids(&anthropic, 2), ["fast"]);
+    assert!(speed_ids(&anthropic, 3).is_empty());
+
+    // OpenRouter preset auto-detects `:nitro` speed on standard models, upgrades documented
+    // OpenAI/Anthropic slug efforts from generic 3-level hints, and hides speed on `:free` variants.
+    let openrouter = by_id("openrouter");
+    assert_eq!(openrouter["can_fast"], false);
+    assert_eq!(speed_ids(&openrouter, 0), ["nitro"]);
+    assert_eq!(
+        openrouter["models"][0]["efforts"],
+        json!(["low", "medium", "high", "xhigh", "max"])
+    );
+    assert!(speed_ids(&openrouter, 1).is_empty());
+
+    // Custom Groq host auto-detects `performance` tier without needing manual fast toggle.
+    let groq = by_id("groq-custom");
+    assert_eq!(groq["can_fast"], false);
+    assert_eq!(speed_ids(&groq, 0), ["performance"]);
+
+    // xAI Grok never advertises OpenAI priority service_tier, even if `fast = 1`.
+    let xai = by_id("xai");
+    assert_eq!(xai["can_fast"], false);
+    assert!(speed_ids(&xai, 0).is_empty());
+    assert_eq!(xai["models"][1]["efforts"], json!(["low", "high"]));
+
+    // Generic custom Codex relay keeps manual `can_fast` and includes Ultrafast on documented models.
+    let custom = by_id("custom-codex");
+    assert_eq!(custom["can_fast"], true);
+    assert_eq!(speed_ids(&custom, 0), ["priority", "ultrafast"]);
+    assert_eq!(speed_ids(&custom, 1), ["priority"]);
+
+    // Codex CLI discovery merges `service_tiers` with `additional_speed_tiers` without dropping `ultrafast`.
+    let codex_models = parse_codex(
+        &json!({"models": [{
+            "slug": "gpt-6.2-astra",
+            "display_name": "GPT-6.2-Astra",
+            "description": "",
+            "visibility": "list",
+            "priority": 1,
+            "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}, {"effort": "ultra"}],
+            "service_tiers": [{"id": "priority", "name": "Fast"}],
+            "additional_speed_tiers": ["fast", "ultrafast"]
+        }]}),
+        "",
+    );
+    assert_eq!(
+        codex_models[1]["speeds"],
+        json!([
+            {"id": "priority", "name": "Fast"},
+            {"id": "ultrafast", "name": "Ultrafast"}
+        ])
+    );
+}

@@ -56,7 +56,7 @@ pub use vendors::{
 };
 pub use vendors::{
     create_vendor, delete_vendor, forget_company_keys, key_outcome, launch_vendor, presets,
-    update_vendor, vendor_engine, vendor_exists, vendor_name, VendorForm,
+    update_vendor, vendor_can_fast, vendor_engine, vendor_exists, vendor_name, VendorForm,
 };
 pub(crate) use vendors::{custom_api_base, keyed_vendors, GOOGLE, VERTEX};
 pub(crate) use vendors::{launch_model_vendor, prepare_gemini, resolve_vendor, saved_vendor};
@@ -2827,6 +2827,13 @@ fn write_choices_on(
     Ok(())
 }
 impl ProviderChoices {
+    pub(crate) fn initial_for(id: &str, engine: &str) -> Self {
+        Self {
+            fast: vendor_can_fast(id, engine),
+            ..Self::default()
+        }
+    }
+
     fn model_ids(&self) -> impl Iterator<Item = &String> {
         self.preferred.iter().chain(&self.hidden).chain(&self.added)
     }

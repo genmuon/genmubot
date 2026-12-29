@@ -1715,7 +1715,8 @@ fn the_composer_cycles_only_the_model_s_advertised_speeds_before_save_replies() 
         s.panel_cache.get_mut("/providers").unwrap()["providers"][0]["models"][0]["speeds"] =
             json!([]);
     });
-    rt.tap_key("composer-speed");
+    settle_rt(&mut rt);
+    assert!(rt.no("composer-speed"));
     assert!(rt.state.actions.is_empty());
 }
 
@@ -2595,4 +2596,205 @@ fn zoomed_input_options_leave_the_model_and_delivery_keys_reachable() {
         rt.tap_key("composer-model");
         assert_eq!(rt.panel(), Some("composer-model"));
     }
+}
+
+#[test]
+fn composer_bar_adapts_controls_dynamically_to_each_provider_and_vendor_modes() {
+    let mut s = state();
+    s.put(
+        "/providers",
+        json!({
+            "providers": [
+                {
+                    "id": "codex",
+                    "name": "Codex",
+                    "installed": true,
+                    "enabled": true,
+                    "signed_in": true,
+                    "models": [
+                        {"id": null, "name": "默认", "efforts": ["low", "medium", "high"], "speeds": [{"id": "priority", "name": "Fast"}]},
+                        {
+                            "id": "gpt-6.2-astra",
+                            "name": "GPT-6.2-Astra",
+                            "default_effort": "low",
+                            "efforts": ["low", "medium", "high", "xhigh", "max"],
+                            "speeds": [{"id": "priority", "name": "Fast"}, {"id": "ultrafast", "name": "Ultrafast"}]
+                        },
+                        {
+                            "id": "gpt-6.3-astra",
+                            "name": "GPT-6.3-Astra",
+                            "default_effort": "medium",
+                            "efforts": ["low", "medium", "high", "xhigh", "max"],
+                            "speeds": [{"id": "priority", "name": "Fast"}]
+                        }
+                    ]
+                },
+                {
+                    "id": "claude",
+                    "name": "Claude Code",
+                    "installed": true,
+                    "enabled": true,
+                    "signed_in": true,
+                    "models": [
+                        {"id": null, "name": "默认", "efforts": ["low", "medium", "high", "max"], "speeds": []},
+                        {"id": "fable", "name": "Fable 5.2", "default_effort": "high", "efforts": ["low", "medium", "high", "xhigh", "max"], "speeds": [{"id": "fast", "name": "Fast"}]},
+                        {"id": "opus", "name": "Opus 5.6", "default_effort": "high", "efforts": ["low", "medium", "high", "xhigh", "max"], "speeds": []}
+                    ]
+                },
+                {
+                    "id": "antigravity",
+                    "name": "Antigravity",
+                    "installed": true,
+                    "enabled": true,
+                    "signed_in": true,
+                    "models": [
+                        {"id": "gemini-4-neon", "name": "Gemini 4 Neon", "default_effort": "high", "efforts": ["low", "medium", "high", "xhigh"], "speeds": []}
+                    ]
+                },
+                {
+                    "id": "cursor",
+                    "name": "Grok Build",
+                    "installed": true,
+                    "enabled": true,
+                    "signed_in": true,
+                    "models": [
+                        {"id": "auto", "name": "Auto", "efforts": [], "speeds": []}
+                    ]
+                }
+            ],
+            "vendors": [
+                {
+                    "id": "openrouter",
+                    "name": "OpenRouter",
+                    "engine": "claude",
+                    "has_key": true,
+                    "models": [
+                        {"id": "openai/gpt-6.2-astra", "name": "OpenAI: GPT-6.2-Astra", "default_effort": "low", "efforts": ["low", "medium", "high", "xhigh", "max"], "speeds": [{"id": "nitro", "name": "Fast"}]},
+                        {"id": "deepseek/deepseek-r1:free", "name": "DeepSeek R1 (free)", "efforts": [], "speeds": []}
+                    ]
+                }
+            ],
+            "presets": [
+                {"id": "openrouter", "name": "OpenRouter", "engine": "claude"}
+            ]
+        }),
+    );
+    s.bots[0]["provider"] = json!("codex");
+    s.bots[0]["model"] = json!("gpt-6.2-astra");
+    s.composer = TextEdit::new("keep selection");
+    s.composer.focused = true;
+    s.composer.anchor = 0;
+    s.composer.focus = 4;
+
+    let mut rt = runtime(s, (1180.0, 800.0));
+    settle_rt(&mut rt);
+
+    // 1. Codex GPT-6.2-Astra shows speed button, plan mode, approval, and cycles Standard -> Fast -> Ultrafast via real pointer clicks while preserving text selection.
+    assert!(rt.has("composer-speed"));
+    assert!(rt.has("composer-plan-mode"));
+    assert!(rt.has("composer-approval"));
+    click(&mut rt, "composer-speed");
+    settle_rt(&mut rt);
+    assert_eq!((rt.state.composer.anchor, rt.state.composer.focus), (0, 4));
+    assert!(
+        matches!(last_act(&rt), Some(Action::ChooseModel { id, body })
+        if id == "alpha" && body == &json!({"speed": "priority"}))
+    );
+    click(&mut rt, "composer-speed");
+    settle_rt(&mut rt);
+    assert!(
+        matches!(last_act(&rt), Some(Action::ChooseModel { id, body })
+        if id == "alpha" && body == &json!({"speed": "ultrafast"}))
+    );
+    assert!(rt.has("composer-speed-bolt-1"));
+
+    // Enable Plan Mode on Codex, then verify switching to a non-plan provider hides the button and suppresses `is_plan_mode()`.
+    click(&mut rt, "composer-plan-mode");
+    settle_rt(&mut rt);
+    assert!(rt.state.is_plan_mode());
+
+    // 2. Switching to Antigravity Gemini 4 Neon hides `composer-speed` completely (no dead lightning icon).
+    rt.upd(|s| {
+        s.pending_composer_speeds.clear();
+        s.bots[0]["provider"] = json!("antigravity");
+        s.bots[0]["vendor"] = Value::Null;
+        s.bots[0]["model"] = json!("gemini-4-neon");
+        s.bots[0]["speed"] = Value::Null;
+    });
+    settle_rt(&mut rt);
+    assert!(rt.no("composer-speed"));
+
+    // 3. Switching to Claude Code: Fable 5.2 shows `composer-speed` (1-tier Fast), Opus 5.6 hides `composer-speed`.
+    rt.upd(|s| {
+        s.bots[0]["provider"] = json!("claude");
+        s.bots[0]["model"] = json!("fable");
+    });
+    settle_rt(&mut rt);
+    assert!(rt.has("composer-speed"));
+    rt.upd(|s| {
+        s.bots[0]["model"] = json!("opus");
+    });
+    settle_rt(&mut rt);
+    assert!(rt.no("composer-speed"));
+
+    // 4. Switching to OpenRouter API vendor: standard model shows `:nitro` Fast mode, `:free` model hides `composer-speed` and effort slider.
+    rt.upd(|s| {
+        s.bots[0]["provider"] = json!("claude");
+        s.bots[0]["vendor"] = json!("openrouter");
+        s.bots[0]["model"] = json!("openai/gpt-6.2-astra");
+    });
+    settle_rt(&mut rt);
+    assert!(rt.has("composer-speed"));
+    click(&mut rt, "composer-speed");
+    settle_rt(&mut rt);
+    assert!(
+        matches!(last_act(&rt), Some(Action::ChooseModel { id, body })
+        if id == "alpha" && body == &json!({"speed": "nitro"}))
+    );
+
+    rt.upd(|s| {
+        s.pending_composer_speeds.clear();
+        s.bots[0]["model"] = json!("deepseek/deepseek-r1:free");
+        s.bots[0]["speed"] = Value::Null;
+    });
+    settle_rt(&mut rt);
+    assert!(rt.no("composer-speed"));
+
+    // 5. Switching to Cursor (Grok Build) hides both `composer-speed` and `composer-plan-mode` and suppresses active Plan Mode.
+    rt.upd(|s| {
+        s.bots[0]["provider"] = json!("cursor");
+        s.bots[0]["vendor"] = Value::Null;
+        s.bots[0]["model"] = json!("auto");
+    });
+    settle_rt(&mut rt);
+    assert!(rt.no("composer-speed"));
+    assert!(rt.no("composer-plan-mode"));
+    assert!(!rt.state.is_plan_mode());
+
+    // 6. On a secondary conversation tab, switching from an Ultrafast model to a 1-tier Fast model clears unsupported `ultrafast` in `ChooseTabModel`.
+    rt.upd(|s| {
+        s.actions.clear();
+        s.bots[0]["provider"] = json!("codex");
+        s.bots[0]["vendor"] = Value::Null;
+        s.bots[0]["model"] = json!("gpt-6.2-astra");
+        s.thread = Some("tab-2".into());
+        s.threads = vec![json!({
+            "id": "tab-2",
+            "title": "Second",
+            "model": {"model": "gpt-6.2-astra", "effort": "low", "speed": "ultrafast"}
+        })];
+    });
+    settle_rt(&mut rt);
+    rt.tap_key("composer-model");
+    settle_rt(&mut rt);
+    rt.tap_key("model-codex-gpt-6.3-astra");
+    settle_rt(&mut rt);
+    assert!(matches!(
+        last_act(&rt),
+        Some(Action::ChooseTabModel { id, thread, body })
+            if id == "alpha"
+                && thread == "tab-2"
+                && body["model"] == "gpt-6.3-astra"
+                && body["speed"].is_null()
+    ));
 }
