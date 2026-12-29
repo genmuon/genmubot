@@ -1,0 +1,43 @@
+name: Dependencies
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Locked dependencies and document bundles
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Audit packages before rebuilding the offline reader
+        working-directory: client-rune
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm audit
+          npm run build:documents
+          git diff --exit-code --stat -- assets/documents
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 'stable'
+      - run: python3 scripts/prepare-rune.py
+      - name: Check every Cargo workspace across the five shipping targets
+        run: |
+          version=0.22.3
+          tool="cargo-deny-$version-x86_64-unknown-linux-musl"
+          curl -fsSL --retry 3 "https://github.com/EmbarkStudios/cargo-deny/releases/download/$version/$tool.tar.gz" -o "$RUNNER_TEMP/deny.tar.gz"
+          echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  $RUNNER_TEMP/deny.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/deny.tar.gz" -C "$RUNNER_TEMP" "$tool/cargo-deny"
+          for workspace in . client-rune client-core widget collab; do
+            "$RUNNER_TEMP/$tool/cargo-deny" --locked --manifest-path "$workspace/Cargo.toml" \
+              --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu \
+              --target x86_64-pc-windows-msvc --target x86_64-apple-darwin --target aarch64-apple-darwin \
+              check --warn unmaintained --deny yanked advisories
+          done

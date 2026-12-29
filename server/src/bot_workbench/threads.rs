@@ -1,0 +1,1876 @@
+//! Tabs in one bot's chat: separate conversations with the same bot, its memory and its workspace.
+//! A run belongs to the tab it was asked in; one in no tab is the bot's first conversation (""),
+//! which report routines, Telegram and other bots keep talking to. A personal bot's repeating
+//! check talks in a tab of its own (`routine_threads`, opened by `routines::scheduler`), and a
+//! channel message goes to the tab of the newest open question (`channels::inbound_tab`).
+use super::*;
+
+pub fn init(c: &Connection) -> rusqlite::Result<()> {
+    c.execute_batch("CREATE TABLE IF NOT EXISTS bot_threads(id TEXT PRIMARY KEY,bot_id TEXT NOT NULL REFERENCES bots(id),created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')));
+CREATE INDEX IF NOT EXISTS idx_bot_threads_bot_created ON bot_threads(bot_id, created_at);
+CREATE TABLE IF NOT EXISTS closed_bot_threads(thread_id TEXT PRIMARY KEY REFERENCES bot_threads(id));
+CREATE TABLE IF NOT EXISTS thread_tasks(task_id TEXT PRIMARY KEY REFERENCES tasks(id),thread_id TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS thread_tasks_thread ON thread_tasks(thread_id);
+CREATE TABLE IF NOT EXISTS thread_models(thread_id TEXT PRIMARY KEY REFERENCES bot_threads(id),provider TEXT NOT NULL,vendor TEXT,model TEXT,effort TEXT,speed TEXT);
+CREATE TABLE IF NOT EXISTS thread_meta(thread_id TEXT PRIMARY KEY REFERENCES bot_threads(id) ON DELETE CASCADE,title TEXT,pinned INTEGER NOT NULL DEFAULT 0);")
+}
+/// SQL for the tab of the run in `column`. A closed tab's runs keep its id, so they never fall
+/// back into the first conversation.
+/// `column` names its table: a bare `task_id` would be thread_tasks' own.
+pub fn of(column: &str) -> String {
+    format!("COALESCE((SELECT tt.thread_id FROM thread_tasks tt WHERE tt.task_id={column}),'')")
+}
+/// The tab a chat entry shows in: a member's group turn runs in its own tab for the room
+/// (`rooms::thread`), but the room shows it in its one conversation.
+pub fn entry_shown(task: &str, chat: &str) -> String {
+    entry_tab(&of(task), chat)
+}
+pub(super) fn entry_tab(tab: &str, chat: &str) -> String {
+    // The report and worker approval cards have isolated sessions within this same room.
+    format!(
+        "CASE WHEN instr({tab}||':','room:'||{chat}||':')=1 THEN '' ELSE COALESCE({tab},'') END"
+    )
+}
+pub fn thread_of(c: &Connection, task: &str) -> rusqlite::Result<String> {
+    c.query_row(&format!("SELECT {}", of("?1")), [task], |r| r.get(0))
+}
+/// The tab `task` was asked in and answers to. Nobody opens a background run's own.
+pub fn asking_thread(c: &Connection, task: &str) -> rusqlite::Result<String> {
+    c.query_row(&format!("SELECT {}", asking_sql("?1")), [task], |r| {
+        r.get(0)
+    })
+}
+/// `asking_thread` as SQL.
+pub fn asking_sql(task: &str) -> String {
+    of(&format!(
+        "COALESCE((SELECT parent_task FROM background_runs WHERE task_id={task}),{task})"
+    ))
+}
+
+pub fn threads_of_batch(
+    c: &Connection,
+    task_ids: &[&str],
+) -> rusqlite::Result<HashMap<String, String>> {
+    if task_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut stmt = c.prepare_cached(
+        "SELECT task_id, thread_id FROM thread_tasks WHERE task_id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let mut out = HashMap::new();
+    let mut rows = stmt.query([json!(task_ids).to_string()])?;
+    while let Some(r) = rows.next()? {
+        out.insert(r.get::<_, String>(0)?, r.get::<_, String>(1)?);
+    }
+    Ok(out)
+}
+/// The tab of `bot`'s chat a run shows in: for work another bot does for it, or its own
+/// background run (whose tab nobody opens), the tab that asked. As SQL, with the bot in `?1`.
+pub fn shown_sql(task: &str) -> String {
+    format!("COALESCE((WITH RECURSIVE up(id,depth) AS (SELECT {task},0 UNION SELECT d.parent_task,u.depth+1 FROM delegations d JOIN up u ON d.task_id=u.id WHERE d.parent_task IS NOT NULL AND u.depth<64) SELECT {0} FROM up u JOIN tasks t ON t.id=u.id WHERE t.bot_id=?1 AND {0} NOT LIKE '{1}%' ORDER BY u.depth LIMIT 1),'')", of("u.id"), crate::fleet::background::THREAD_PREFIX)
+}
+/// None means the ID has no tab row yet.
+pub fn owned_open(c: &Connection, bot: &str, thread: &str) -> rusqlite::Result<Option<bool>> {
+    c.query_row(
+        "SELECT bot_id=?2 AND NOT EXISTS(SELECT 1 FROM closed_bot_threads WHERE thread_id=?1) FROM bot_threads WHERE id=?1",
+        params![thread, bot],
+        |r| r.get(0),
+    )
+    .optional()
+}
+/// Accepts an open tab of this bot or a fresh draft ID.
+pub fn validate(c: &Connection, bot: &str, thread: &str) -> Result<(), ApiError> {
+    if thread.is_empty() {
+        return Ok(());
+    }
+    if thread.len() > 64
+        || !thread
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+    {
+        return Err(unknown("找不到这段对话"));
+    }
+    if !owned_open(c, bot, thread)?.unwrap_or(true) {
+        return Err(unknown("找不到这段对话"));
+    }
+    Ok(())
+}
+/// Records the run's validated tab, opening it on the first send.
+pub fn place(c: &Connection, bot: &str, thread: &str, task: &str) -> Result<(), ApiError> {
+    if thread.is_empty() {
+        return Ok(());
+    }
+    c.execute(
+        "INSERT OR IGNORE INTO bot_threads(id,bot_id) VALUES(?1,?2)",
+        params![thread, bot],
+    )?;
+    c.execute(
+        "INSERT INTO thread_tasks(task_id,thread_id) VALUES(?1,?2)",
+        params![task, thread],
+    )?;
+    Ok(())
+}
+/// The model a tab picked for itself. It counts only while the bot stays on the engine and vendor
+/// it was picked on; after a switch the tab follows the bot again.
+fn picked(
+    c: &Connection,
+    bot: &str,
+    thread: &str,
+    vendor: Option<&str>,
+) -> rusqlite::Result<Option<Value>> {
+    c.query_row(
+        "SELECT m.model,m.effort,m.speed FROM thread_models m JOIN bot_threads th ON th.id=m.thread_id JOIN bots b ON b.id=th.bot_id WHERE m.thread_id=?1 AND th.bot_id=?2 AND m.provider=b.provider AND m.vendor IS ?3",
+        params![thread, bot, vendor],
+        |r| {
+            Ok(json!({
+                "model": r.get::<_, Option<String>>(0)?,
+                "effort": r.get::<_, Option<String>>(1)?,
+                "speed": r.get::<_, Option<String>>(2)?,
+            }))
+        },
+    )
+    .optional()
+}
+/// The bot's model choice, or the one the run's tab picked.
+pub fn choice(a: &crate::App, c: &Connection, bot: &str, thread: &str) -> bot_config::ModelChoice {
+    let mut choice = bot_config::model_choice(c, bot);
+    if a.shared() {
+        return choice;
+    }
+    if let Ok(Some(tab)) = picked(c, bot, thread, choice.vendor.as_deref()) {
+        let text = |key: &str| tab[key].as_str().map(str::to_owned);
+        choice.model = text("model");
+        choice.effort = text("effort");
+        choice.speed = text("speed");
+    }
+    choice
+}
+/// Patch only the supplied settings against the latest choice. An empty object follows the bot;
+/// an explicit null model selects the CLI default, even if all three settings are null.
+pub async fn pick(
+    State(a): State<App>,
+    Path((bot, thread)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let fields = body.as_object().ok_or_else(|| bad("必须是对象"))?;
+    if fields
+        .keys()
+        .any(|k| !["model", "effort", "speed"].contains(&k.as_str()))
+    {
+        return Err(bad("每段对话只能单独选模型、思考强度和速度"));
+    }
+    let text = |key: &str| -> Result<Option<String>, ApiError> {
+        match &fields.get(key).unwrap_or(&Value::Null) {
+            Value::Null => Ok(None),
+            Value::String(v) if bot_config::valid_choice(v) => Ok(Some(v.clone())),
+            _ => Err(bad("模型设置无效")),
+        }
+    };
+    let (model, effort, speed) = (text("model")?, text("effort")?, text("speed")?);
+    let (provider, vendor, computer) = {
+        let c = a.read_db();
+        if thread.is_empty() {
+            return Err(unknown("找不到这段对话"));
+        }
+        validate(&c, &bot, &thread)?;
+        let found = super::bot(&a, &c, &bot)?;
+        if a.hooks.policy().company_model_applies(&a, &found) {
+            return Err(unknown("找不到这个接口"));
+        }
+        if found.get("members").is_some() {
+            return Err(bad("协作按每个成员自己的模型运行"));
+        }
+        (
+            found["provider"].as_str().unwrap_or_default().to_owned(),
+            bot_config::model_choice(&c, &bot).vendor,
+            found["computer"].clone(),
+        )
+    };
+    // Older clients send desktop-hosted team Bot changes through this tab endpoint.
+    if a.shared() {
+        if !fields.is_empty() {
+            let _ = bot_config::patch(State(a), Path(bot), Json(body)).await?;
+        }
+        return Ok(Json(json!({"id":thread,"model":null})));
+    }
+    let wanted = bot_config::ModelChoice {
+        model: model.clone(),
+        vendor: vendor.clone(),
+        ..Default::default()
+    };
+    crate::providers::validate_for(&a, &bot, &provider, &wanted)
+        .await
+        .map_err(bad)?;
+    let c = a.db.lock().unwrap();
+    validate(&c, &bot, &thread)?;
+    let found = super::bot(&a, &c, &bot)?;
+    if a.hooks.policy().company_model_applies(&a, &found) {
+        return Err(unknown("找不到这个接口"));
+    }
+    let current = choice(&a, &c, &bot, &thread);
+    if found["computer"] != computer {
+        return Err(conflict("检查时 Bot 的模型设置变了，请重新选择模型"));
+    }
+    if found["provider"] != provider || current.vendor != vendor {
+        return Err(conflict("Bot 的引擎变了，请重新选择"));
+    }
+    // Read after validation's await: independent rapid picks must merge with the last commit,
+    // not the UI snapshot or the choice seen before another request finished.
+    let model = if fields.contains_key("model") {
+        model
+    } else {
+        current.model
+    };
+    let effort = if fields.contains_key("effort") {
+        effort
+    } else {
+        current.effort
+    };
+    let speed = if fields.contains_key("speed") {
+        speed
+    } else {
+        current.speed
+    };
+    let tx = c.unchecked_transaction()?;
+    tx.execute(
+        "INSERT OR IGNORE INTO bot_threads(id,bot_id) VALUES(?1,?2)",
+        params![thread, bot],
+    )?;
+    if fields.is_empty() {
+        tx.execute("DELETE FROM thread_models WHERE thread_id=?1", [&thread])?;
+    } else {
+        tx.execute(
+            "INSERT OR REPLACE INTO thread_models VALUES(?1,?2,?3,?4,?5,?6)",
+            params![thread, provider, vendor, model, effort, speed],
+        )?;
+    }
+    tx.commit()?;
+    crate::sync_hub::bump_chat_for_thread(&a, &bot, &thread);
+    Ok(Json(
+        json!({"id":thread,"computer":computer,"model":picked(&c, &bot, &thread, vendor.as_deref())?}),
+    ))
+}
+fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Default, Deserialize)]
+pub struct ThreadMetaPatch {
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub title: Option<Option<String>>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+}
+
+/// Display width of a character for compact conversation titles (wide/CJK = 2, ASCII = 1).
+fn title_char_width(ch: char) -> usize {
+    if ch.is_ascii() {
+        1
+    } else {
+        2
+    }
+}
+
+fn title_display_width(text: &str) -> usize {
+    text.chars().map(title_char_width).sum()
+}
+
+/// Strip markdown inline links `[label](url)` -> `label` without dropping plain brackets.
+fn unwrap_markdown_links(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(mid) = after_open.find("](") {
+            let label = &after_open[..mid];
+            let after_mid = &after_open[mid + 2..];
+            if let Some(close) = after_mid.find(')') {
+                let url = &after_mid[..close];
+                if !label.is_empty() && !url.contains(char::is_whitespace) {
+                    out.push_str(label);
+                    rest = &after_mid[close + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push('[');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Strip leading markdown block syntax (headings, blockquotes, bullet/numbered lists).
+fn strip_leading_markdown(mut line: &str) -> &str {
+    loop {
+        let before = line;
+        line = line.trim_start();
+        if let Some(rest) = line.strip_prefix('#') {
+            let hashes = rest.trim_start_matches('#');
+            if hashes.starts_with(char::is_whitespace) {
+                line = hashes.trim_start();
+                continue;
+            }
+        }
+        if let Some(rest) = line.strip_prefix('>') {
+            line = rest.trim_start();
+            continue;
+        }
+        for bullet in ["- ", "* ", "+ ", "• "] {
+            if let Some(rest) = line.strip_prefix(bullet) {
+                line = rest.trim_start();
+                break;
+            }
+        }
+        if line != before {
+            continue;
+        }
+        // Numbered list prefix like "1. " or "12) "
+        let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && digits <= 3 {
+            let tail = &line[digits..];
+            if let Some(rest) = tail.strip_prefix(". ").or_else(|| tail.strip_prefix(") ")) {
+                line = rest.trim_start();
+                continue;
+            }
+        }
+        break;
+    }
+    line
+}
+
+/// Extract a clean, concise single-clause title source from raw prompt text.
+fn clean_title_source(raw: &str) -> String {
+    let mut in_fence = false;
+    let mut outside_line = None;
+    let mut fallback_line = None;
+    for raw_line in raw.lines() {
+        let cleaned: String = raw_line
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect();
+        let trimmed = cleaned.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if trimmed.is_empty()
+            || trimmed
+                .chars()
+                .all(|c| matches!(c, '-' | '_' | '*' | '=' | ' '))
+        {
+            continue;
+        }
+        if !in_fence && outside_line.is_none() {
+            outside_line = Some(trimmed.to_owned());
+            break;
+        }
+        if fallback_line.is_none() {
+            fallback_line = Some(trimmed.to_owned());
+        }
+    }
+    let first_line = outside_line.or(fallback_line).unwrap_or_default();
+    if first_line.is_empty() {
+        return String::new();
+    }
+    let stripped = strip_leading_markdown(&first_line);
+    let unlinked = unwrap_markdown_links(stripped);
+    let no_md: String = unlinked
+        .replace("**", "")
+        .replace("__", "")
+        .replace("~~", "")
+        .replace('`', "");
+    let collapsed = no_md.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Stop at the first sentence terminator once a meaningful clause (>= 8 display units) is present.
+    let mut width = 0usize;
+    let mut sentence_end = None;
+    let mut iter = collapsed.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        let is_cjk_stop = matches!(ch, '。' | '！' | '？' | '；');
+        let is_ascii_stop = matches!(ch, '.' | '!' | '?' | ';')
+            && iter.peek().is_none_or(|(_, next)| next.is_whitespace());
+        if (is_cjk_stop || is_ascii_stop) && width >= 8 {
+            sentence_end = Some(idx);
+            break;
+        }
+        width += title_char_width(ch);
+    }
+    let clause = sentence_end.map_or(collapsed.as_str(), |end| &collapsed[..end]);
+    clause
+        .trim()
+        .trim_end_matches(|ch: char| {
+            matches!(
+                ch,
+                '？' | '?' | '！' | '!' | '。' | '.' | '，' | ',' | '、' | '；' | ';' | '：' | ':'
+            )
+        })
+        .trim()
+        .to_owned()
+}
+
+/// Clip `text` to at most `max_units` display columns (CJK = 2, ASCII = 1), preferring ASCII word
+/// boundaries and appending `…` only when truncated.
+pub(super) fn clip_title_width(text: &str, max_units: usize) -> String {
+    if title_display_width(text) <= max_units {
+        return text.to_owned();
+    }
+    // Reserve 2 units for the ellipsis `…` so the visible width stays within `max_units`.
+    let limit = max_units.saturating_sub(2);
+    let mut used = 0usize;
+    let mut cut_byte = 0usize;
+    let mut last_space_byte = None;
+    for (idx, ch) in text.char_indices() {
+        let w = title_char_width(ch);
+        if used + w > limit {
+            break;
+        }
+        used += w;
+        cut_byte = idx + ch.len_utf8();
+        if ch == ' ' {
+            last_space_byte = Some(idx);
+        }
+    }
+    // If cutting in the middle of an ASCII word, backtrack to the nearest space when close enough.
+    if let Some(next_ch) = text[cut_byte..].chars().next() {
+        if next_ch.is_ascii_alphanumeric() {
+            if let Some(space_idx) = last_space_byte {
+                if cut_byte.saturating_sub(space_idx) <= 8
+                    && title_display_width(&text[..space_idx]) >= 6
+                {
+                    cut_byte = space_idx;
+                }
+            }
+        }
+    }
+    let clipped = text[..cut_byte]
+        .trim_end()
+        .trim_end_matches(|ch: char| {
+            matches!(
+                ch,
+                '，' | ',' | '、' | '；' | ';' | '：' | ':' | '-' | '/' | '(' | '（' | '【'
+            )
+        })
+        .trim_end();
+    if clipped.is_empty() {
+        return text.chars().take(max_units / 2).collect();
+    }
+    format!("{clipped}…")
+}
+
+/// Maximum display width for auto-generated conversation titles (20 units ≈ 10 CJK or 20 ASCII).
+pub(super) const AUTO_TITLE_MAX_UNITS: usize = 20;
+
+pub(super) fn auto_title(first: Option<String>) -> String {
+    let clean = clean_title_source(first.as_deref().unwrap_or_default());
+    if clean.is_empty() {
+        return String::new();
+    }
+    clip_title_width(&clean, AUTO_TITLE_MAX_UNITS)
+}
+
+// Read turns in chronological order once. Only inspect a message while its tab
+// still needs a title, and stop as soon as all requested tabs have one.
+fn fill_auto_titles(
+    c: &Connection,
+    bot: &str,
+    mut pending: HashMap<&str, &mut String>,
+) -> rusqlite::Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    // Count unthreaded turns too: a new tab may follow a very long main conversation.
+    let mut turns = c.prepare_cached(
+        "SELECT x.thread_id, t.id FROM tasks t LEFT JOIN thread_tasks x ON x.task_id=t.id
+         WHERE t.bot_id=?1 AND t.status<>'usage' ORDER BY t.created_at, t.rowid",
+    )?;
+    let mut message = c.prepare_cached(&format!(
+        "SELECT {},(SELECT title FROM turn_titles WHERE task_id=t.id AND title<>'')
+         FROM tasks t LEFT JOIN bot_messages bm ON bm.task_id=t.id
+         WHERE t.id=?1
+           AND (bm.task_id IS NULL OR (bm.origin NOT IN ('notice', 'compact') AND json_extract(bm.payload, '$.hidden') IS NULL))
+           AND NOT (t.status = 'queued' AND COALESCE(json_extract(bm.payload, '$.queue'), 0) = 1)
+           AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)",
+        execution::DISPLAY_PROMPT
+    ))?;
+    let mut title = |id: &str| -> rusqlite::Result<Option<String>> {
+        Ok(message
+            .query_row([id], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?)))
+            .optional()?
+            .map(|(prompt, written)| written.unwrap_or_else(|| auto_title(Some(prompt)))))
+    };
+    let mut rows = turns.query([bot])?;
+    let mut scanned = 0;
+    while let Some(row) = rows.next()? {
+        let thread = row.get_ref(0)?.as_str_or_null()?.unwrap_or_default();
+        if let Some(slot) = pending.get_mut(thread) {
+            if let Some(found) = title(row.get_ref(1)?.as_str()?)? {
+                **slot = found;
+                pending.remove(thread);
+            }
+        }
+        scanned += 1;
+        if scanned == PAGE && !pending.is_empty() {
+            // Seek only small remaining tabs. Sorting a long tab by time would
+            // cost more than continuing the already ordered Bot cursor.
+            let mut large = c.prepare_cached(
+                "SELECT 1 FROM thread_tasks WHERE thread_id=?1 LIMIT 1 OFFSET ?2",
+            )?;
+            let mut by_tab = c.prepare_cached(
+                "SELECT t.id FROM thread_tasks x INDEXED BY thread_tasks_thread
+                 CROSS JOIN tasks t ON t.id=x.task_id
+                 WHERE x.thread_id=?1 AND t.bot_id=?2 AND t.status<>'usage'
+                 ORDER BY t.created_at, t.rowid",
+            )?;
+            for (thread, slot) in std::mem::take(&mut pending) {
+                if large.exists(params![thread, PAGE])? {
+                    pending.insert(thread, slot);
+                    continue;
+                }
+                let mut turns = by_tab.query([thread, bot])?;
+                while let Some(turn) = turns.next()? {
+                    if let Some(found) = title(turn.get_ref(0)?.as_str()?)? {
+                        *slot = found;
+                        break;
+                    }
+                }
+            }
+        }
+        if pending.is_empty() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn automatic_title(c: &Connection, bot: &str, thread: &str) -> rusqlite::Result<String> {
+    let mut title = String::new();
+    fill_auto_titles(c, bot, HashMap::from([(thread, &mut title)]))?;
+    Ok(title)
+}
+
+pub(super) fn stored_title(c: &Connection, thread: &str) -> rusqlite::Result<Option<String>> {
+    if thread.is_empty() {
+        return Ok(None);
+    }
+    let custom: Option<Option<String>> = c
+        .query_row(
+            "SELECT title FROM thread_meta WHERE thread_id=?1",
+            [thread],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(custom.flatten().filter(|t| !t.trim().is_empty()))
+}
+
+pub(super) fn effective_title(
+    c: &Connection,
+    bot: &str,
+    thread: &str,
+) -> rusqlite::Result<(String, bool)> {
+    if thread.is_empty() {
+        return Ok((String::new(), false));
+    }
+    match stored_title(c, thread)? {
+        Some(t) => Ok((t, true)),
+        None => Ok((automatic_title(c, bot, thread)?, false)),
+    }
+}
+
+const THREAD_TITLE_MAX_CHARS: usize = 60;
+const FORK_TITLE_SUFFIX: &str = " (分支)";
+
+/// A tab title from text the owner did not type as one, such as a routine's name: without
+/// control characters and cut to what `set_meta` takes.
+pub(crate) fn title_from(text: &str) -> String {
+    let title: String = text
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(THREAD_TITLE_MAX_CHARS)
+        .collect();
+    title.trim().to_owned()
+}
+
+fn validate_custom_title(raw: &str) -> Result<Option<String>, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else if trimmed.chars().count() > THREAD_TITLE_MAX_CHARS {
+        Err(bad("对话标题最多 60 个字"))
+    } else if trimmed.chars().any(char::is_control) {
+        Err(bad("输入无效"))
+    } else if crate::chat_secrets::contains(trimmed.as_bytes()) {
+        Err(bad(crate::chat_secrets::REJECTED))
+    } else {
+        Ok(Some(trimmed.to_owned()))
+    }
+}
+
+pub async fn set_meta(
+    State(a): State<App>,
+    Path((bot, thread)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<ThreadMetaPatch>,
+) -> ApiResult {
+    if thread.is_empty()
+        || !a
+            .hooks
+            .policy()
+            .central_can_see_thread(&a, &headers, &thread)
+    {
+        return Err(unknown("找不到这段对话"));
+    }
+    if a.shared()
+        && (thread == crate::hooks::CENTRAL_ORIGINAL_MAIN
+            || a.hooks.policy().central_named_main(&thread))
+    {
+        return Err(bad("这一项不能改名或删除"));
+    }
+    let user = a.hooks.policy().author(&a, &headers).map(|(user, _)| user);
+    a.hooks.policy().central_watch_only(
+        &a,
+        (user.as_deref(), a.hooks.policy().admin(&headers)),
+        &bot,
+        &thread,
+    )?;
+    let next_title = match body.title {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(raw)) => Some(validate_custom_title(&raw)?),
+    };
+    let (title, custom_title, pinned) = {
+        let c = a.db.lock().unwrap();
+        validate(&c, &bot, &thread)?;
+        super::require_live_bot(&a, &c, &bot)?;
+        let (cur_title, cur_pinned): (Option<String>, bool) = c
+            .query_row(
+                "SELECT title, pinned FROM thread_meta WHERE thread_id=?1",
+                [&thread],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)? != 0)),
+            )
+            .optional()?
+            .unwrap_or((None, false));
+        let final_title = match next_title {
+            None => cur_title,
+            Some(title) => title,
+        };
+        let final_pinned = body.pinned.unwrap_or(cur_pinned);
+        let tx = c.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO bot_threads(id,bot_id) VALUES(?1,?2)",
+            params![thread, bot],
+        )?;
+        tx.execute(
+            "INSERT INTO thread_meta(thread_id, title, pinned) VALUES(?1, ?2, ?3)
+             ON CONFLICT(thread_id) DO UPDATE SET title=excluded.title, pinned=excluded.pinned",
+            params![thread, final_title, i64::from(final_pinned)],
+        )?;
+        tx.commit()?;
+        let (effective, is_custom) = match final_title.filter(|t| !t.trim().is_empty()) {
+            Some(t) => (t, true),
+            None => (automatic_title(&c, &bot, &thread)?, false),
+        };
+        (effective, is_custom, final_pinned)
+    };
+    crate::sync_hub::bump_chat_for_thread(&a, &bot, &thread);
+    Ok(Json(json!({
+        "id": thread,
+        "title": title,
+        "custom_title": custom_title,
+        "pinned": pinned,
+    })))
+}
+
+pub(super) fn pending_approvals_by_thread(
+    a: &crate::App,
+    c: &Connection,
+    bot: &str,
+    main: &str,
+    reader: Option<approvals::TeamReader<'_>>,
+) -> rusqlite::Result<std::collections::HashMap<String, u64>> {
+    let sql = format!(
+        "{}
+         SELECT {},
+                m.author,
+                ca.connector,
+                COALESCE(json_extract(ca.request, '$.path'), ''),
+                json_type(ca.request, '$.body.production') IS 'true'
+         FROM connector_actions ca
+         JOIN owners o ON o.action_id=ca.id
+         LEFT JOIN bot_messages m ON m.task_id=ca.task_id
+         WHERE o.bot_id=?1 AND ca.expires_at>?2
+           AND NOT EXISTS(
+               SELECT 1 FROM events e WHERE e.task_id=ca.task_id
+                 AND e.kind='connector_action_started' AND json_extract(e.data,'$.automatic')=1
+                 AND json_extract(e.data,'$.action_id')=ca.id
+           )",
+        approvals::pending_owners(),
+        shown_sql("ca.task_id")
+    );
+    let mut stmt = c.prepare_cached(&sql)?;
+    let rows = stmt.query_map(params![bot, crate::time_util::now()], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, bool>(4)?,
+        ))
+    })?;
+    let shared = a.shared();
+    let mut map = std::collections::HashMap::new();
+    for row in rows {
+        let (thread, author, connector, path, production) = row?;
+        if shared && a.hooks.policy().central_archived_main(&thread, main) {
+            continue;
+        }
+        if let Some(reader) = reader.filter(|_| shared) {
+            let prod = connector == crate::bot_tools::deployment::CONNECTOR && production;
+            if !reader.can_act_on_pending(&connector, &path, prod, author.as_deref()) {
+                continue;
+            }
+        }
+        *map.entry(thread).or_insert(0) += 1;
+    }
+    Ok(map)
+}
+
+/// The open tabs, named by custom title or how each began, with pinning, pending approvals,
+/// and the model each picked for itself.
+pub(super) fn list_with_main_pending(
+    a: &crate::App,
+    c: &Connection,
+    bot: &str,
+    main: &str,
+    reader: Option<approvals::TeamReader<'_>>,
+    private: bool,
+    shared_widget: bool,
+) -> rusqlite::Result<(Vec<Value>, u64)> {
+    let pending = pending_approvals_by_thread(a, c, bot, main, reader)?;
+    let main_pending = pending.get(main).copied().unwrap_or(0);
+    let shared = a.shared();
+    let exclude_private = shared && shared_widget;
+    // Use the same allowed private tabs as the rest of the workbench. Never
+    // compute titles or look up owners of another member's private conversations.
+    let visible = if let Some(member) = reader.filter(|r| shared && !r.admin) {
+        let mut ids = if private {
+            a.hooks.policy().central_private_tabs(c, bot, member.user)?
+        } else {
+            Vec::new()
+        };
+        if !main.is_empty() {
+            ids.push(main.to_owned());
+        }
+        if ids.is_empty() {
+            return Ok((Vec::new(), main_pending));
+        }
+        Some(json!(ids).to_string())
+    } else {
+        None
+    };
+    let tab_models = !shared && !a.hooks.policy().company_models(a);
+    let show_owner = shared && visible.is_none() && !exclude_private;
+    let mut tabs = c
+        .prepare_cached(
+            "SELECT th.id, tm.title, COALESCE(tm.pinned,0),
+                    CASE WHEN ?2 THEN (
+                        SELECT m.author_name FROM thread_tasks x INDEXED BY thread_tasks_thread
+                        CROSS JOIN bot_messages m ON m.task_id=x.task_id
+                        WHERE x.thread_id=th.id AND m.author_name IS NOT NULL
+                        ORDER BY m.rowid LIMIT 1
+                    ) END,
+                    md.thread_id IS NOT NULL, md.model, md.effort, md.speed,
+                    CASE WHEN tm.title IS NULL THEN NOT EXISTS(
+                        SELECT 1 FROM thread_tasks WHERE thread_id=th.id
+                    ) END AS empty_tab
+             FROM bot_threads th
+             LEFT JOIN thread_meta tm ON tm.thread_id=th.id
+             LEFT JOIN thread_models md ON ?3 AND md.thread_id=th.id
+               AND md.provider=(SELECT provider FROM bots WHERE id=?1)
+               AND md.vendor IS (SELECT vendor FROM bot_metadata WHERE bot_id=?1)
+             WHERE th.bot_id=?1 AND (?4 IS NULL OR th.id IN (SELECT value FROM json_each(?4)))
+               AND (?5 = 0 OR th.id NOT LIKE 'u-%')
+               AND NOT EXISTS(SELECT 1 FROM closed_bot_threads WHERE thread_id=th.id)
+             ORDER BY COALESCE(tm.pinned,0) DESC, th.created_at, th.rowid",
+        )?
+        .query_map(
+            params![bot, show_owner, tab_models, visible, exclude_private],
+            |r| {
+                let id: String = r.get(0)?;
+                let custom: Option<String> = r.get(1)?;
+                let title = custom.filter(|t| !t.trim().is_empty());
+                let custom_title = title.is_some();
+                // A new empty tab must not keep the history scan running to the very end.
+                let title = if !custom_title && r.get::<_, Option<bool>>("empty_tab")? == Some(true)
+                {
+                    Some(String::new())
+                } else {
+                    title
+                };
+                let pending_approvals = pending.get(&id).copied().unwrap_or(0);
+                let mut tab = json!({
+                    "id": id,
+                    "title": title,
+                    "custom_title": custom_title,
+                    "pinned": r.get::<_, bool>(2)?,
+                    "pending_approvals": pending_approvals,
+                });
+                if show_owner {
+                    tab["owner"] = r.get::<_, Option<String>>(3)?.into();
+                } else if r.get::<_, bool>(4)? {
+                    tab["model"] = json!({
+                        "model": r.get::<_, Option<String>>(5)?,
+                        "effort": r.get::<_, Option<String>>(6)?,
+                        "speed": r.get::<_, Option<String>>(7)?,
+                    });
+                }
+                Ok(tab)
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut titles = vec![String::new(); tabs.len()];
+    let wanted = tabs
+        .iter()
+        .zip(&mut titles)
+        .filter(|(tab, _)| tab["title"].is_null())
+        .filter_map(|(tab, slot)| Some((tab["id"].as_str()?, slot)))
+        .collect();
+    fill_auto_titles(c, bot, wanted)?;
+    for (tab, title) in tabs.iter_mut().zip(titles) {
+        if tab["title"].is_null() {
+            tab["title"] = title.into();
+        }
+    }
+    Ok((tabs, main_pending))
+}
+
+#[cfg(test)]
+pub(super) fn list(a: &crate::App, c: &Connection, bot: &str) -> rusqlite::Result<Vec<Value>> {
+    let main = a.hooks.policy().central_main_thread(a, bot)?;
+    Ok(list_with_main_pending(a, c, bot, &main, None, false, false)?.0)
+}
+
+fn safe_thread_tab(thread: &str) -> bool {
+    !thread.is_empty()
+        && thread.len() <= 64
+        && !thread.contains("..")
+        && !thread.contains('/')
+        && !thread.contains('\\')
+        && thread
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn is_real_dir(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_dir() && !crate::attachments::workspace_files::is_link(&meta))
+}
+
+fn remove_thread_home_dir(a: &App, thread: &str) {
+    if !safe_thread_tab(thread) {
+        return;
+    }
+    let Some(dir) = a.hooks.execution().tab_home(a, thread) else {
+        return;
+    };
+    if dir.parent() != Some(&*a.profile.home) {
+        return;
+    }
+    if is_real_dir(&dir) {
+        if let Err(error) = std::fs::remove_dir_all(&dir) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "could not remove closed thread directory {}: {error}",
+                    dir.display()
+                );
+            }
+        }
+    }
+}
+
+/// Closes a tab: its turns leave the chat the way a deleted message does, and stay with the bot.
+pub async fn close(
+    State(a): State<App>,
+    Path((bot, thread)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
+) -> ApiResult {
+    let own = a.hooks.policy().central_own(&a, &headers);
+    if !a
+        .hooks
+        .policy()
+        .central_can_see_thread(&a, &headers, &thread)
+    {
+        return Err(unknown("找不到这段对话"));
+    }
+    if a.shared() && a.hooks.policy().central_named_main(&thread) {
+        return Err(bad("团队主对话和归档不能关闭"));
+    }
+    let c = a.db.lock().unwrap();
+    if owned_open(&c, &bot, &thread)? != Some(true) {
+        return Err(unknown("找不到这段对话"));
+    }
+    // The default private conversation stays open. Extra conversations belong to their author.
+    if crate::memory::is_private_team_thread(&a, &thread)
+        && own.as_deref().is_none_or(|own| own == thread)
+    {
+        return Err(bad("员工自己的对话不能关掉"));
+    }
+    let mut busy: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM thread_tasks x JOIN tasks t ON t.id=x.task_id WHERE x.thread_id=?1 AND t.bot_id=?2 AND (t.status IN ('queued','running') OR EXISTS(SELECT 1 FROM connector_actions a WHERE a.task_id=t.id AND a.status='approved')))",
+        params![thread, bot],
+        |r| r.get(0),
+    )?;
+    // Work another bot is still doing for this tab would come back to it.
+    let tasks: Vec<String> = c
+        .prepare("SELECT x.task_id FROM thread_tasks x JOIN tasks t ON t.id=x.task_id WHERE x.thread_id=?1 AND t.bot_id=?2")?
+        .query_map(params![thread, bot], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for task in &tasks {
+        busy |= crate::fleet::active_descendants(&c, task)? > 0;
+    }
+    // Nor may it close on a background run whose result is still on its way back, also while only
+    // work the run handed out is left.
+    busy |= crate::fleet::background::unfinished(&c, &bot, &thread)?;
+    if busy {
+        return Err(conflict("请等这段对话的回复结束"));
+    }
+    let tx = c.unchecked_transaction()?;
+    // A card still waiting there has nowhere left to be answered.
+    for task in &tasks {
+        crate::approvals::cancel_task(&tx, task)?;
+        crate::search::delete_task(&tx, task)?;
+    }
+    super::unretry(&tx, &tasks)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO forgotten_turns(task_id,bot_id) SELECT x.task_id,t.bot_id FROM thread_tasks x JOIN tasks t ON t.id=x.task_id WHERE x.thread_id=?1 AND t.bot_id=?2",
+        params![thread, bot],
+    )?;
+    tx.execute(
+        "DELETE FROM message_reactions WHERE entry_id IN (SELECT id FROM bot_chat_entries WHERE bot_id=?2 AND task_id IN (SELECT task_id FROM thread_tasks WHERE thread_id=?1))",
+        params![thread, bot],
+    )?;
+    tx.execute(
+        "DELETE FROM message_bookmarks WHERE bot_id=?2 AND (thread_id=?1 OR entry_id IN (SELECT id FROM bot_chat_entries WHERE bot_id=?2 AND task_id IN (SELECT task_id FROM thread_tasks WHERE thread_id=?1)))",
+        params![thread, bot],
+    )?;
+    tx.execute(
+        "DELETE FROM bot_chat_entries WHERE bot_id=?2 AND task_id IN (SELECT task_id FROM thread_tasks WHERE thread_id=?1)",
+        params![thread, bot],
+    )?;
+    tx.execute(
+        "INSERT INTO closed_bot_threads(thread_id) VALUES(?1)",
+        [&thread],
+    )?;
+    crate::bot_pulls::purge_thread(&tx, &bot, &thread)?;
+    // A tab without a home of its own shares the Bot's folder; its clones are not the tab's.
+    let tab_home = a.hooks.execution().tab_home(&a, &thread);
+    if let Some(dir) = tab_home.filter(|_| safe_thread_tab(&thread)) {
+        let work_dir = dir.join(crate::attachments::WORK);
+        let valid_canon_work = if is_real_dir(&dir) && is_real_dir(&work_dir) {
+            a.profile
+                .home
+                .canonicalize()
+                .ok()
+                .zip(work_dir.canonicalize().ok())
+                .and_then(|(canon_home, cw)| {
+                    cw.starts_with(canon_home.join(dir.file_name()?))
+                        .then_some(cw)
+                })
+        } else {
+            None
+        };
+        if let Some(cw) = valid_canon_work {
+            if crate::schema::table_exists(&tx, "github_clones")? {
+                let paths: Vec<String> = tx
+                    .prepare("SELECT path FROM github_clones WHERE bot_id=?1")?
+                    .query_map([&bot], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                for path in paths {
+                    let candidate = std::path::Path::new(&path);
+                    if candidate.starts_with(&work_dir) || candidate.starts_with(&cw) {
+                        tx.execute(
+                            "DELETE FROM github_clones WHERE bot_id=?1 AND path=?2",
+                            params![bot, path],
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    tx.commit()?;
+    drop(c);
+    crate::sync_hub::bump_chat_for_thread(&a, &bot, &thread);
+    a.sync.bump_bots();
+    a.sync.bump_waiting();
+    remove_thread_home_dir(&a, &thread);
+    Ok(Json(json!({ "closed": thread })))
+}
+
+const HANDOFF_MAX_TURNS: usize = 24;
+const HANDOFF_MAX_BYTES: usize = 24 * 1024;
+const SUMMARY_PROMPT_MAX: usize = 2_000;
+const SUMMARY_REPLY_MAX: usize = 4_000;
+const SUMMARY_PRIOR_MAX: usize = 8_192;
+const SUMMARY_PRIOR_MIN: usize = 512;
+
+struct SummaryTurn {
+    id: String,
+    prompt: String,
+    provider: Option<String>,
+    kind: execution::SummaryKind,
+    follow_up: bool,
+}
+
+enum SummaryScope<'a> {
+    Compaction {
+        task_id: &'a str,
+        bot_provider: &'a str,
+    },
+    Fork {
+        created_at: &'a str,
+        rowid: i64,
+    },
+}
+
+// Both scopes yield newest first. A completed compaction or prior fork seed replaces all earlier
+// turns. A summary made before a turn it covers was deleted is left out, and the turns before it
+// go in instead.
+fn load_summary_turns(
+    c: &Connection,
+    bot: &str,
+    source_thread: &str,
+    scope: &SummaryScope<'_>,
+) -> rusqlite::Result<Vec<SummaryTurn>> {
+    let thread_sql = of("t.id");
+    let display_sql = execution::DISPLAY_PROMPT;
+    let follow_up_sql = execution::active_follow_up_sql("bm");
+    let settled_sql = execution::settled_empty_sql("t", "bm");
+    let (provider_col, joins, scope_where) = match scope {
+        SummaryScope::Compaction { .. } => (
+            "COALESCE(tc.provider, ?3)",
+            "JOIN tasks k ON k.id = ?5
+             LEFT JOIN task_context tc ON tc.task_id = t.id
+             LEFT JOIN bot_messages bm ON bm.task_id = t.id",
+            "(t.created_at < k.created_at OR (t.created_at = k.created_at AND t.rowid < k.rowid))
+             AND (bm.task_id IS NULL OR (bm.origin <> 'notice' AND json_extract(bm.payload, '$.hidden') IS NULL))",
+        ),
+        SummaryScope::Fork { .. } => (
+            "NULL",
+            "INNER JOIN bot_messages bm ON bm.task_id = t.id",
+            "(t.created_at < ?3 OR (t.created_at = ?3 AND t.rowid <= ?4))
+             AND bm.origin <> 'notice'
+             AND json_extract(bm.payload, '$.hidden') IS NULL
+             AND NOT (t.status = 'queued' AND COALESCE(json_extract(bm.payload, '$.queue'), 0) = 1)",
+        ),
+    };
+    let mut stmt = c.prepare(&format!(
+        "SELECT t.id, {display_sql}, {provider_col}, COALESCE(bm.origin, ''), t.status, {follow_up_sql}
+         FROM tasks t
+         {joins}
+         WHERE t.bot_id = ?1
+           AND t.status <> 'usage'
+           AND {thread_sql} = ?2
+           AND {scope_where}
+           AND {settled_sql}
+           AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)
+         ORDER BY t.created_at DESC, t.rowid DESC
+         LIMIT ?{}",
+        match scope {
+            SummaryScope::Compaction { .. } => 4,
+            SummaryScope::Fork { .. } => 5,
+        }
+    ))?;
+    let mut rows = match *scope {
+        SummaryScope::Compaction {
+            task_id,
+            bot_provider,
+        } => stmt.query(params![
+            bot,
+            source_thread,
+            bot_provider,
+            HANDOFF_MAX_TURNS as i64,
+            task_id,
+        ])?,
+        SummaryScope::Fork { created_at, rowid } => stmt.query(params![
+            bot,
+            source_thread,
+            created_at,
+            rowid,
+            HANDOFF_MAX_TURNS as i64,
+        ])?,
+    };
+    let mut turns = Vec::new();
+    while let Some(row) = rows.next()? {
+        let origin = row.get::<_, String>(3)?;
+        let status = row.get::<_, String>(4)?;
+        let Some(kind) = execution::classify_summary_kind(&origin, &status) else {
+            continue;
+        };
+        let id: String = row.get(0)?;
+        if kind != execution::SummaryKind::Normal && execution::derived_gone(c, &id)? {
+            continue;
+        }
+        turns.push(SummaryTurn {
+            id,
+            prompt: row.get(1)?,
+            provider: row.get(2)?,
+            kind,
+            follow_up: row.get(5)?,
+        });
+        if kind != execution::SummaryKind::Normal {
+            break;
+        }
+    }
+    Ok(turns)
+}
+
+fn format_summary_prompt(
+    c: &Connection,
+    task_id: &str,
+    raw_prompt: &str,
+    max_bytes: usize,
+) -> rusqlite::Result<String> {
+    let prompt = execution::scrub_trimmed(raw_prompt);
+    let mut stmt = c.prepare_cached(
+        "SELECT a.filename FROM task_attachments ta
+         JOIN attachments a ON a.id = ta.attachment_id
+         WHERE ta.task_id = ?1 ORDER BY ta.position ASC LIMIT 10",
+    )?;
+    let attachments: Vec<String> = stmt
+        .query_map([task_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|name| super::clip(&execution::scrub_trimmed(&name), 120))
+        .filter(|name| !name.is_empty())
+        .collect();
+    let combined = match (prompt.is_empty(), attachments.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => format!("[附件：{}]", attachments.join("、")),
+        (false, true) => prompt,
+        (false, false) => format!("{prompt} [附件：{}]", attachments.join("、")),
+    };
+    Ok(crate::bridge_extras::compact_tool_output(
+        &combined, max_bytes,
+    ))
+}
+
+fn append_summary(
+    c: &Connection,
+    out: &mut String,
+    header: &str,
+    turns: &[SummaryTurn],
+    body_budget: usize,
+) -> rusqlite::Result<usize> {
+    let mut turn_lines = Vec::new();
+    let mut used = 0usize;
+    // Everything before an earlier summary is known only from it, so it takes its room first.
+    let (prior, recent) = match turns.split_last() {
+        Some((last, rest)) if last.kind != execution::SummaryKind::Normal => (Some(last), rest),
+        _ => (None, turns),
+    };
+    let mut prior_line = None;
+    for turn in prior.into_iter().chain(recent) {
+        let reply =
+            execution::summary_reply(c, &turn.id, turn.provider.as_deref())?.unwrap_or_default();
+        let clean_reply = execution::scrub_trimmed(&reply);
+        let remaining = body_budget.saturating_sub(used);
+        let entry = match turn.kind {
+            execution::SummaryKind::Compact | execution::SummaryKind::Handoff => {
+                let prefix = if turn.kind == execution::SummaryKind::Compact {
+                    "- 此前已压缩摘要："
+                } else {
+                    "- 此前分叉上下文："
+                };
+                if remaining < SUMMARY_PRIOR_MIN {
+                    break;
+                }
+                let prior_cap = SUMMARY_PRIOR_MAX.min(remaining.saturating_sub(prefix.len() + 1));
+                let s = crate::bridge_extras::compact_tool_output(&clean_reply, prior_cap);
+                if s.is_empty() {
+                    continue;
+                }
+                let line = format!("{prefix}{s}\n");
+                used += line.len();
+                prior_line = Some(line);
+                continue;
+            }
+            execution::SummaryKind::Normal => {
+                let p = format_summary_prompt(c, &turn.id, &turn.prompt, SUMMARY_PROMPT_MAX)?;
+                if turn.follow_up {
+                    if p.is_empty() {
+                        continue;
+                    }
+                    format!("- 用户（上一轮进行中的补充，已并入上一轮）：{p}\n")
+                } else {
+                    let r =
+                        crate::bridge_extras::compact_tool_output(&clean_reply, SUMMARY_REPLY_MAX);
+                    if r.is_empty() {
+                        format!("- 用户：{p}\n")
+                    } else {
+                        format!("- 用户：{p}\n  助手：{r}\n")
+                    }
+                }
+            }
+        };
+        if used + entry.len() > body_budget {
+            break;
+        }
+        used += entry.len();
+        turn_lines.push(entry);
+    }
+
+    turn_lines.extend(prior_line);
+    let count = turn_lines.len();
+    if count > 0 {
+        out.push_str(header);
+        for line in turn_lines.into_iter().rev() {
+            out.push_str(&line);
+        }
+    }
+    Ok(count)
+}
+
+fn summary_files(c: &Connection, turns: &[SummaryTurn]) -> rusqlite::Result<String> {
+    let mut changed_files = BTreeSet::new();
+    let mut fc_stmt = c.prepare(
+        "SELECT data FROM events WHERE task_id = ?1 AND kind = 'file_changes' ORDER BY id DESC LIMIT 1",
+    )?;
+    for turn in turns {
+        if let Some(data) = fc_stmt
+            .query_row([&turn.id], |r| r.get::<_, String>(0))
+            .optional()?
+        {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&data) {
+                let reverted: BTreeSet<&str> = parsed["reverted_files"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                for file in parsed["files"].as_array().into_iter().flatten() {
+                    if let Some(path) = file["path"].as_str() {
+                        if !reverted.contains(path) {
+                            changed_files.insert(path.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if changed_files.is_empty() {
+        return Ok(String::new());
+    }
+    let list: Vec<String> = changed_files
+        .iter()
+        .take(30)
+        .map(|p| format!("`{}`", super::clip(&scrub_path(p), 160)))
+        .collect();
+    Ok(format!("- 变更文件：{}\n", list.join(", ")))
+}
+
+fn seed_output_event(provider: &str, summary: &str) -> Value {
+    if provider == "codex" {
+        json!({
+            "type": "item.completed",
+            "item": {
+                "type": "agent_message",
+                "text": summary,
+            }
+        })
+    } else {
+        json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "result": summary,
+        })
+    }
+}
+
+/// Shared structured summary builder for both compaction fallback and thread fork seeds.
+fn build_thread_summary(
+    c: &Connection,
+    bot: &str,
+    source_thread: &str,
+    scope: SummaryScope<'_>,
+) -> rusqlite::Result<String> {
+    let is_compaction = matches!(scope, SummaryScope::Compaction { .. });
+    let (heading, section_header, files_header, reserve) = if is_compaction {
+        (
+            "## 对话上下文摘要\n",
+            "\n### 最近进展与结论\n",
+            "\n### 涉及文件与分支\n",
+            64,
+        )
+    } else {
+        (
+            "## 对话分叉上下文\n",
+            "\n### 分叉前对话记录\n",
+            "\n### 涉及文件\n",
+            "\n### 分叉前对话记录\n".len(),
+        )
+    };
+    let rows = load_summary_turns(c, bot, source_thread, &scope)?;
+    let changed_files = summary_files(c, &rows)?;
+    let mut out = String::from(heading);
+    let latest_prompt = is_compaction
+        .then(|| {
+            rows.iter()
+                .find(|t| {
+                    t.kind == execution::SummaryKind::Normal
+                        && !t.follow_up
+                        && !t.prompt.trim().is_empty()
+                })
+                .map(|t| execution::scrub_trimmed(&t.prompt))
+                .filter(|p| !p.is_empty())
+        })
+        .flatten();
+    if let Some(goal) = &latest_prompt {
+        out.push_str(&format!("\n### 当前目标\n{}\n", super::clip(goal, 800)));
+    }
+    let tracked_pr = if is_compaction {
+        crate::bot_pulls::latest_for_thread(c, bot, source_thread)?
+    } else {
+        None
+    };
+    let mut footer = String::new();
+    if !changed_files.is_empty() || tracked_pr.is_some() {
+        footer.push_str(files_header);
+        footer.push_str(&changed_files);
+        if let Some(pr) = tracked_pr {
+            let branch = pr
+                .head_branch
+                .as_deref()
+                .map(|b| format!("（分支：`{b}`）"))
+                .unwrap_or_default();
+            footer.push_str(&format!("- 关联 PR：{}#{}{}\n", pr.repo, pr.number, branch));
+        }
+    }
+    let body_budget = HANDOFF_MAX_BYTES.saturating_sub(out.len() + footer.len() + reserve);
+    let included_turns = append_summary(c, &mut out, section_header, &rows, body_budget)?;
+    if is_compaction && included_turns == 0 && latest_prompt.is_none() {
+        out.push_str("\n当前对话暂无历史消息。\n");
+    }
+    out.push_str(&footer);
+    Ok(out)
+}
+
+fn fresh_thread_id(private: bool, own: Option<&str>) -> Result<String, ApiError> {
+    if !private {
+        return Ok(Uuid::new_v4().to_string());
+    }
+    let prefix = own.ok_or_else(|| {
+        ApiError(
+            StatusCode::FORBIDDEN,
+            "当前团队 Bot 不支持私密新对话".into(),
+        )
+    })?;
+    let suffix = &Uuid::new_v4().simple().to_string()[..12];
+    Ok(format!("{prefix}-{suffix}"))
+}
+
+fn source_denied(compact: bool) -> ApiError {
+    let message = if compact {
+        "无权压缩这段对话"
+    } else {
+        "无权续接这段对话"
+    };
+    ApiError(StatusCode::FORBIDDEN, message.into())
+}
+
+/// Handoff and fork can read a visible conversation. Compaction also modifies its source.
+fn resolve_source_thread(
+    a: &App,
+    bot: &str,
+    headers: &axum::http::HeaderMap,
+    source: Option<&str>,
+    own: Option<&str>,
+    viewer: (Option<&str>, bool),
+    compact: bool,
+) -> Result<String, ApiError> {
+    let source = source.unwrap_or_default();
+    let policy = a.hooks.policy();
+    if !a.shared() {
+        return Ok(source.to_owned());
+    }
+    let (author, admin) = viewer;
+    let main = policy.central_headers(headers).main;
+    let candidate = match source {
+        crate::hooks::CENTRAL_SHARED_THREAD => main,
+        "" => own.unwrap_or(main),
+        crate::hooks::CENTRAL_ORIGINAL_MAIN if admin && !main.is_empty() => "",
+        other => other,
+    };
+    if !crate::bot_pulls::thread_visible_for_pulls(a, headers, bot, candidate)
+        || (compact
+            && !admin
+            && (own.is_none()
+                || author.is_none()
+                || author != policy.central_private_thread_owner(bot, candidate)))
+    {
+        return Err(source_denied(compact));
+    }
+    policy.central_watch_only(a, viewer, bot, candidate)?;
+    Ok(candidate.to_owned())
+}
+
+fn source_provider(
+    a: &App,
+    c: &Connection,
+    bot: &str,
+    source: &str,
+    shared: bool,
+    is_admin: bool,
+    compact: bool,
+) -> Result<String, ApiError> {
+    super::messages::check_accepting(a)?;
+    let policy = a.hooks.policy();
+    let bot_info = super::bot(a, c, bot)?;
+    let provider = bot_info["provider"].as_str().unwrap_or_default();
+    if provider == rooms::PROVIDER {
+        return Err(bad(if compact {
+            "协作暂不支持压缩上下文"
+        } else {
+            "协作只有一段对话"
+        }));
+    }
+    validate(c, bot, source)?;
+    if shared {
+        let main_thread = policy.central_main_thread(a, bot)?;
+        if policy.central_archived_main(source, &main_thread) && !is_admin {
+            return Err(source_denied(compact));
+        }
+    }
+    Ok(provider.to_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_thread(
+    c: &mut Connection,
+    bot: &str,
+    new_thread_id: &str,
+    source: &str,
+    provider: &str,
+    title: &str,
+    summary: &str,
+    author: Option<&(String, String)>,
+    forked_from: &str,
+    mark: i64,
+) -> rusqlite::Result<()> {
+    let tx = c.transaction()?;
+    tx.execute(
+        "INSERT INTO bot_threads(id, bot_id) VALUES(?1, ?2)",
+        params![new_thread_id, bot],
+    )?;
+    tx.execute(
+        "INSERT INTO thread_meta(thread_id, title, pinned) VALUES(?1, ?2, 0)
+         ON CONFLICT(thread_id) DO UPDATE SET title = excluded.title",
+        params![new_thread_id, title],
+    )?;
+    let completed = json!({"handoff": true, "fork": true, "forked_from_task": forked_from});
+    let task_id = Uuid::new_v4().to_string();
+    let message_id = Uuid::new_v4().to_string();
+    let request_id = format!("fork:{task_id}");
+    let mut payload = completed.clone();
+    payload["source_thread"] = source.into();
+    payload["display_content"] = title.into();
+    payload["mark"] = mark.into();
+    tx.execute(
+        "INSERT INTO tasks(id, bot_id, prompt, status, idempotency_key)
+         VALUES(?1, ?2, ?3, 'completed', ?4)",
+        params![task_id, bot, title, request_id],
+    )?;
+    tx.execute(
+        "INSERT INTO thread_tasks(task_id, thread_id) VALUES(?1, ?2)",
+        params![task_id, new_thread_id],
+    )?;
+    tx.execute(
+        "INSERT INTO bot_messages(id, bot_id, request_id, task_id, payload, continuation, continuation_reason, origin, author, author_name)
+         VALUES(?1, ?2, ?3, ?4, ?5, 'handoff', '从历史对话分叉', 'handoff', ?6, ?7)",
+        params![
+            message_id,
+            bot,
+            request_id,
+            task_id,
+            payload.to_string(),
+            author.map(|(u, _)| u.as_str()),
+            author.map(|(_, n)| n.as_str()),
+        ],
+    )?;
+    crate::event(
+        &tx,
+        &task_id,
+        "output",
+        seed_output_event(provider, summary),
+    )?;
+    crate::event(&tx, &task_id, "completed", completed)?;
+    tx.commit()
+}
+
+#[derive(Default, Deserialize)]
+pub struct CompactThreadRequest {
+    #[serde(default)]
+    pub source_thread: Option<String>,
+}
+
+struct ThreadOpContext {
+    shared: bool,
+    is_admin: bool,
+    author: Option<(String, String)>,
+    own: Option<String>,
+    source: String,
+}
+
+fn resolve_thread_op(
+    a: &App,
+    bot: &str,
+    headers: &axum::http::HeaderMap,
+    source: Option<&str>,
+    compact: bool,
+) -> Result<ThreadOpContext, ApiError> {
+    let policy = a.hooks.policy();
+    let shared = a.shared();
+    let is_admin = policy.admin(headers);
+    let author = policy.author(a, headers);
+    let own = policy.central_own(a, headers);
+    if !policy.central_bot_allowed(headers, bot) {
+        return Err(source_denied(compact));
+    }
+    let source = resolve_source_thread(
+        a,
+        bot,
+        headers,
+        source,
+        own.as_deref(),
+        (author.as_ref().map(|(u, _)| u.as_str()), is_admin),
+        compact,
+    )?;
+    Ok(ThreadOpContext {
+        shared,
+        is_admin,
+        author,
+        own,
+        source,
+    })
+}
+
+/// `POST /api/bots/{id}/threads/compact`: enqueue an in-place read-only summarization turn in the
+/// current thread (`origin = 'compact'`). While running, the model resumes the active session to
+/// summarize real context; once completed (or automatically fallen back to structured extraction
+/// on model failure), subsequent turns start a fresh session seeded only with this summary.
+pub async fn compact_thread(
+    State(a): State<App>,
+    Path(bot): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<CompactThreadRequest>,
+) -> ApiResult {
+    let ctx = resolve_thread_op(&a, &bot, &headers, req.source_thread.as_deref(), true)?;
+    let workbench_guest = a.hooks.policy().workbench_guest(&a, &headers);
+    let personal_node_author = a.hooks.policy().personal_node_author(&a, &headers);
+
+    let task_id = {
+        let mut c = a.db.lock().unwrap();
+        source_provider(&a, &c, &bot, &ctx.source, ctx.shared, ctx.is_admin, true)?;
+        let thread_sql = of("t.id");
+        let busy: bool = c.query_row(
+            &format!(
+                "SELECT EXISTS(
+                    SELECT 1 FROM tasks t
+                    WHERE t.bot_id = ?1
+                      AND {thread_sql} = ?2
+                      AND t.status IN ('queued', 'running')
+                      AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)
+                )"
+            ),
+            params![bot, ctx.source],
+            |r| r.get(0),
+        )?;
+        if busy {
+            return Err(conflict("当前对话正在执行中，请等这一轮结束后再压缩上下文"));
+        }
+
+        // Only the newest visible turn or completed compaction can decide whether there is
+        // anything left to summarize. Ignore unfinished compactions, including failed attempts.
+        let has_turns: bool = c
+            .query_row(
+                "SELECT bm.origin IS NOT 'compact'
+                 FROM tasks t
+                 LEFT JOIN thread_tasks tt ON tt.task_id=t.id
+                 LEFT JOIN forgotten_turns f ON f.task_id=t.id
+                 LEFT JOIN bot_messages bm ON bm.task_id=t.id
+                 WHERE t.bot_id=?1 AND t.status<>'usage' AND COALESCE(tt.thread_id,'')=?2
+                   AND f.task_id IS NULL
+                   AND CASE bm.origin
+                         WHEN 'compact' THEN t.status='completed'
+                         WHEN 'notice' THEN 0
+                         ELSE json_extract(bm.payload,'$.hidden') IS NULL
+                       END
+                 ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1",
+                params![bot, ctx.source],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !has_turns {
+            return Err(bad("当前对话暂无可压缩的上下文"));
+        }
+
+        let tx = c.transaction()?;
+        let request_id = format!("compact:{}", Uuid::new_v4());
+        let mut payload = json!({
+            "compact": true,
+            "mode": "compact",
+            "display_content": "压缩上下文",
+        });
+        if ctx.is_admin && ctx.author.is_some() {
+            payload["team_admin"] = true.into();
+        }
+        if let Some(user) = personal_node_author.as_deref() {
+            payload["personal_node_author"] = user.into();
+        }
+        if let Some(guest) = workbench_guest {
+            payload["workbench_guest"] = guest.into();
+        }
+        let task_id = super::messages::insert_from_as(
+            &a,
+            &tx,
+            &bot,
+            &request_id,
+            "压缩上下文",
+            super::messages::COMPACT_CONTEXT_PROMPT,
+            &payload.to_string(),
+            "compact",
+            ctx.author.as_ref(),
+        )?;
+        place(&tx, &bot, &ctx.source, &task_id)?;
+        tx.commit()?;
+        task_id
+    };
+
+    crate::sync_hub::bump_chat_for_thread(&a, &bot, &ctx.source);
+    a.sync.bump_bots();
+    super::execution::drain(&a, &bot);
+
+    Ok(Json(json!({
+        "ok": true,
+        "thread_id": ctx.source,
+        "task_id": task_id,
+        "in_place": true,
+    })))
+}
+
+/// Automatic structured fallback when a model-based in-place compaction fails or produces no text.
+/// Emits a deterministic summary output event for `task_id` so the compaction completes cleanly
+/// and still resets the underlying session boundary for subsequent turns.
+pub fn fallback_compact_summary(tx: &Connection, task_id: &str) -> rusqlite::Result<bool> {
+    let Some((bot, bot_provider)) = tx
+        .query_row(
+            "SELECT t.bot_id, COALESCE(tc.provider, b.provider)
+             FROM tasks t
+             JOIN bots b ON b.id = t.bot_id
+             LEFT JOIN task_context tc ON tc.task_id = t.id
+             WHERE t.id = ?1",
+            [task_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    let thread = thread_of(tx, task_id)?;
+    let summary = build_thread_summary(
+        tx,
+        &bot,
+        &thread,
+        SummaryScope::Compaction {
+            task_id,
+            bot_provider: &bot_provider,
+        },
+    )?;
+    let mut output_event = seed_output_event(&bot_provider, &summary);
+    output_event["compact_fallback"] = true.into();
+    crate::event(tx, task_id, "output", output_event)?;
+    tx.execute(
+        "UPDATE bot_messages SET payload = json_set(payload, '$.fallback', json('true')) WHERE task_id = ?1",
+        [task_id],
+    )?;
+    Ok(true)
+}
+
+#[derive(Default, Deserialize)]
+pub struct ForkThreadRequest {
+    #[serde(default)]
+    pub source_thread: Option<String>,
+    #[serde(default)]
+    pub up_to_task_id: String,
+}
+
+pub(super) fn single_line_text(raw: &str) -> String {
+    raw.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn format_fork_title(base: &str) -> String {
+    let clean = single_line_text(base);
+    let mut trimmed = clean.as_str();
+    while let Some(without_suffix) = trimmed.strip_suffix(FORK_TITLE_SUFFIX) {
+        trimmed = without_suffix.trim_end();
+    }
+    if trimmed.is_empty() {
+        return "对话分支".to_owned();
+    }
+    let suffix_chars = FORK_TITLE_SUFFIX.chars().count();
+    let max_base_chars = THREAD_TITLE_MAX_CHARS.saturating_sub(suffix_chars);
+    let base_count = trimmed.chars().count();
+    let clipped = if base_count > max_base_chars {
+        let mut s: String = trimmed
+            .chars()
+            .take(max_base_chars.saturating_sub(1))
+            .collect();
+        s.push('…');
+        s
+    } else {
+        trimmed.to_owned()
+    };
+    format!("{clipped}{FORK_TITLE_SUFFIX}")
+}
+
+fn scrub_path(path: &str) -> String {
+    let scrubbed = path
+        .split('/')
+        .map(crate::upgrade::without_secrets)
+        .collect::<Vec<_>>()
+        .join("/");
+    crate::upgrade::without_secrets(&scrubbed)
+}
+
+/// `POST /api/bots/{id}/threads/fork`: branch a new thread from an existing turn in `source_thread`,
+/// seeding only the chronological prefix up to and including `up_to_task_id` without mutating the source.
+pub async fn fork_thread(
+    State(a): State<App>,
+    Path(bot): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<ForkThreadRequest>,
+) -> ApiResult {
+    let up_to_task_id = req.up_to_task_id.trim().to_owned();
+    if up_to_task_id.is_empty() || up_to_task_id.len() > 128 || up_to_task_id.contains('\0') {
+        return Err(bad("输入无效"));
+    }
+    let ctx = resolve_thread_op(&a, &bot, &headers, req.source_thread.as_deref(), false)?;
+    let new_thread_id = fresh_thread_id(ctx.shared && !ctx.is_admin, ctx.own.as_deref())?;
+    let reader = ctx.author.as_ref().map(|(user, _)| approvals::TeamReader {
+        user,
+        admin: ctx.is_admin,
+        head: a.hooks.policy().central_headers(&headers).approver,
+    });
+
+    let (title, summary, threads) = {
+        let mut c = a.db.lock().unwrap();
+        let provider = source_provider(&a, &c, &bot, &ctx.source, ctx.shared, ctx.is_admin, false)?;
+
+        let thread_sql = of("t.id");
+        let anchor: Option<(String, i64, String)> = c
+            .query_row(
+                &format!(
+                    "SELECT t.created_at,
+                            t.rowid,
+                            {}
+                     FROM tasks t
+                     INNER JOIN bot_messages bm ON bm.task_id = t.id
+                     WHERE t.id = ?1
+                       AND t.bot_id = ?2
+                       AND t.status <> 'usage'
+                       AND {thread_sql} = ?3
+                       AND bm.origin <> 'notice'
+                       AND json_extract(bm.payload, '$.hidden') IS NULL
+                       AND NOT (t.status = 'queued' AND COALESCE(json_extract(bm.payload, '$.queue'), 0) = 1)
+                       AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)",
+                    execution::DISPLAY_PROMPT
+                ),
+                params![up_to_task_id, bot, ctx.source],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((anchor_created_at, anchor_rowid, anchor_prompt)) = anchor else {
+            return Err(unknown("找不到这条消息"));
+        };
+
+        // How far deletions had got before the summary was made (`execution::derived_gone`).
+        let mark: i64 = c.query_row(
+            "SELECT COALESCE(MAX(rowid),0) FROM forgotten_turns",
+            [],
+            |r| r.get(0),
+        )?;
+        let summary = build_thread_summary(
+            &c,
+            &bot,
+            &ctx.source,
+            SummaryScope::Fork {
+                created_at: &anchor_created_at,
+                rowid: anchor_rowid,
+            },
+        )?;
+
+        let source_title =
+            crate::upgrade::without_secrets(&effective_title(&c, &bot, &ctx.source)?.0);
+        let title = format_fork_title(&if source_title.is_empty() {
+            auto_title(Some(crate::upgrade::without_secrets(&anchor_prompt)))
+        } else {
+            source_title
+        });
+
+        seed_thread(
+            &mut c,
+            &bot,
+            &new_thread_id,
+            &ctx.source,
+            &provider,
+            &title,
+            &summary,
+            ctx.author.as_ref(),
+            &up_to_task_id,
+            mark,
+        )?;
+
+        let main = super::bookmarks::effective_main(&a, &bot, &headers)?;
+        let (mut threads, _) = list_with_main_pending(
+            &a,
+            &c,
+            &bot,
+            &main,
+            reader,
+            a.hooks.policy().central_headers(&headers).private,
+            false,
+        )?;
+        if ctx.shared {
+            threads.retain(|tab| {
+                tab["id"]
+                    .as_str()
+                    .is_some_and(|id| a.hooks.policy().central_can_see_thread(&a, &headers, id))
+            });
+        }
+        (title, summary, threads)
+    };
+
+    crate::sync_hub::bump_chat_for_thread(&a, &bot, &new_thread_id);
+    a.sync.bump_bots();
+
+    Ok(Json(json!({
+        "thread": new_thread_id,
+        "thread_id": new_thread_id,
+        "title": title,
+        "summary": summary,
+        "threads": threads,
+    })))
+}
+
+#[cfg(test)]
+mod tests;

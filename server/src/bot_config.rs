@@ -1,0 +1,2878 @@
+//! Observed bot presentation metadata and server-owned default workspaces.
+use super::*;
+use crate::bot_workbench::preview::{message_line, preview_text_line, PREVIEW_ROWS, VISIBLE};
+use std::path::{Path as FsPath, PathBuf};
+#[cfg(not(windows))]
+use std::process::Stdio;
+pub fn emoji() -> String {
+    "🤖".into()
+}
+pub fn valid_emoji(value: &str) -> bool {
+    static ALLOWED: std::sync::OnceLock<std::collections::HashSet<String>> =
+        std::sync::OnceLock::new();
+    value.len() <= 256
+        && ALLOWED
+            .get_or_init(|| {
+                crate::packed!("emoji-allowed.txt")
+                    .lines()
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .contains(value)
+}
+pub fn shape() -> String {
+    "shape_05".into()
+}
+/// Degrees a default robot leans by, as in the company's logo.
+pub const ANGLE: i64 = -20;
+pub fn angle() -> i64 {
+    ANGLE
+}
+pub fn valid_angle(v: i64) -> bool {
+    (-45..=45).contains(&v)
+}
+/// `#RRGGBB`.
+pub fn hex_color(v: &str) -> bool {
+    v.len() == 7 && v.starts_with('#') && v[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+/// A robot's chosen colour: empty leaves it to the default, which follows the theme.
+pub fn valid_tint(v: &str) -> bool {
+    v.is_empty() || hex_color(v)
+}
+/// Robot materials, fixed pictures and portraits that follow the current AI.
+pub fn valid_material(v: &str) -> bool {
+    let portrait = v
+        .strip_prefix("portrait-auto-")
+        .or_else(|| v.strip_prefix("portrait-"));
+    matches!(v, "" | "glass" | "felt" | "meme-man" | "milk-frog")
+        || matches!(
+            portrait,
+            Some(
+                "deepseek"
+                    | "claude"
+                    | "gpt"
+                    | "gemini"
+                    | "glm"
+                    | "kimi"
+                    | "qwen"
+                    | "grok"
+                    | "minimax"
+                    | "doubao"
+            )
+        )
+}
+/// `shape_13` is the cat's, and nobody picks that.
+pub fn valid_shape(v: &str) -> bool {
+    (1..=30).any(|i| i != 13 && v == format!("shape_{i:02}"))
+}
+pub fn init(c: &Connection) -> rusqlite::Result<()> {
+    c.execute_batch("CREATE TABLE IF NOT EXISTS bot_groups(id TEXT PRIMARY KEY,name TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS bot_metadata(bot_id TEXT PRIMARY KEY REFERENCES bots(id),avatar_shape TEXT NOT NULL DEFAULT 'shape_05',pinned INTEGER NOT NULL DEFAULT 0,group_id TEXT REFERENCES bot_groups(id),unread INTEGER NOT NULL DEFAULT 0,hidden INTEGER NOT NULL DEFAULT 0,avatar_emoji TEXT,access TEXT,connectors TEXT,deleted_at TEXT,avatar_angle INTEGER NOT NULL DEFAULT -20,avatar_body TEXT NOT NULL DEFAULT '',avatar_face TEXT NOT NULL DEFAULT '',avatar_material TEXT NOT NULL DEFAULT '',computer_use INTEGER NOT NULL DEFAULT 0,is_main INTEGER NOT NULL DEFAULT 0,model TEXT,effort TEXT,speed TEXT,vendor TEXT,daily_tokens INTEGER,widgets_enabled INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS bot_vendor_nodes(bot_id TEXT PRIMARY KEY REFERENCES bots(id),computer TEXT NOT NULL,vendor TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS managed_bot_workspaces(bot_id TEXT PRIMARY KEY REFERENCES bots(id),project TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS bot_backups(bot_id TEXT NOT NULL REFERENCES bots(id),rank INTEGER NOT NULL,provider TEXT NOT NULL,PRIMARY KEY(bot_id,rank));
+CREATE TABLE IF NOT EXISTS bot_github_repos(bot_id TEXT PRIMARY KEY REFERENCES bots(id),repos TEXT NOT NULL);")?;
+    c.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS one_main_bot ON bot_metadata(is_main) WHERE is_main=1;",
+    )?;
+    backgrounds::init(c)
+}
+/// The GitHub repositories a Bot may use, `owner/name`; `None` is every one its GitHub connection
+/// reaches.
+pub fn github_repos(c: &Connection, bot: &str) -> Option<Vec<String>> {
+    c.prepare_cached("SELECT repos FROM bot_github_repos WHERE bot_id=?1")
+        .and_then(|mut q| q.query_row([bot], |r| r.get::<_, String>(0)))
+        .ok()
+        .and_then(|repos| serde_json::from_str(&repos).ok())
+}
+
+/// GitHub's `owner/name`, as the widget and project updates accept it.
+pub fn valid_repo(repo: &str) -> bool {
+    repo.split_once('/').is_some_and(|(owner, name)| {
+        repo.len() <= 140
+            && !owner.is_empty()
+            && !name.is_empty()
+            && !matches!(name, "." | "..")
+            && owner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    })
+}
+
+// Only the confirmed Windows settings mutation writes this value. Import writes plain "full".
+pub const WINDOWS_CONFIRMED_FULL: &str = "windows_confirmed_full";
+
+fn parse_access(access: Option<&str>) -> runner::Access {
+    if cfg!(windows) {
+        match access {
+            Some(WINDOWS_CONFIRMED_FULL) => runner::Access::Full,
+            Some("workspace") => runner::Access::Workspace,
+            _ => runner::Access::ReadOnly,
+        }
+    } else {
+        access
+            .and_then(runner::Access::parse)
+            .unwrap_or(runner::Access::Full)
+    }
+}
+
+/// What a run may do, read when it starts. Windows requires a separate explicit Full choice.
+pub fn run_settings(
+    c: &Connection,
+    bot: &str,
+) -> rusqlite::Result<(runner::Access, Option<Vec<String>>)> {
+    use rusqlite::OptionalExtension;
+    let row: Option<(Option<String>, Option<String>)> = c
+        .prepare_cached("SELECT access,connectors FROM bot_metadata WHERE bot_id=?1")?
+        .query_row([bot], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let (access, connectors) = row.unwrap_or_default();
+    Ok((
+        parse_access(access.as_deref()),
+        parse_connectors(connectors),
+    ))
+}
+
+// Only an unset value grants all connectors. Invalid stored selections grant none.
+fn parse_connectors(connectors: Option<String>) -> Option<Vec<String>> {
+    connectors.map(|raw| serde_json::from_str(&raw).unwrap_or_default())
+}
+
+pub fn connector_selection(a: &App, connectors: Option<Vec<String>>) -> Option<Vec<String>> {
+    if a.shared() {
+        return Some(connectors.unwrap_or_default());
+    }
+    connectors
+}
+
+pub fn widgets_enabled(c: &Connection, bot: &str) -> bool {
+    use rusqlite::OptionalExtension;
+    c.prepare_cached("SELECT widgets_enabled FROM bot_metadata WHERE bot_id=?1")
+        .and_then(|mut q| q.query_row([bot], |r| r.get::<_, bool>(0)).optional())
+        .is_ok_and(|enabled| enabled.unwrap_or(true))
+}
+
+/// Off until the owner turns it on, per bot.
+pub fn computer_use(c: &Connection, bot: &str) -> bool {
+    c.prepare_cached("SELECT computer_use FROM bot_metadata WHERE bot_id=?1")
+        .and_then(|mut q| q.query_row([bot], |r| r.get::<_, bool>(0)))
+        .unwrap_or(false)
+}
+/// The engines that take over in turn when the bot's own one is out of usage, first to last.
+pub fn backups(c: &Connection, bot: &str) -> Vec<String> {
+    c.prepare_cached("SELECT provider FROM bot_backups WHERE bot_id=?1 ORDER BY rank")
+        .and_then(|mut q| q.query_map([bot], |r| r.get(0))?.collect())
+        .unwrap_or_default()
+}
+/// What the owner picked in the composer. None leaves it to the CLI's own default.
+#[derive(Clone, Default, Deserialize, PartialEq)]
+pub struct ModelChoice {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub speed: Option<String>,
+    pub vendor: Option<String>,
+}
+pub fn model_choice(c: &Connection, bot: &str) -> ModelChoice {
+    c.prepare_cached("SELECT model,effort,speed,vendor FROM bot_metadata WHERE bot_id=?1")
+        .and_then(|mut q| {
+            q.query_row([bot], |r| {
+                Ok(ModelChoice {
+                    model: r.get(0)?,
+                    effort: r.get(1)?,
+                    speed: r.get(2)?,
+                    vendor: r.get(3)?,
+                })
+            })
+        })
+        .unwrap_or_default()
+}
+
+/// A concrete CLI selection belongs to the current computer and its current preference.
+/// A move or a changed preference commits in the same transaction as the reset.
+pub fn reset_cli_models(c: &Connection, bot: &str) -> rusqlite::Result<bool> {
+    let main = c
+        .prepare_cached(
+            "UPDATE bot_metadata SET model=NULL,effort=NULL,speed=NULL
+         WHERE bot_id=?1 AND vendor IS NULL AND model IS NOT NULL",
+        )?
+        .execute([bot])?;
+    let tabs = c
+        .prepare_cached(
+            "DELETE FROM thread_models WHERE vendor IS NULL AND model IS NOT NULL
+         AND thread_id IN (SELECT id FROM bot_threads WHERE bot_id=?1)",
+        )?
+        .execute([bot])?;
+    Ok(main + tabs > 0)
+}
+
+pub fn vendor_selected_on(
+    c: &Connection,
+    bot: &str,
+    computer: &str,
+    vendor: &str,
+) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_vendor_nodes WHERE bot_id=?1 AND computer=?2 AND vendor=?3)",
+        params![bot, computer, vendor],
+        |row| row.get(0),
+    )
+}
+/// These end up on a CLI's command line, so they must never read as a flag or break out of quotes.
+pub fn valid_choice(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && !value.starts_with('-')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:/@[]-~".contains(&b))
+}
+/// Where the server sends what only the owner can act on, such as a CLI's sign-in link.
+/// Everyone has one from the first start: it can be renamed and handed over, never removed.
+pub fn main_bot(c: &Connection) -> rusqlite::Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    c.query_row(
+        "SELECT bot_id FROM bot_metadata WHERE is_main=1 AND deleted_at IS NULL",
+        [],
+        |r| r.get(0),
+    )
+    .optional()
+}
+pub fn display_text(v: &Value) -> Option<String> {
+    // A line cut at the size limit is half a JSON event, never words for the owner.
+    if v["truncated"] == true {
+        return None;
+    }
+    for key in ["result", "text"] {
+        if let Some(s) = v.get(key).and_then(Value::as_str) {
+            if !s.is_empty() {
+                return Some(s.into());
+            }
+        }
+    }
+    if let Some(s) = v.pointer("/item/text").and_then(Value::as_str) {
+        if !s.is_empty() {
+            return Some(s.into());
+        }
+    }
+    if let Some(content) = v.pointer("/message/content") {
+        if let Some(s) = content.as_str() {
+            // What the owner wrote comes as a string too.
+            if v["type"] == "assistant" && !s.is_empty() {
+                return Some(s.into());
+            }
+        } else if let Some(a) = content.as_array() {
+            let text = a
+                .iter()
+                .filter(|v| v["type"] == "text")
+                .filter_map(|v| v.get("text").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+type SoulStamp = (std::time::SystemTime, u64, u64, u64, i64, i64);
+#[cfg(not(unix))]
+type SoulStamp = (std::time::SystemTime, u64);
+
+const SOUL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+const CANONICAL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+static SOUL_CACHE_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub fn soul_cache_revision() -> u64 {
+    SOUL_CACHE_REV.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+type SoulCacheMap = HashMap<PathBuf, (std::time::Instant, SoulStamp, Option<&'static str>)>;
+
+fn soul_cache() -> &'static Mutex<SoulCacheMap> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Mutex<SoulCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+type CanonicalCacheMap = HashMap<PathBuf, (std::time::Instant, Option<PathBuf>)>;
+
+fn canonical_cache() -> &'static Mutex<CanonicalCacheMap> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Mutex<CanonicalCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_canonicalize(path: &FsPath) -> Option<PathBuf> {
+    let now = std::time::Instant::now();
+    {
+        let map = canonical_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((checked_at, cached)) = map.get(path) {
+            if now.saturating_duration_since(*checked_at) < CANONICAL_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let resolved = path.canonicalize().ok();
+    let mut map = canonical_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 256 {
+        map.clear();
+    }
+    map.insert(path.to_path_buf(), (now, resolved.clone()));
+    resolved
+}
+
+pub fn invalidate_soul_cache(path: &FsPath) {
+    soul_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(path);
+    SOUL_CACHE_REV.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn cached_personality(path: &FsPath) -> Option<&'static str> {
+    if crate::attachments::workspace_files::shared_fs() {
+        let soul = crate::memory::read(path);
+        return crate::personality::current(&soul);
+    }
+    let cache = soul_cache();
+    let now = std::time::Instant::now();
+    {
+        let map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((checked_at, _, personality)) = map.get(path) {
+            if now.saturating_duration_since(*checked_at) < SOUL_CACHE_TTL {
+                return *personality;
+            }
+        }
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+        return None;
+    };
+    if !meta.is_file() {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).remove(path);
+        return None;
+    }
+    let len = meta.len();
+    let Ok(mtime) = meta.modified() else {
+        let soul = crate::memory::read(path);
+        return crate::personality::current(&soul);
+    };
+    #[cfg(unix)]
+    let stamp: SoulStamp = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            mtime,
+            len,
+            meta.dev(),
+            meta.ino(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        )
+    };
+    #[cfg(not(unix))]
+    let stamp: SoulStamp = (mtime, len);
+    {
+        let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((checked_at, cached_stamp, personality)) = map.get_mut(path) {
+            if *cached_stamp == stamp {
+                *checked_at = now;
+                return *personality;
+            }
+        }
+    }
+    let soul = crate::memory::read(path);
+    let personality = crate::personality::current(&soul);
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 256 {
+        map.clear();
+    }
+    map.insert(path.to_path_buf(), (now, stamp, personality));
+    personality
+}
+
+/// The list and detail routes both project these fields. Read metadata by name because
+/// upgraded databases and fresh installs can have different physical column orders.
+pub(crate) const BOT_SELECT: &str = "SELECT b.id,b.name,b.provider,b.project,b.created_at,
+    repo.repos AS github_repos, follow.bot_id IS NOT NULL AS follow_pulls,
+    approval.mode AS approval_mode, bg.version AS background_version, room.mode AS room_mode,
+    CASE WHEN room.mode='commander' THEN (SELECT plan FROM room_coordination WHERE room_id=b.id) END AS coordination,
+    m.*,
+    (SELECT count(*) FROM bot_messages m WHERE m.bot_id=b.id AND m.origin='user'
+     AND m.created_at>=strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 days')) AS used
+    FROM bots b LEFT JOIN bot_metadata m ON m.bot_id=b.id
+    LEFT JOIN bot_github_repos repo ON repo.bot_id=b.id
+    LEFT JOIN bot_pull_follows follow ON follow.bot_id=b.id
+    LEFT JOIN bot_approval_modes approval ON approval.bot_id=b.id
+    LEFT JOIN bot_backgrounds bg ON bg.bot_id=b.id
+    LEFT JOIN room_settings room ON room.room_id=b.id
+    WHERE m.deleted_at IS NULL";
+
+pub(crate) fn bot_row(a: &App, r: &rusqlite::Row) -> rusqlite::Result<Value> {
+    let text = |column: &str| r.get::<_, Option<String>>(column);
+    let flag = |column: &str| r.get::<_, Option<bool>>(column);
+    let mut bot = json!({
+        "id": r.get::<_,String>("id")?,
+        "name": r.get::<_,String>("name")?,
+        "provider": r.get::<_,String>("provider")?,
+        "project": r.get::<_,String>("project")?,
+        "created_at": r.get::<_,String>("created_at")?,
+        "avatar_shape": text("avatar_shape")?.unwrap_or_else(shape),
+        "pinned": flag("pinned")?.unwrap_or(false),
+        "group_id": text("group_id")?,
+        "unread": flag("unread")?.unwrap_or(false),
+        "hidden": flag("hidden")?.unwrap_or(false),
+        "avatar_emoji": text("avatar_emoji")?.unwrap_or_else(emoji),
+        "avatar_angle": r.get::<_,Option<i64>>("avatar_angle")?.unwrap_or(ANGLE),
+        "avatar_body": text("avatar_body")?.unwrap_or_default(),
+        "avatar_face": text("avatar_face")?.unwrap_or_default(),
+        "main": r.get::<_,Option<i64>>("is_main")? == Some(1),
+        "avatar_material": text("avatar_material")?.unwrap_or_default(),
+        "access": parse_access(text("access")?.as_deref()).as_str(),
+        "connectors": connector_selection(a, parse_connectors(text("connectors")?)),
+        "widgets_enabled": flag("widgets_enabled")?.unwrap_or(true),
+        "computer_use": flag("computer_use")?.unwrap_or(false),
+        "daily_tokens": r.get::<_,Option<i64>>("daily_tokens")?,
+        "model": text("model")?,
+        "effort": text("effort")?,
+        "speed": text("speed")?,
+        "vendor": text("vendor")?,
+        "used": r.get::<_,i64>("used")?,
+        "sleeping": false,
+        "github_repos": text("github_repos")?.and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok()),
+        "resource_limits_supported": a.shared(),
+        "ad_platforms": crate::bot_resources::PLATFORMS,
+        "resource_formats": match a.company {
+            Some(company) if a.shared() => company.resource_formats(),
+            _ => &[],
+        },
+        "link_removal_supported": a.shared(),
+        "delivery_supported": a.shared(),
+        "follow_pulls": r.get::<_, bool>("follow_pulls")?,
+        "background": text("background_version")?,
+    });
+    if bot["provider"] == rooms::PROVIDER {
+        bot["room_mode"] = rooms::saved_mode(text("room_mode")?).into();
+        if let Some(plan) = text("coordination")? {
+            bot["coordination"] = serde_json::from_str(&plan).unwrap_or_default();
+        }
+    }
+    let modes = approvals::team_modes_from_saved(&text("approval_mode")?.unwrap_or_default());
+    if !a.shared() {
+        bot["approval"] = modes["connectors"].clone();
+    }
+    bot["approval_by_operation"] = modes;
+    Ok(bot)
+}
+
+#[derive(Default)]
+struct Activity {
+    queued: i64,
+    running: bool,
+    visible_tabs: std::collections::HashSet<String>,
+}
+
+#[derive(Default)]
+struct LastChat {
+    preview: String,
+    // None means the list needs a different row (a file, a failure, or a private origin).
+    message: Option<String>,
+    failed: bool,
+    message_at: Option<String>,
+    routine_alert: Option<bool>,
+}
+
+const STATUS_EVENT: &str = "(ce.kind='user_message' OR e.kind='failed'
+      OR (e.kind='output' AND json_extract(e.data,'$.type') IS NOT 'stream_event'))";
+const STATUS_COLUMNS: &str = "ce.created_at, CASE WHEN ce.kind='user_message'
+        THEN COALESCE(json_extract(m.payload,'$.display_content'), ce.content) END,
+        e.kind, e.data, COALESCE(m.origin,'user')";
+
+fn last_chat(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<LastChat>> {
+    let Some(time) = row.get(0)? else {
+        return Ok(Some(LastChat {
+            message: Some(String::new()),
+            ..Default::default()
+        }));
+    };
+    let short = |text: &str| {
+        text.chars()
+            .take(160)
+            .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
+            .collect()
+    };
+    let mut last = LastChat {
+        message_at: Some(time),
+        ..Default::default()
+    };
+    if let Some(content) = row.get_ref(1)?.as_str_or_null()? {
+        last.preview = short(content.trim());
+        if matches!(row.get_ref(4)?.as_str()?, "user" | "notice" | "room") {
+            last.message = preview_text_line(content);
+        }
+    } else {
+        let Some(v) = row
+            .get_ref(3)?
+            .as_str_or_null()?
+            .and_then(|data| serde_json::from_str::<Value>(data).ok())
+        else {
+            return Ok(None);
+        };
+        if row.get_ref(2)?.as_str_or_null()? == Some("failed") {
+            // Only a routine alert has owner-facing failure text.
+            last.failed = true;
+            last.routine_alert = v["routine_alert"].as_bool();
+            if last.routine_alert.is_some() {
+                last.preview = short(v["message"].as_str().unwrap_or_default());
+            }
+        } else if let Some(line) = message_line(&v) {
+            // The notification includes every text block; the list shows the latest.
+            last.preview = match v["message"]["content"].as_array() {
+                Some(blocks) if blocks.len() > 1 => {
+                    short(&plain_reply(&display_text(&v).unwrap_or_default()))
+                }
+                _ => line.clone(),
+            };
+            last.message = Some(line);
+        }
+    }
+    Ok((last.failed || !last.preview.is_empty()).then_some(last))
+}
+
+/// Request-local projections shared by the Bot list and task context.
+pub struct BatchData {
+    activity: HashMap<String, Activity>,
+    pending_actions: HashMap<String, i64>,
+    backups: HashMap<String, Vec<String>>,
+    unread_cursors: HashMap<String, i64>,
+    unread_notices: HashMap<i64, Value>,
+    placements: hooks::Placements,
+    cat_bot: Option<String>,
+    managed_workspaces: HashMap<String, String>,
+    canonical_workspace_root: Option<PathBuf>,
+    computer_grants: HashMap<String, Vec<Value>>,
+    tool_grants: HashMap<String, Vec<Value>>,
+    thread_grants: HashMap<String, Vec<Value>>,
+    room_members: HashMap<String, Vec<String>>,
+    cleaning_up_bots: std::collections::HashSet<String>,
+    last_chats: HashMap<String, LastChat>,
+}
+
+impl BatchData {
+    pub fn load(a: &crate::App, c: &Connection) -> rusqlite::Result<Self> {
+        let mut activity = HashMap::<String, Activity>::new();
+        {
+            // Every active task counts for the queue, including hidden and delegated jobs.
+            // Only visible messages put a working indicator on a reader's tab.
+            let mut stmt = c.prepare_cached(
+                "SELECT t.bot_id,t.status='running',
+                     CASE WHEN m.task_id IS NOT NULL AND json_extract(m.payload,'$.hidden') IS NULL
+                     AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
+                     THEN COALESCE(x.thread_id,'') END
+                 FROM tasks t LEFT JOIN bot_messages m ON m.task_id=t.id
+                 LEFT JOIN thread_tasks x ON x.task_id=t.id
+                 WHERE t.status IN ('queued','running')",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let active = activity.entry(r.get(0)?).or_default();
+                if r.get(1)? {
+                    active.running = true;
+                } else {
+                    active.queued += 1;
+                }
+                if let Some(tab) = r.get(2)? {
+                    active.visible_tabs.insert(tab);
+                }
+            }
+        }
+        let pending_actions = approvals::pending_counts(c)?;
+        let mut backups: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let mut stmt =
+                c.prepare_cached("SELECT bot_id, provider FROM bot_backups ORDER BY bot_id, rank")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let bot_id: String = r.get(0)?;
+                let provider: String = r.get(1)?;
+                backups.entry(bot_id).or_default().push(provider);
+            }
+        }
+        let unread_cursors = if !a.shared() {
+            bot_workbench::receipts::latest_all(c)?
+        } else {
+            HashMap::new()
+        };
+        let unread_notices = if !unread_cursors.is_empty() {
+            let cursors: Vec<i64> = unread_cursors
+                .values()
+                .copied()
+                .filter(|&v| v > 0)
+                .collect();
+            bot_workbench::receipts::notices_batch(c, &cursors)?
+        } else {
+            HashMap::new()
+        };
+        let placements = a.hooks.execution().placements(a, c)?;
+        let cat_bot = crate::cat::id(c)?;
+        let mut managed_workspaces = HashMap::new();
+        {
+            let mut stmt =
+                c.prepare_cached("SELECT bot_id, project FROM managed_bot_workspaces")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                managed_workspaces.insert(r.get::<_, String>(0)?, r.get::<_, String>(1)?);
+            }
+        }
+        let canonical_workspace_root = cached_canonicalize(&a.workspace_root);
+        let computer_grants = computer::grants_all(c)?;
+        let (tool_grants, thread_grants) = approvals::read_grants(c, None)?;
+        let room_members = rooms::members_all(c)?;
+        let cleaning_up_bots = {
+            let stop_tasks: Vec<String> = a.stops.lock().unwrap().keys().cloned().collect();
+            let mut set = std::collections::HashSet::new();
+            if !stop_tasks.is_empty() {
+                let mut stmt = c.prepare_cached(
+                    "SELECT DISTINCT bot_id FROM tasks WHERE id IN (SELECT value FROM json_each(?1))",
+                )?;
+                let mut rows = stmt.query([json!(stop_tasks).to_string()])?;
+                while let Some(r) = rows.next()? {
+                    set.insert(r.get::<_, String>(0)?);
+                }
+            }
+            set
+        };
+        let mut last_chats = HashMap::new();
+        if !a.shared() {
+            let mut stmt = c.prepare_cached(&format!(
+                "SELECT {STATUS_COLUMNS}, b.id FROM bots b
+                 LEFT JOIN bot_metadata meta ON meta.bot_id=b.id
+                 LEFT JOIN bot_chat_entries ce ON ce.id = (
+                     SELECT ce.id {PREVIEW_ROWS}
+                     WHERE ce.bot_id=b.id AND {VISIBLE} AND ({STATUS_EVENT} OR e.kind='bot_file')
+                     ORDER BY ce.id DESC LIMIT 1
+                 )
+                 LEFT JOIN bot_messages m ON m.task_id=ce.task_id
+                 LEFT JOIN events e ON e.id=ce.event_id
+                 WHERE meta.deleted_at IS NULL"
+            ))?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                // A tool or an empty reply requires looking further back.
+                if let Some(last) = last_chat(row)? {
+                    last_chats.insert(row.get(5)?, last);
+                }
+            }
+        }
+        Ok(Self {
+            activity,
+            pending_actions,
+            backups,
+            unread_cursors,
+            unread_notices,
+            placements,
+            cat_bot,
+            managed_workspaces,
+            canonical_workspace_root,
+            computer_grants,
+            tool_grants,
+            thread_grants,
+            room_members,
+            cleaning_up_bots,
+            last_chats,
+        })
+    }
+
+    pub(crate) fn last_message(&mut self, bot: &str) -> Option<String> {
+        self.last_chats.get_mut(bot)?.message.take()
+    }
+
+    pub fn chosen_computer(&self, bot: &str) -> Option<&str> {
+        self.placements.computers.get(bot).map(String::as_str)
+    }
+
+    pub fn held(&self, bot: &str) -> Option<hooks::WorkspaceHold> {
+        self.placements.held.get(bot).copied()
+    }
+
+    pub fn move_status(&self, bot: &str) -> Option<Value> {
+        self.placements.copies.get(bot).cloned()
+    }
+
+    pub fn has_active_tasks(&self, bot: &str) -> bool {
+        self.activity.contains_key(bot)
+    }
+
+    pub(crate) fn working_tabs(&self, bot: &str) -> Option<&std::collections::HashSet<String>> {
+        self.activity
+            .get(bot)
+            .map(|a| &a.visible_tabs)
+            .filter(|tabs| !tabs.is_empty())
+    }
+
+    pub fn is_running(&self, bot: &str) -> bool {
+        self.activity.get(bot).is_some_and(|a| a.running) || self.cleaning_up_bots.contains(bot)
+    }
+
+    pub fn is_cleaning_up(&self, bot: &str) -> bool {
+        self.cleaning_up_bots.contains(bot)
+    }
+
+    pub fn managed_project(&self, bot: &str, project: &str) -> Option<PathBuf> {
+        let registered = self.managed_workspaces.get(bot)?;
+        if registered != project {
+            return None;
+        }
+        let root = self.canonical_workspace_root.as_deref()?;
+        let canonical = cached_canonicalize(FsPath::new(project))?;
+        if canonical == FsPath::new(project) && canonical.parent() == Some(root) {
+            Some(canonical)
+        } else {
+            None
+        }
+    }
+}
+
+/// Tells the usage statistics of a Bot that was just made.
+pub(crate) fn track_created(a: &crate::App, c: &Connection, source: &str, members: usize) {
+    let Some(telemetry) = a.hooks.telemetry(a) else {
+        return;
+    };
+    telemetry.track(
+        a,
+        "bot.created",
+        json!({"source": source, "member_count": members}),
+    );
+    let count: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM bots b LEFT JOIN bot_metadata m ON m.bot_id=b.id WHERE m.deleted_at IS NULL AND COALESCE(m.hidden,0)=0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    telemetry.update_user(a, "user_set", json!({"active_bots_count": count}));
+}
+
+pub(crate) fn enrich_batched(
+    a: &crate::App,
+    c: &Connection,
+    mut bot: Value,
+    shared_main: Option<&str>,
+    batch: Option<&BatchData>,
+) -> rusqlite::Result<Value> {
+    let id = bot["id"].as_str().unwrap().to_string();
+    if !a.shared() {
+        let cursor = match batch {
+            Some(b) => b.unread_cursors.get(&id).copied().unwrap_or(0),
+            None => bot_workbench::receipts::latest(c, &id)?,
+        };
+        bot["unread_cursor"] = json!(cursor);
+        if cursor == 0 {
+            bot["unread_tab"] = Value::Null;
+            bot["unread_preview"] = json!("");
+            bot["unread_failed"] = json!(false);
+            bot["unread_routine_alert"] = Value::Null;
+        } else {
+            let notice = match batch.and_then(|b| b.unread_notices.get(&cursor)) {
+                Some(cached) => cached.clone(),
+                None => bot_workbench::receipts::notice(c, cursor)?,
+            };
+            bot["unread_tab"] = notice["tab"].clone();
+            bot["unread_preview"] = notice["preview"].clone();
+            bot["unread_failed"] = notice["failed"].clone();
+            bot["unread_routine_alert"] = notice["routine_alert"].clone();
+        }
+        bot["unread"] = json!(cursor > 0 || bot["unread"] == true);
+    }
+    bot["computer"] = match batch {
+        Some(b) => json!(b.chosen_computer(&id)),
+        None => json!(a.hooks.execution().chosen(a, c, &id)?),
+    };
+    if a.shared() {
+        let limit = a.hooks.policy().capped(a, runner::Access::Workspace);
+        bot["file_access_limit"] = json!(limit.as_str());
+    }
+    match batch {
+        Some(b) => {
+            if b.cat_bot.as_deref() != Some(id.as_str()) {
+                if let Some(project) = b.managed_workspaces.get(&id) {
+                    let path = PathBuf::from(project).join("AGENTS.md");
+                    bot["personality"] = json!(cached_personality(&path));
+                }
+            }
+        }
+        None => {
+            if let Ok(path) = crate::memory::hidden(c, &id, true) {
+                bot["personality"] = json!(cached_personality(&path));
+            }
+        }
+    }
+    bot["backups"] = match batch {
+        Some(b) => json!(b.backups.get(&id).map(Vec::as_slice).unwrap_or(&[])),
+        None => json!(backups(c, &id)),
+    };
+    bot["special"] = match batch {
+        Some(b) => json!((b.cat_bot.as_deref() == Some(id.as_str())).then_some("cat")),
+        None => json!(special::kind(c, &id)?),
+    };
+    bot["computer_grants"] = match batch {
+        Some(b) => json!(b.computer_grants.get(&id).map(Vec::as_slice).unwrap_or(&[])),
+        None => json!(computer::grants(c, &id)?),
+    };
+    let single;
+    let (tools, threads) = match batch {
+        Some(b) => (&b.tool_grants, &b.thread_grants),
+        None => {
+            single = approvals::read_grants(c, Some(&id))?;
+            (&single.0, &single.1)
+        }
+    };
+    bot["tool_grants"] = json!(tools.get(&id).map(Vec::as_slice).unwrap_or_default());
+    bot["thread_grants"] = json!(threads.get(&id).map(Vec::as_slice).unwrap_or_default());
+    bot["queued_count"] = match batch {
+        Some(b) => json!(b.activity.get(&id).map_or(0, |a| a.queued)),
+        None => json!(c
+            .prepare_cached("SELECT count(*) FROM tasks WHERE bot_id=?1 AND status='queued'")?
+            .query_row([&id], |r| r.get::<_, i64>(0))?),
+    };
+    bot["pending_actions"] = match batch {
+        Some(b) => json!(b.pending_actions.get(&id).copied().unwrap_or(0)),
+        None => json!(approvals::pending_count(c, &id)?),
+    };
+    if bot["provider"] == rooms::PROVIDER {
+        bot["members"] = match batch {
+            Some(b) => json!(b.room_members.get(&id).map(Vec::as_slice).unwrap_or(&[])),
+            None => json!(rooms::members(c, &id)?
+                .into_iter()
+                .map(|m| m.0)
+                .collect::<Vec<_>>()),
+        };
+    }
+    let fallback;
+    let last = if let Some(last) = batch
+        .filter(|_| shared_main.is_none())
+        .and_then(|b| b.last_chats.get(&id))
+    {
+        last
+    } else {
+        let mut q = c.prepare_cached(&format!(
+            "SELECT {STATUS_COLUMNS} {PREVIEW_ROWS}
+             WHERE ce.bot_id=?1 AND (?2 IS NULL OR COALESCE(x.thread_id,'')=?2)
+               AND {VISIBLE} AND {STATUS_EVENT}
+             ORDER BY ce.id DESC"
+        ))?;
+        let mut rows = q.query(params![id, shared_main])?;
+        fallback = loop {
+            let Some(row) = rows.next()? else {
+                break LastChat::default();
+            };
+            if let Some(last) = last_chat(row)? {
+                break last;
+            }
+        };
+        &fallback
+    };
+    bot["last_preview"] = json!(last.preview);
+    bot["last_failed"] = last.failed.into();
+    bot["last_message_at"] = json!(last.message_at);
+    if let Some(alert) = last.routine_alert {
+        bot["routine_alert"] = alert.into();
+    }
+    Ok(bot)
+}
+pub(crate) fn strip_cat_actions(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("genmubot-cat-actions") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut skipping: Option<(char, usize)> = None;
+    for line in text.split_inclusive('\n') {
+        if let Some(fence) = skipping {
+            if genmubot_widget::reply::fence_closes(line, fence) {
+                skipping = None;
+            }
+            continue;
+        }
+        if let Some((marker, count)) = genmubot_widget::reply::fence_opens(line) {
+            let (start, _) = genmubot_widget::reply::spaced(line);
+            let info = start[count..].trim();
+            if info == "genmubot-cat-actions"
+                || info
+                    .strip_prefix("genmubot-cat-actions")
+                    .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+            {
+                skipping = Some((marker, count));
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// A Bot's reply as one line of words: a card in it reads as its text, never as JSON.
+/// Only for what a Bot wrote. A person's own message keeps a fence it quotes.
+pub fn plain_reply(text: &str) -> String {
+    let preview = text
+        .split_once("```genmubot-plan")
+        .map_or(text, |(intro, _)| intro);
+    let stripped = strip_cat_actions(preview);
+    plain(&genmubot_widget::reply::readable(&stripped))
+}
+/// A reply as one line of words, without its Markdown marks.
+// Known limit: a single `*` stays, it may be multiplication; a real parser if italics show up.
+pub fn plain(text: &str) -> String {
+    let stripped = strip_cat_actions(text);
+    let mut words = String::with_capacity(stripped.len().min(4096));
+    let mut first = true;
+    for line in stripped.lines().map(str::trim) {
+        let ruler = line.contains('-') && line.chars().all(|c| "|-: ".contains(c));
+        if line.is_empty() || line.starts_with("```") || ruler {
+            continue;
+        }
+        let line = match line.trim_start_matches('#').strip_prefix(' ') {
+            Some(title) if line.starts_with('#') => title,
+            _ => line,
+        };
+        let line = ["> ", "- ", "* ", "+ "]
+            .iter()
+            .find_map(|mark| line.strip_prefix(mark))
+            .unwrap_or(line);
+        let table;
+        let mut line = if line.starts_with('|') {
+            table = line
+                .split('|')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            table.as_str()
+        } else {
+            line
+        };
+        if !first {
+            words.push(' ');
+        }
+        first = false;
+        let start = words.len();
+        let mut nested;
+        // Keep each label, skipping the URL without shifting the unconsumed tail.
+        while let Some((label, link)) = line.split_once("](") {
+            let Some((_, rest)) = link.split_once(')') else {
+                break;
+            };
+            words.push_str(label);
+            line = &line[label.len()..];
+            let Some(open) = words[start..].rfind('[') else {
+                break;
+            };
+            let open = start + open;
+            let bang = usize::from(words[..open].ends_with('!'));
+            let left = open - bang;
+            words.replace_range(left..=open, "");
+            // A nested label can expose another ]( at either join.
+            if words[..left].ends_with(']') || words.ends_with(']') {
+                let mut tail = words.split_off(start);
+                tail.push_str(rest);
+                nested = tail;
+                line = &nested;
+            } else {
+                line = rest;
+            }
+        }
+        words.push_str(line);
+    }
+    for mark in ["**", "~~", "`"] {
+        if words.contains(mark) {
+            words = words.replace(mark, "");
+        }
+    }
+    words
+}
+fn private_dir(path: &FsPath) -> std::io::Result<()> {
+    crate::service::private_dir(&mut std::fs::DirBuilder::new()).create(path)
+}
+/// A new bot's `AGENTS.md` and `MEMORY.md` in each language the app shows: who it is, nothing
+/// else. How it works is in `memory::note`.
+pub const SEEDS: [(&str, &str, &str); 3] = [
+    (
+        "zh",
+        "# 人格\n\n你是用户可靠的长期助手。\n\n- 用用户的语言回答，先说结论。\n- 像熟悉的同事一样自然地说话，不打官腔，不说套话。\n- 建议要具体，说清依据，方便用户一句话拍板。\n",
+        "# 记忆\n",
+    ),
+    (
+        "ja",
+        "# 人格\n\nあなたはユーザーの頼れる長期アシスタントです。\n\n- ユーザーの言語で、結論から先に答えてください。\n- 気心の知れた同僚のように自然に話し、決まり文句や堅い言い回しは避けてください。\n- 提案は具体的に、根拠を添えて、ユーザーがひと言で決められるようにしてください。\n",
+        "# メモリー\n",
+    ),
+    (
+        "en",
+        "# Persona\n\nYou are the user's reliable long-term assistant.\n\n- Answer in the user's language, conclusion first.\n- Talk naturally, like a colleague who knows the user well; no stock phrases or stiff wording.\n- Make suggestions concrete and give the reasons, so the user can decide in one word.\n",
+        "# Memory\n",
+    ),
+];
+/// Which of `SEEDS` a language writes in: Traditional Chinese the Chinese one, the languages
+/// without their own the English one.
+pub fn seed_at(language: &str) -> usize {
+    let language = if language == "zh-Hant" {
+        "zh"
+    } else {
+        language
+    };
+    SEEDS
+        .iter()
+        .position(|(code, ..)| *code == language)
+        .unwrap_or(2)
+}
+/// The persona and memory a bot starts with in this language. It starts in adaptive Plain talk
+/// (`personality`): clear everyday language without unnecessary jargon, plus direct technical
+/// specifics (paths, line numbers, commands, root causes) on engineering and troubleshooting work.
+pub fn seed(language: &str) -> (String, &'static str) {
+    let (_, persona, memory) = SEEDS[seed_at(language)];
+    (
+        crate::personality::apply(persona, Some("plain"), language),
+        memory,
+    )
+}
+/// A bot's memory is plain files every engine reads the same way. Existing files are left alone.
+pub fn seed_workspace(project: &FsPath, language: &str) -> std::io::Result<()> {
+    let (persona, memory) = seed(language);
+    std::fs::create_dir_all(project.join("skills"))?;
+    for (file, text) in [
+        ("AGENTS.md", persona.as_str()),
+        ("CLAUDE.md", "@AGENTS.md\n"),
+        ("MEMORY.md", memory),
+        (
+            ".gitignore",
+            ".cursor/\n.agents/plugins/genmubot/\n.genmubot/\n",
+        ),
+    ] {
+        let path = project.join(file);
+        if !path.exists() {
+            std::fs::write(path, text)?;
+        }
+    }
+    Ok(())
+}
+
+/// Windows always, and elsewhere a computer with no Git to run (a Mac without the developer
+/// tools has only a stub that opens an install dialog).
+fn init_plain_repository(project: &FsPath) -> std::io::Result<()> {
+    // Only for a new, server-owned worktree. Write the standard unborn repository
+    // layout without invoking Git or applying a user template during startup.
+    let git = project.join(".git");
+    std::fs::create_dir(&git)?;
+    std::fs::create_dir(git.join("objects"))?;
+    std::fs::create_dir(git.join("refs"))?;
+    std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n")?;
+    std::fs::write(
+        git.join("config"),
+        format!(
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = {}\n\tbare = false\n\tlogallrefupdates = true\n",
+            cfg!(unix)
+        ),
+    )
+}
+
+/// A new Bot's own folder, named after it (`space::root`). In a team, `bots/` is Docker control's, shared with the person's group so their sandboxes
+/// write there, and each Bot's folder is named by its ID, which is what a run mounts.
+pub async fn workspace(a: &App, name: &str, id: &str) -> Result<PathBuf, ApiError> {
+    let team = a.in_team();
+    let root = a.workspace_root.clone();
+    let name = name.to_owned();
+    let id = id.to_owned();
+    let project = tokio::task::spawn_blocking(move || -> Result<PathBuf, ApiError> {
+        let root = &*root;
+        match private_dir(root) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(bad("没能创建 Bot 工作区的私有根目录")),
+        }
+        let metadata =
+            std::fs::symlink_metadata(root).map_err(|_| bad("没能检查 Bot 工作区的根目录"))?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err(bad("Bot 工作区的根目录必须是真实目录，不能是符号链接"));
+        }
+        #[cfg(unix)]
+        if !team {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o077 != 0 {
+                return Err(bad(
+                    "已有的 Bot 工作区根目录必须是私有的（0700），权限没有改动",
+                ));
+            }
+        }
+        let root = root
+            .canonicalize()
+            .map_err(|_| bad("没能解析 Bot 工作区的根目录"))?;
+        let project = if team {
+            // The group's, inherited from `bots/`; the umask leaves others nothing.
+            let project = root.join(&id);
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o770)
+                .create(&project)
+                .map_err(|_| bad("没能创建新的 Bot 工作区"))?;
+            project
+        } else {
+            let project = crate::space::root::free(&root, &name, None);
+            private_dir(&project).map_err(|_| bad("没能创建新的 Bot 私有工作区"))?;
+            project
+        };
+        #[cfg(windows)]
+        if init_plain_repository(&project).is_err() {
+            let _ = std::fs::remove_dir_all(&project);
+            return Err(bad("没能初始化新的 Bot 工作区，Bot 没有创建。"));
+        }
+        Ok(project)
+    })
+    .await
+    .map_err(|_| bad("没能创建新的 Bot 工作区"))??;
+    #[cfg(not(windows))]
+    if !init_workspace_git(a, &project).await {
+        let _ = tokio::fs::remove_dir_all(&project).await;
+        return Err(bad(
+            "无法初始化 Git，Bot 没有创建。请在服务器上安装 Git（没有发出模型请求）。",
+        ));
+    }
+    Ok(project)
+}
+
+/// A new folder of a Bot's own made a repository, as `workspace` makes one.
+pub async fn init_repository(a: &crate::App, project: &FsPath) -> bool {
+    #[cfg(windows)]
+    {
+        let _ = a;
+        init_plain_repository(project).is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        init_workspace_git(a, project).await
+    }
+}
+
+#[cfg(not(windows))]
+async fn init_workspace_git(a: &crate::App, project: &FsPath) -> bool {
+    if a.in_team() {
+        return run_git_init(a, project, "/usr/bin/git", true).await;
+    }
+    init_own_repository(a, project, "git").await
+}
+
+/// The owner's own computer may have no Git: the folder still becomes a repository.
+#[cfg(not(windows))]
+async fn init_own_repository(a: &crate::App, project: &FsPath, git: &str) -> bool {
+    (git_installed().await && run_git_init(a, project, git, false).await)
+        || init_plain_repository(project).is_ok()
+}
+
+/// macOS ships a `git` stub that, without the developer tools, opens an install dialog and
+/// fails. `xcode-select -p` answers the same question without the dialog.
+#[cfg(not(windows))]
+async fn git_installed() -> bool {
+    if !cfg!(target_os = "macos") {
+        return true;
+    }
+    tokio::process::Command::new("/usr/bin/xcode-select")
+        .arg("-p")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(not(windows))]
+async fn run_git_init(a: &crate::App, project: &FsPath, git: &str, member: bool) -> bool {
+    // Only initialize this newly-created owned directory. No hooks/templates or
+    // inherited GIT_DIR/GIT_WORK_TREE/config variables may target an existing repo.
+    let Ok(cmd) = a
+        .hooks
+        .execution()
+        .workload_command(a, git.as_ref(), Some(project))
+    else {
+        return false;
+    };
+    let mut cmd = tokio::process::Command::from(cmd);
+    if !member {
+        cmd.env_clear();
+        if let Some(path) = crate::service::resolved_path() {
+            cmd.env("PATH", path);
+        }
+    }
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "init",
+            "--quiet",
+            "--initial-branch=main",
+            "--template=",
+        ])
+        .current_dir(project)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.status()).await;
+    matches!(result, Ok(Ok(status)) if status.success())
+}
+pub fn installed_bot_engines(catalog: &Value, team: bool) -> impl Iterator<Item = &str> {
+    catalog
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|runner| runner["installed"] == true && runner["enabled"] == true)
+        .filter_map(|runner| runner["id"].as_str())
+        // A team's turns run OpenCode only on the company's OpenCode models, not a default.
+        .filter(move |id| !(team && *id == "opencode"))
+}
+
+/// Seeds the main bot on the first CLI that can already answer, else the first one installed.
+/// None installed, it waits for the owner to choose free models (OpenCode) or their own
+/// subscription when they first sign in.
+pub async fn ensure_main(a: &App) -> Result<(), ApiError> {
+    if main_bot(&a.db.lock().unwrap())?.is_some() {
+        // Older releases created seeded and custom bots through the same path.
+        // Leave their records alone: the owner can transfer the main role.
+        return Ok(());
+    }
+    // Only first launch needs to choose a CLI. Wait for the same PATH used by turns.
+    crate::service::wait_terminal_path().await;
+    let catalog = runner::catalog(a);
+    let mut provider = None;
+    for id in installed_bot_engines(&catalog, a.in_team()) {
+        if providers::signed_in(a, id).await == Some(true) {
+            provider = Some(id);
+            break;
+        }
+        provider = provider.or(Some(id));
+    }
+    #[cfg(windows)]
+    let provider = provider.or(Some("codex"));
+    let bot = NewBot {
+        purpose: String::new(),
+        idempotency_key: None,
+        name: "genmubot".into(),
+        provider: provider.map(str::to_owned),
+        vendor: None,
+        project: None,
+        avatar_shape: shape(),
+        avatar_emoji: emoji(),
+        avatar_angle: ANGLE,
+        avatar_body: String::new(),
+        avatar_face: String::new(),
+        avatar_material: String::new(),
+    };
+    create_inner(a.clone(), bot, true, true, |_| Ok(()))
+        .await
+        .map(drop)
+}
+
+const MAIN_GREETED_SETTING: &str = "main_bot_greeted";
+
+const MAIN_GREETINGS: [(&str, &str); 3] = [
+    (
+        "zh",
+        "你好，我是你的主 Bot。今天想做什么？
+
+你可以直接发来会议记录，或告诉我{资料空间}里的文件名，再说一句“帮我列出待办和负责人”。",
+    ),
+    (
+        "ja",
+        "こんにちは、メイン Bot です。今日は何から始めましょうか？
+
+たとえば、議事録を貼り付けて「やることと担当者を一覧にして」と頼んでみてください。{资料空间}にある議事録なら、ファイル名を伝えるだけで大丈夫です。",
+    ),
+    (
+        "en",
+        "Hi, I'm your Main Bot. What would you like to work on today?
+
+Try pasting meeting notes or naming a file in {资料空间}. Then ask me to list the action items and who’s responsible for each one.",
+    ),
+];
+
+fn main_greeting(language: &str) -> String {
+    let written = match language {
+        "zh-Hant" => "zh",
+        "zh" | "ja" => language,
+        _ => "en",
+    };
+    let (_, text) = MAIN_GREETINGS
+        .iter()
+        .find(|(code, _)| *code == written)
+        .unwrap_or(&MAIN_GREETINGS[0]);
+    let marks = if written == "en" {
+        ["**", "**"]
+    } else {
+        ["「", "」"]
+    };
+    cat::labelled(text, language, marks)
+}
+
+/// Greets the owner once in the main Bot's first chat as soon as the app has chosen a language.
+/// Existing main Bots that already have messages are marked greeted without inserting anything.
+pub async fn welcome_main(a: &App) -> Result<(), ApiError> {
+    if a.shared() {
+        return Ok(());
+    }
+    let due = |c: &Connection| -> rusqlite::Result<Option<(String, &'static str)>> {
+        let greeted = crate::memory::setting(c, MAIN_GREETED_SETTING)?;
+        if greeted.as_deref() == Some("1") {
+            return Ok(None);
+        }
+        Ok(main_bot(c)?.zip(settings::language(c).map(|(code, _)| code)))
+    };
+    if due(&a.read_db())?.is_none() {
+        return Ok(());
+    }
+    let _one = a.cat_claim.lock().await;
+    let mut c = a.db.lock().unwrap();
+    let Some((id, language)) = due(&c)? else {
+        return Ok(());
+    };
+    let has_messages: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bot_messages WHERE bot_id=?1)",
+        [&id],
+        |r| r.get(0),
+    )?;
+    if !has_messages {
+        bot_workbench::remark(a, &mut c, &id, 0, &main_greeting(language), None)?;
+    }
+    settings::set(&c, MAIN_GREETED_SETTING, "1")?;
+    Ok(())
+}
+pub async fn create(a: App, b: NewBot) -> ApiResult {
+    create_inner(a, b, false, false, |_| Ok(())).await
+}
+/// What a new Bot does once it knows its job: gets the service it needs connected without waiting
+/// to be told, so the owner's first request does not fail for want of a login.
+pub(crate) const CONNECT_FIRST: &str = "如果这些事离不开某个外部服务（账号、后台、接口、线上仓库等），同一轮接着办好接入，不要等主人开口：已经连好的，用一次只读请求确认能用；没连好的，调用 ask_user，connector 填服务名，请主人点一下去连接；Genmubot 没有这个连接器时，改用 secret 弹安全输入框，question 里写清这个值在哪里拿。要接好几个就先接最要紧的，接好再问下一个。主人连好或填好后，马上用一次只读请求验证，一句话说结果；主人跳过就一句话说清缺了它哪些事做不了，不再追问。用不到外部服务就别提。";
+/// A new Bot opens its chat by itself: from its name and what it knows of the owner it guesses
+/// what it is for, says hello and asks, as a question card, what it should take on. Then it asks
+/// for the connection that needs (`CONNECT_FIRST`). Asked once
+/// per Bot; a retried create finds the message already there. A team Bot asks the admin who made
+/// it (`author`), so their answer typed in the chat closes the question too. The freshly made
+/// Bot may carry the initial `thread` selected by the creator.
+pub fn greet(
+    a: &App,
+    bot: &Value,
+    author: Option<&(String, String)>,
+    purpose: &str,
+) -> Result<(), ApiError> {
+    greet_from(a, bot, author, None, purpose)
+}
+/// `guest`: whether someone other than the workbench's owner made it (`workbench_guest`).
+pub fn greet_from(
+    a: &App,
+    bot: &Value,
+    author: Option<&(String, String)>,
+    guest: Option<bool>,
+    purpose: &str,
+) -> Result<(), ApiError> {
+    let (Some(id), Some(name)) = (bot["id"].as_str(), bot["name"].as_str()) else {
+        return Ok(());
+    };
+    // The dialog takes at most 4000 characters; a direct caller gets the same.
+    let purpose: String = purpose.trim().chars().take(4000).collect();
+    let prompt = if !purpose.is_empty() {
+        format!(
+            "（Genmubot 发给你的开场，用户看不到这条。）你是刚建好的 Bot，名字叫「{name}」。主人建你时写了要你帮忙做的事：\n\n{purpose}\n\n把这些职责用一两句写在 AGENTS.md 开头（别的 Bot 靠这几句知道什么事该找你）。然后用你自己的口吻打个招呼，一两句说你会负责什么，不要问主人还想让你做什么。{CONNECT_FIRST}除此之外不要动手做别的事。"
+        )
+    } else {
+        format!(
+        "（Genmubot 发给你的开场，用户看不到这条。）你是刚建好的 Bot，名字叫「{name}」。结合名字和你知道的主人情况（共享记忆），想想主人建你大概要做什么。然后只调用一次 ask_user，只问一个问题：question 用你自己的口吻先打个招呼，用一两句说你理解的用途，再问主人具体想让你负责哪些事；options 给 3 到 4 个具体的负责内容，每个几个字，multiple 设为 true。不要另写文字，也不要动手做别的事。主人回答后，把定下来的职责用一两句写在 AGENTS.md 开头（别的 Bot 靠这几句知道什么事该找你），再简短确认一句。{CONNECT_FIRST}"
+    )
+    };
+    let mut c = a.db.lock().unwrap();
+    bot_workbench::enqueue_greeting(
+        a,
+        &mut c,
+        id,
+        &prompt,
+        author,
+        guest,
+        bot["thread"].as_str().unwrap_or_default(),
+    )?;
+    drop(c);
+    bot_workbench::drain(a, id);
+    Ok(())
+}
+pub(crate) async fn create_cat(
+    a: App,
+    b: NewBot,
+    initialize: impl FnOnce(&Connection, &str) -> Result<(), ApiError>,
+) -> ApiResult {
+    create_initialized(a, b, true, false, |_| Ok(()), initialize).await
+}
+/// Prepare a new managed workspace before making the bot visible in the database.
+pub async fn create_with_workspace(
+    a: App,
+    mut b: NewBot,
+    prepare: impl FnOnce(&FsPath) -> Result<(), ApiError>,
+) -> ApiResult {
+    b.project = None;
+    create_inner(a, b, false, false, prepare).await
+}
+/// Commit a managed Bot and its dependent state together.
+pub async fn create_with_workspace_and_state(
+    a: App,
+    mut b: NewBot,
+    prepare: impl FnOnce(&FsPath) -> Result<(), ApiError>,
+    initialize: impl FnOnce(&Connection, &str) -> Result<(), ApiError>,
+) -> ApiResult {
+    b.project = None;
+    create_initialized(a, b, false, false, prepare, initialize).await
+}
+async fn create_inner(
+    a: App,
+    b: NewBot,
+    builtin: bool,
+    system: bool,
+    prepare: impl FnOnce(&FsPath) -> Result<(), ApiError>,
+) -> ApiResult {
+    create_initialized(a, b, builtin, system, prepare, |_, _| Ok(())).await
+}
+async fn create_initialized(
+    a: App,
+    b: NewBot,
+    builtin: bool,
+    system: bool,
+    prepare: impl FnOnce(&FsPath) -> Result<(), ApiError>,
+    initialize: impl FnOnce(&Connection, &str) -> Result<(), ApiError>,
+) -> ApiResult {
+    let provider = b
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned);
+    let vendor = b
+        .vendor
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    if b.name.trim().is_empty() || b.name.len() > 100 {
+        return Err(bad("请填写有效的名字（1–100 字节）并选择引擎"));
+    }
+    if let Some(ref p) = provider {
+        if !runner::known(p) {
+            return Err(bad("未知的引擎"));
+        }
+        if !runner::enabled(p) {
+            return Err(bad(runner::UNAVAILABLE));
+        }
+        if a.in_team()
+            && !a.hooks.policy().company_models(&a)
+            && p == "opencode"
+            && !(vendor.as_deref() == Some(providers::OPENCODE_CONSOLE)
+                && a.hooks.execution().team_opencode(&a))
+        {
+            return Err(bad(providers::TEAM_OPENCODE_COMPANY_ONLY));
+        }
+    }
+    if let Some(ref v) = vendor {
+        if !valid_choice(v) {
+            return Err(bad("模型设置无效"));
+        }
+        if provider.is_none() {
+            return Err(bad("选择模型供应商时必须指定引擎"));
+        }
+        if a.hooks.policy().company_models(&a) && !builtin {
+            return Err(bad(providers::COMPANY_MODEL_REQUIRED));
+        }
+        if providers::vendor_engine(&a.db.lock().unwrap(), v)?.as_deref() != provider.as_deref() {
+            return Err(bad("这个供应商用的是另一个 CLI"));
+        }
+    }
+    if let Some(ref p) = provider {
+        if !a.hooks.policy().company_models(&a) {
+            let choice = ModelChoice {
+                vendor: vendor.clone(),
+                ..Default::default()
+            };
+            providers::validate_choice(&a, p, &choice)
+                .await
+                .map_err(bad)?;
+        }
+    }
+    if !valid_emoji(&b.avatar_emoji) {
+        return Err(bad("请选一个支持的 Unicode 表情"));
+    }
+    if !valid_shape(&b.avatar_shape)
+        || !valid_angle(b.avatar_angle)
+        || !valid_tint(&b.avatar_body)
+        || !valid_tint(&b.avatar_face)
+        || !valid_material(&b.avatar_material)
+    {
+        return Err(bad("未知的头像形状或颜色"));
+    }
+    if b.idempotency_key
+        .as_ref()
+        .is_some_and(|k| k.is_empty() || k.len() > 200)
+    {
+        return Err(bad("Bot 的幂等键无效"));
+    }
+    let _gate = a.bot_creation.lock().await;
+    if a.shutting_down.load(Ordering::SeqCst) {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "服务器正在关闭".into(),
+        ));
+    }
+    let explicit = match b.project.as_deref() {
+        Some(p) => {
+            let canonical = tokio::fs::canonicalize(p)
+                .await
+                .map_err(|_| bad("项目必须是服务器上已有的目录"))?;
+            let meta = tokio::fs::metadata(&canonical)
+                .await
+                .map_err(|_| bad("项目必须是目录"))?;
+            if !meta.is_dir() {
+                return Err(bad("项目必须是目录"));
+            }
+            Some(canonical)
+        }
+        None => None,
+    };
+    // A member's Bot runs only in a workspace made here, and its file routes read whatever
+    // directory it names: the service's own data and the company folders included.
+    if explicit.is_some() && a.in_team() {
+        return Err(bad("Bot 的工作目录不能自己指定"));
+    }
+    let mut payload_map = json!({
+        "name": b.name.trim(), "provider": provider, "project": explicit,
+        "avatar_shape": b.avatar_shape,
+        "avatar_emoji": b.avatar_emoji, "avatar_angle": b.avatar_angle,
+        "avatar_body": b.avatar_body, "avatar_face": b.avatar_face,
+        "avatar_material": b.avatar_material,
+    });
+    if let Some(ref v) = vendor {
+        payload_map["vendor"] = json!(v);
+    }
+    let payload = payload_map.to_string();
+    if let Some(key) = &b.idempotency_key {
+        let c = a.db.lock().unwrap();
+        if let Ok((id, previous)) = c.query_row(
+            "SELECT bot_id,payload FROM bot_requests WHERE key=?1",
+            [key],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        ) {
+            if previous != payload {
+                return Err(conflict("这个 Bot 键已用于不同的内容"));
+            }
+            let mut bot = bot_workbench::bot(&a, &c, &id)?;
+            task_context::enrich(&a, &c, &mut bot)?;
+            return Ok(Json(bot));
+        }
+    }
+    let id = Uuid::new_v4().to_string();
+    let managed = explicit.is_none();
+    let project = match explicit {
+        Some(p) => p,
+        None => {
+            let project = workspace(&a, b.name.trim(), &id).await?;
+            let language = settings::language(&a.read_db()).map_or("zh", |(code, _)| code);
+            let seed_path = project.clone();
+            let seeded = tokio::task::spawn_blocking(move || seed_workspace(&seed_path, language))
+                .await
+                .map_err(|_| bad("没能准备 Bot 的工作区"))
+                .and_then(|res| res.map_err(|_| bad("没能准备 Bot 的工作区")));
+            let prepared = seeded.and_then(|()| prepare(&project));
+            if let Err(error) = prepared {
+                let _ = tokio::fs::remove_dir_all(&project).await;
+                return Err(error);
+            }
+            project
+        }
+    };
+    let result = (|| -> ApiResult {
+        let mut c = a.db.lock().unwrap();
+        let tx = c.transaction()?;
+        if a.shutting_down.load(Ordering::SeqCst) {
+            return Err(ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "服务器正在关闭".into(),
+            ));
+        }
+        tx.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES(?1,?2,COALESCE(?3,(SELECT value FROM app_settings WHERE key='default_provider' AND value!='gemini'),(SELECT b.provider FROM bots b JOIN bot_metadata m ON m.bot_id=b.id WHERE m.is_main=1),'codex'),?4)",
+            params![id, b.name.trim(), provider, project.to_string_lossy()],
+        )?;
+        let initial_model = vendor
+            .as_deref()
+            .and_then(|v| providers::initial_vendor_model(&tx, v));
+        tx.execute(
+            "INSERT INTO bot_metadata(bot_id,avatar_shape,avatar_emoji,avatar_angle,avatar_body,avatar_face,avatar_material,vendor,model) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                id,
+                b.avatar_shape,
+                b.avatar_emoji,
+                b.avatar_angle,
+                b.avatar_body,
+                b.avatar_face,
+                b.avatar_material,
+                vendor,
+                initial_model
+            ],
+        )?;
+        if provider.is_none() && !a.hooks.policy().company_models(&a) {
+            tx.execute(
+                "UPDATE bot_metadata SET (model,effort,speed,vendor)=(SELECT model,effort,speed,vendor FROM bot_metadata WHERE is_main=1) WHERE bot_id=?1 AND (SELECT provider FROM bots WHERE id=?1) IS (SELECT b.provider FROM bots b JOIN bot_metadata m ON m.bot_id=b.id WHERE m.is_main=1)",
+                [&id],
+            )?;
+        }
+        // Opening Help in an empty workbench must leave the main slot for the first Bot.
+        if !builtin || system {
+            tx.execute(
+                "UPDATE bot_metadata SET is_main=1 WHERE bot_id=?1 AND NOT EXISTS (SELECT 1 FROM bot_metadata WHERE is_main=1)",
+                [&id],
+            )?;
+        }
+        if managed {
+            tx.execute(
+                "INSERT INTO managed_bot_workspaces(bot_id,project) VALUES(?1,?2)",
+                params![id, project.to_string_lossy()],
+            )?;
+        }
+        if let Some(key) = b.idempotency_key {
+            tx.execute(
+                "INSERT INTO bot_requests(key,bot_id,payload) VALUES(?1,?2,?3)",
+                params![key, id, payload],
+            )?;
+        }
+        initialize(&tx, &id)?;
+        if a.hooks.policy().company_models(&a) && !a.shared() && !builtin {
+            if let Some(engine) = providers::company_default_engine(&a, &tx)? {
+                tx.execute(
+                    "UPDATE bots SET provider=?2 WHERE id=?1",
+                    params![id, engine],
+                )?;
+            }
+        }
+        let mut bot = bot_workbench::bot(&a, &tx, &id)?;
+        task_context::enrich(&a, &tx, &mut bot)?;
+        tx.commit()?;
+        a.sync.bump_bots();
+        Ok(Json(bot))
+    })();
+    if result.is_err() && managed {
+        let _ = tokio::fs::remove_dir_all(&project).await;
+    }
+    result
+}
+pub async fn groups(State(a): State<App>) -> ApiResult {
+    let c = a.read_db();
+    let mut q = c.prepare_cached("SELECT id,name FROM bot_groups ORDER BY rowid")?;
+    let mut groups = vec![json!({"id":null,"name":"未分组"})];
+    groups.extend(
+        q.query_map([], |r| {
+            Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?}))
+        })?
+        .collect::<Result<Vec<_>, _>>()?,
+    );
+    Ok(Json(json!({"groups":groups})))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewGroup {
+    name: String,
+}
+pub async fn create_group(State(a): State<App>, Json(g): Json<NewGroup>) -> ApiResult {
+    let name = g.name.trim();
+    if name.is_empty() || name.len() > 100 {
+        return Err(bad("分组名须为 1–100 字节"));
+    }
+    let id = Uuid::new_v4().to_string();
+    a.db.lock().unwrap().execute(
+        "INSERT INTO bot_groups(id,name) VALUES(?1,?2)",
+        params![id, name],
+    )?;
+    a.sync.bump_groups();
+    Ok(Json(json!({"id":id,"name":name})))
+}
+pub async fn delete_group(State(a): State<App>, Path(id): Path<String>) -> ApiResult {
+    let mut c = a.db.lock().unwrap();
+    let tx = c.transaction()?;
+    tx.execute(
+        "UPDATE bot_metadata SET group_id=NULL WHERE group_id=?1",
+        [&id],
+    )?;
+    let deleted = tx.execute("DELETE FROM bot_groups WHERE id=?1", [&id])?;
+    tx.commit()?;
+    a.sync.bump_groups();
+    a.sync.bump_bots();
+    Ok(Json(json!({"deleted":deleted == 1})))
+}
+/// Hides the bot from the app and stops its schedules; its data stays on disk.
+pub async fn delete(State(a): State<App>, Path(id): Path<String>) -> ApiResult {
+    let mut c = a.db.lock().unwrap();
+    // The entry may need to finish cleaning up this Bot after a storage failure.
+    if a.shared()
+        && c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_metadata WHERE bot_id=?1 AND deleted_at IS NOT NULL)",
+            [&id],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(Json(json!({"deleted":true,"id":id})));
+    }
+    check_delete(&a, &c, &id)?;
+    let tx = c.transaction()?;
+    let rooms = mark_deleted(&tx, &id)?;
+    tx.commit()?;
+    a.warm_pool.evict_bot(&id);
+    computer::close_bot_shell(&id);
+    a.sync.remove_chat(&id);
+    for room in rooms {
+        a.sync.bump_chat(&room);
+    }
+    a.sync.bump_bots();
+    // Its widgets went to the main Bot.
+    a.sync.bump_islands();
+    a.sync.bump_waiting();
+    Ok(Json(json!({"deleted":true,"id":id})))
+}
+
+fn check_delete(a: &App, c: &Connection, id: &str) -> Result<Value, ApiError> {
+    let bot = bot_workbench::bot(a, c, id)?;
+    if let Some(reason) = task_context::change_blocker(a, c, id)? {
+        return Err(conflict(reason));
+    }
+    if bot["main"] == true {
+        return Err(conflict("请先选另一个主 Bot"));
+    }
+    if !bot["special"].is_null() {
+        return Err(conflict("这个 Bot 不能删除，可以隐藏"));
+    }
+    Ok(bot)
+}
+
+/// Returns the rooms whose plan a card of this Bot was holding up, to refresh after the commit.
+fn mark_deleted(tx: &Connection, id: &str) -> rusqlite::Result<Vec<String>> {
+    tx.execute(
+        "INSERT OR IGNORE INTO bot_metadata(bot_id) VALUES(?1)",
+        [id],
+    )?;
+    tx.execute(
+        "UPDATE bot_metadata SET deleted_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE bot_id=?1",
+        [id],
+    )?;
+    tx.execute("UPDATE routines SET enabled=0 WHERE bot_id=?1", [id])?;
+    tx.execute("DELETE FROM bot_backgrounds WHERE bot_id=?1", [id])?;
+    tx.execute(
+        "UPDATE islands SET bot_id=COALESCE((SELECT bot_id FROM bot_metadata WHERE is_main=1 AND deleted_at IS NULL),bot_id) WHERE bot_id=?1",
+        [id],
+    )?;
+    let cards = tx
+        .prepare("SELECT task_id,id FROM connector_actions WHERE bot_id=?1 AND status='pending'")?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+    let mut rooms = Vec::new();
+    for (task, card) in cards {
+        rooms.extend(approvals::cancel_action_settling(tx, &task, &card)?);
+    }
+    Ok(rooms)
+}
+
+fn workspace_to_delete(
+    a: &App,
+    c: &Connection,
+    id: &str,
+    project: &str,
+) -> Result<PathBuf, ApiError> {
+    let registered: Option<String> = c
+        .query_row(
+            "SELECT project FROM managed_bot_workspaces WHERE bot_id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if registered.as_deref() != Some(project) {
+        return Err(conflict(
+            "只能连同 Genmubot 为这个 Bot 创建的工作目录一起删除。",
+        ));
+    }
+    let invalid = || conflict("无法确认这个 Bot 的工作目录，文件没有删除。");
+    let root = a.workspace_root.canonicalize().map_err(|_| invalid())?;
+    let path = FsPath::new(project);
+    if path.parent() != Some(root.as_path()) {
+        return Err(invalid());
+    }
+    match path.symlink_metadata() {
+        Ok(metadata)
+            if metadata.is_dir()
+                && !attachments::workspace_files::is_link(&metadata)
+                && managed_project(a, c, id, project).is_some() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Err(invalid()),
+    }
+    let mut other = c.prepare("SELECT project FROM bots WHERE id<>?1 AND project<>''")?;
+    for project in other.query_map([id], |row| row.get::<_, String>(0))? {
+        let other = PathBuf::from(project?);
+        let other = other.canonicalize().unwrap_or(other);
+        if other.starts_with(path) || path.starts_with(other) {
+            return Err(conflict("这个工作目录也由其他 Bot 使用，文件没有删除。"));
+        }
+    }
+    Ok(path.to_owned())
+}
+
+/// Each path was derived from the Bot's recorded workspaces. Never follow a substituted link.
+fn bot_owned_directory(
+    path: &FsPath,
+) -> Result<attachments::workspace_files::PinnedPath, ApiError> {
+    let invalid = || conflict("无法确认这个 Bot 的工作目录，文件没有删除。");
+    let pinned = attachments::workspace_files::PinnedPath::entry(path).map_err(|_| invalid())?;
+    match pinned.as_path().symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() && !attachments::workspace_files::is_link(&metadata) => {
+            Ok(pinned)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(pinned),
+        _ => Err(invalid()),
+    }
+}
+
+fn delete_bot_directory(path: &attachments::workspace_files::PinnedPath) -> Result<(), ApiError> {
+    match crate::backup::remove_tree(path.as_path()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(conflict("没能删除所有 Bot 文件，请重试。")),
+    }
+}
+
+/// The folders of a Bot being deleted, each with the name beside it that it is moved to.
+type Aside = Vec<(PathBuf, PathBuf)>;
+
+fn aside_key(id: &str) -> String {
+    format!("bot_files_aside:{id}")
+}
+
+fn moved_aside(c: &Connection, id: &str) -> rusqlite::Result<Aside> {
+    Ok(crate::memory::setting(c, &aside_key(id))?
+        .and_then(|saved| serde_json::from_str(&saved).ok())
+        .unwrap_or_default())
+}
+
+/// The folders of a deletion that was cut off moved with their root (`backup::rewrite`).
+pub fn move_aside_records(
+    c: &Connection,
+    moved: impl Fn(&str) -> Option<String>,
+) -> rusqlite::Result<()> {
+    if !crate::schema::table_exists(c, "app_settings")? {
+        return Ok(());
+    }
+    let ids = c
+        .prepare("SELECT substr(key,17) FROM app_settings WHERE key GLOB 'bot_files_aside:*'")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    let follow = |path: PathBuf| moved(&path.to_string_lossy()).map_or(path, PathBuf::from);
+    for id in ids {
+        let aside: Aside = moved_aside(c, &id)?
+            .into_iter()
+            .map(|(path, beside)| (follow(path), follow(beside)))
+            .collect();
+        settings::set(c, &aside_key(&id), &json!(aside).to_string())?;
+    }
+    Ok(())
+}
+
+fn rename_bot_directory(from: &FsPath, to: &FsPath) -> Result<(), ApiError> {
+    let pinned = bot_owned_directory(from)?;
+    let beside = pinned
+        .as_path()
+        .with_file_name(to.file_name().unwrap_or_default());
+    match std::fs::rename(pinned.as_path(), beside) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(conflict("没能删除所有 Bot 文件，请重试。"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Erases what a finished deletion moved aside, or puts it back. Whether nothing is left to do.
+fn settle_aside(aside: &Aside, deleted: bool) -> bool {
+    aside.iter().rev().fold(true, |settled, (path, moved)| {
+        let done = if deleted {
+            bot_owned_directory(moved).and_then(|directory| delete_bot_directory(&directory))
+        } else {
+            rename_bot_directory(moved, path)
+        };
+        done.is_ok() && settled
+    })
+}
+
+fn forget_aside(c: &Connection, id: &str) -> rusqlite::Result<usize> {
+    c.execute("DELETE FROM app_settings WHERE key=?1", [aside_key(id)])
+}
+
+/// What is left of a deletion once it is committed: the versions of the Bot's files, then the
+/// folders moved aside.
+fn finish_purge(a: &App, id: &str, aside: &Aside) -> rusqlite::Result<()> {
+    if let Some(keep) = &a.space.live.keep {
+        crate::space::keep::forget(keep, &format!("bots/{id}"));
+    }
+    if settle_aside(aside, true) {
+        forget_aside(&a.db.lock().unwrap(), id)?;
+    }
+    Ok(())
+}
+
+/// Finishes the deletions a crash or a failed erase left half done. Runs before any Bot does.
+pub fn resume_purges(a: &App) -> rusqlite::Result<()> {
+    let c = a.db.lock().unwrap();
+    let left = c
+        .prepare(
+            "SELECT id,EXISTS(SELECT 1 FROM app_settings WHERE key='bot_files_deleted:'||id)
+             FROM (SELECT substr(key,17) id FROM app_settings WHERE key GLOB 'bot_files_aside:*')",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(String, bool)>>>()?;
+    for (id, deleted) in left {
+        let aside = moved_aside(&c, &id)?;
+        if !deleted {
+            if settle_aside(&aside, false) {
+                forget_aside(&c, &id)?;
+            }
+            continue;
+        }
+        let a = a.clone();
+        std::thread::spawn(move || {
+            let _ = finish_purge(&a, &id, &aside);
+        });
+    }
+    Ok(())
+}
+
+/// The central workbench stores named and per-author conversation homes beside the project.
+fn conversation_directories(a: &App, c: &Connection, bot: &str) -> Result<Vec<PathBuf>, ApiError> {
+    if !a.shared() {
+        return Ok(Vec::new());
+    }
+    let mut listed = c.prepare(
+        "SELECT id FROM bot_threads WHERE bot_id=?1
+         UNION SELECT x.thread_id FROM thread_tasks x JOIN tasks t ON t.id=x.task_id WHERE t.bot_id=?1",
+    )?;
+    let mut threads = std::collections::HashSet::new();
+    let mut paths = std::collections::BTreeSet::new();
+    for thread in listed.query_map([bot], |row| row.get::<_, String>(0))? {
+        let thread = thread?;
+        let alias = a.hooks.execution().tab_home_alias(&thread);
+        let shared: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_threads WHERE id IN (?2,?3) AND bot_id<>?1
+               UNION ALL SELECT 1 FROM thread_tasks x JOIN tasks t ON t.id=x.task_id
+                 WHERE x.thread_id IN (?2,?3) AND t.bot_id<>?1
+               UNION ALL SELECT 1 FROM attachment_threads x JOIN attachments a ON a.id=x.attachment_id
+                 WHERE x.thread_id IN (?2,?3) AND a.bot_id<>?1)",
+            params![bot, thread, alias],
+            |row| row.get(0),
+        )?;
+        if !shared {
+            if let Some(home) = attachments::attachment_home(a, &thread)? {
+                paths.insert(home);
+            }
+            threads.insert(thread);
+        }
+    }
+    let mut tasks = c.prepare(
+        "SELECT t.id,COALESCE(x.thread_id,'') FROM tasks t
+         LEFT JOIN thread_tasks x ON x.task_id=t.id WHERE t.bot_id=?1",
+    )?;
+    for task in tasks.query_map([bot], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })? {
+        let (task, thread) = task?;
+        if thread.is_empty() || threads.contains(&thread) {
+            let home = a.hooks.execution().task_home(a, c, bot, &task)?;
+            let home = home.filter(|home| {
+                home.parent() == Some(&*a.profile.home) && home.file_name().is_some()
+            });
+            paths.insert(
+                home.ok_or_else(|| conflict("无法确认这个 Bot 的工作目录，文件没有删除。"))?,
+            );
+        }
+    }
+
+    // An unsent draft may not own its entire tab yet. In a shared tab, erase only this Bot's
+    // own attachments. Each upload has its own directory named by its attachment ID.
+    let mut uploads = c.prepare(
+        "SELECT a.id,a.filename,a.stored_path,x.thread_id FROM attachments a
+         JOIN attachment_threads x ON a.id=x.attachment_id
+         WHERE a.bot_id=?1 AND a.stored_path IS NOT NULL",
+    )?;
+    for upload in uploads.query_map([bot], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    })? {
+        let (id, filename, stored, thread) = upload?;
+        let Some(home) = attachments::attachment_home(a, &thread)? else {
+            continue;
+        };
+        if paths.contains(&home) {
+            continue;
+        }
+        let parent = home.join(attachments::ATTACHMENTS);
+        let folder = parent.join(&id);
+        let filename = FsPath::new(&filename);
+        if Uuid::parse_str(&id).is_err()
+            || filename.file_name() != Some(filename.as_os_str())
+            || folder.join(filename) != FsPath::new(&stored)
+        {
+            return Err(conflict("无法确认这个 Bot 的工作目录，文件没有删除。"));
+        }
+        let mut present = true;
+        for ancestor in [&home, &home.join(".genmubot"), &parent] {
+            match ancestor.symlink_metadata() {
+                Ok(metadata)
+                    if metadata.is_dir() && !attachments::workspace_files::is_link(&metadata) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    present = false;
+                    break;
+                }
+                _ => return Err(conflict("无法确认这个 Bot 的工作目录，文件没有删除。")),
+            }
+        }
+        if present {
+            paths.insert(folder);
+        }
+    }
+    Ok(paths.into_iter().collect())
+}
+
+fn bot_file_directories(
+    a: &App,
+    c: &Connection,
+    id: &str,
+    project: &FsPath,
+) -> Result<Vec<PathBuf>, ApiError> {
+    let mut paths = conversation_directories(a, c, id)?;
+    paths.push(project.to_owned());
+    // Kept outside them: earlier contents of their files, and the runs' own transcripts.
+    let data = a.data_dir();
+    let stores: Vec<_> = paths
+        .iter()
+        .flat_map(|path| [path.clone(), path.join(attachments::WORK)])
+        .map(|path| crate::checkpoints::store(&data, &path))
+        .chain([
+            crate::runner::api_sessions_dir(&data, Some(id), project),
+            crate::runner::gemini_sessions_dir(&data, Some(id), project),
+        ])
+        .filter(|path| path.exists())
+        .collect();
+    paths.extend(stores);
+    // The browser's cookies: its sign-ins go with the Bot.
+    if let Ok(profile) = a.virtual_browser.bot_profile_dir(id) {
+        if profile.exists() {
+            paths.push(profile);
+        }
+    }
+    for path in &paths {
+        bot_owned_directory(path)?;
+    }
+    Ok(paths)
+}
+
+/// Erase just the file locations this workbench owns for a Bot before hiding it.
+pub async fn delete_with_files(State(a): State<App>, Path(id): Path<String>) -> ApiResult {
+    // Keep the deletion fence alive if the client times out while a node is erasing its copy.
+    tokio::spawn(purge_files(a, id))
+        .await
+        .map_err(|_| conflict("没能删除所有 Bot 文件，请重试。"))?
+}
+
+async fn purge_files(a: App, id: String) -> ApiResult {
+    let creation = a.bot_creation.clone().lock_owned().await;
+    let success = |id: &str| Json(json!({"deleted":true,"id":id,"files_deleted":true}));
+    let (project, purge) = {
+        let c = a.db.lock().unwrap();
+        // The entry can retry its metadata and vault cleanup after a lost response.
+        let finished = crate::memory::setting(&c, &format!("bot_files_deleted:{id}"))?;
+        if finished.as_deref() == Some("1") {
+            return Ok(success(&id));
+        }
+        let bot = check_delete(&a, &c, &id)?;
+        if a.hooks.execution().move_status(&a, &c, &id)?.is_some() {
+            return Err(conflict(
+                "这个 Bot 有未完成的文件夹复制，请先处理后再删除文件。",
+            ));
+        }
+        let project = workspace_to_delete(&a, &c, &id, bot["project"].as_str().unwrap_or(""))?;
+        let purge = a.hooks.execution().hold_purge(&a, &id, &project)?;
+        bot_file_directories(&a, &c, &id, &project)?;
+        (project, purge)
+    };
+
+    if let Some(purge) = &purge {
+        purge.erase_copies().await?;
+    }
+    // An open page would write its cookies again when it closes.
+    let _ = a.virtual_browser.close_surface(&id).await;
+
+    tokio::task::spawn_blocking(move || -> ApiResult {
+        // A client disconnect must not release these while the disk operation continues.
+        let (_creation, purge) = (creation, purge);
+        let mut c = a.db.lock().unwrap();
+        let current = c.query_row(
+            "SELECT project FROM bots WHERE id=?1
+              AND NOT EXISTS(SELECT 1 FROM bot_metadata WHERE bot_id=?1 AND deleted_at IS NOT NULL)",
+            [&id],
+            |row| row.get::<_, String>(0),
+        )?;
+        if project != workspace_to_delete(&a, &c, &id, &current)? {
+            return Err(conflict("Bot 的工作目录已变化，请重试。"));
+        }
+        let queued: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE bot_id=?1 AND status='queued')",
+            [&id],
+            |row| row.get(0),
+        )?;
+        if queued || task_context::running(&a, &c, &id)? {
+            return Err(conflict("等这个 Bot 正在处理和排队的消息都完成"));
+        }
+        // A failed try whose folders could not be put back keeps its only record of them.
+        if !settle_aside(&moved_aside(&c, &id)?, false) {
+            return Err(conflict("没能删除所有 Bot 文件，请重试。"));
+        }
+        // Erasing can take long and every request needs this lock, so the folders only move
+        // aside under it. Where they went is saved first: `resume_purges` finishes after a crash.
+        let aside: Aside = bot_file_directories(&a, &c, &id, &project)?
+            .into_iter()
+            .map(|path| {
+                let moved = path.with_file_name(format!(".deleted-{}", Uuid::new_v4()));
+                (path, moved)
+            })
+            .collect();
+        let saved = serde_json::to_string(&aside)
+            .map_err(|_| conflict("没能删除所有 Bot 文件，请重试。"))?;
+        settings::set(&c, &aside_key(&id), &saved)?;
+        let deleted = (|| -> Result<Vec<String>, ApiError> {
+            let tx = c.transaction()?;
+            let rooms = mark_deleted(&tx, &id)?;
+            tx.execute("DELETE FROM managed_bot_workspaces WHERE bot_id=?1", [&id])?;
+            crate::memory::forget_bot(&tx, &id)?;
+            tx.execute("UPDATE bots SET project='' WHERE id=?1", [&id])?;
+            settings::set(&tx, &format!("bot_files_deleted:{id}"), "1")?;
+            a.warm_pool.evict_bot(&id);
+            computer::close_bot_shell(&id);
+            for (path, moved) in &aside {
+                rename_bot_directory(path, moved)?;
+            }
+            if let Some(purge) = &purge {
+                purge.finish(&tx)?;
+            }
+            tx.commit()?;
+            Ok(rooms)
+        })();
+        let rooms = match deleted {
+            Ok(rooms) => rooms,
+            Err(error) => {
+                if settle_aside(&aside, false) {
+                    forget_aside(&c, &id)?;
+                }
+                return Err(error);
+            }
+        };
+        drop(c);
+        finish_purge(&a, &id, &aside)?;
+        a.warm_pool.evict_bot(&id);
+        a.sync.remove_chat(&id);
+        for room in rooms {
+            a.sync.bump_chat(&room);
+        }
+        a.sync.bump_bots();
+        // Its widgets went to the main Bot.
+        a.sync.bump_islands();
+        a.sync.bump_waiting();
+        Ok(success(&id))
+    })
+    .await
+    .map_err(|_| conflict("没能删除所有 Bot 文件，请重试。"))?
+}
+const PATCHABLE_FIELDS: &[&str] = &[
+    "name",
+    "provider",
+    "access",
+    "connectors",
+    "widgets_enabled",
+    "computer_use",
+    "approval",
+    "approval_operation",
+    "follow_pulls",
+    "github_repos",
+    "resource_limit",
+    "backups",
+    "daily_tokens",
+    "main",
+    "model",
+    "effort",
+    "speed",
+    "vendor",
+    "avatar_shape",
+    "avatar_emoji",
+    "avatar_angle",
+    "avatar_body",
+    "avatar_face",
+    "avatar_material",
+    "pinned",
+    "group_id",
+    "unread",
+    "hidden",
+    "confirm_full",
+];
+
+type PatchFields = serde_json::Map<String, Value>;
+
+fn validate_patch_fields(fields: &Value) -> Result<&PatchFields, ApiError> {
+    let fields = fields.as_object().ok_or_else(|| bad("元数据必须是对象"))?;
+    if fields.is_empty()
+        || fields
+            .keys()
+            .any(|k| !PATCHABLE_FIELDS.contains(&k.as_str()))
+    {
+        return Err(bad("不支持的 Bot 元数据字段"));
+    }
+    Ok(fields)
+}
+
+async fn prevalidate_model_selection(
+    a: &App,
+    id: &str,
+    fields: &PatchFields,
+) -> Result<Option<([Value; 3], Value)>, ApiError> {
+    if !["model", "provider", "vendor"]
+        .iter()
+        .any(|key| fields.contains_key(*key))
+    {
+        return Ok(None);
+    }
+    let mut candidate = {
+        let c = a.read_db();
+        let candidate = bot_workbench::bot(a, &c, id)?;
+        if a.hooks.policy().company_model_applies(a, &candidate) {
+            return Err(unknown("找不到这个接口"));
+        }
+        candidate
+    };
+    if let Some(provider) = fields.get("provider") {
+        if candidate["provider"] != *provider {
+            for key in ["model", "effort", "speed", "vendor"] {
+                candidate[key] = Value::Null;
+            }
+        }
+    }
+    for key in ["model", "provider", "vendor"] {
+        if let Some(value) = fields.get(key) {
+            candidate[key] = value.clone();
+        }
+    }
+    let choice = ModelChoice {
+        model: candidate["model"].as_str().map(str::to_owned),
+        vendor: candidate["vendor"].as_str().map(str::to_owned),
+        ..Default::default()
+    };
+    let provider = candidate["provider"].as_str().unwrap_or("");
+    providers::validate_for(a, id, provider, &choice)
+        .await
+        .map_err(bad)?;
+    Ok(Some((
+        [
+            candidate["provider"].clone(),
+            candidate["model"].clone(),
+            candidate["vendor"].clone(),
+        ],
+        candidate["computer"].clone(),
+    )))
+}
+
+fn apply_github_repos_field(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    v: &Value,
+) -> Result<(), ApiError> {
+    tx.execute("DELETE FROM bot_github_repos WHERE bot_id=?1", [id])?;
+    if !v.is_null() {
+        let repos = v
+            .as_array()
+            // As many as the team repository reader lists.
+            .filter(|repos| repos.len() <= 1000)
+            .and_then(|repos| {
+                let mut kept: Vec<&str> = Vec::new();
+                for repo in repos {
+                    let repo = repo.as_str().filter(|repo| valid_repo(repo))?;
+                    if !kept.iter().any(|seen| seen.eq_ignore_ascii_case(repo)) {
+                        kept.push(repo);
+                    }
+                }
+                Some(kept)
+            })
+            .ok_or_else(|| bad("github_repos 只能是 null 或 owner/name 仓库列表"))?;
+        tx.execute(
+            "INSERT INTO bot_github_repos VALUES(?1,?2)",
+            params![id, serde_json::to_string(&repos).unwrap()],
+        )?;
+    }
+    Ok(())
+}
+
+fn apply_patch_field(
+    a: &App,
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    bot: &mut Value,
+    fields: &PatchFields,
+    k: &str,
+    v: &Value,
+) -> Result<(), ApiError> {
+    match k {
+        "confirm_full" => {}
+        "provider" => {
+            let provider = v
+                .as_str()
+                .filter(|p| runner::known(p))
+                .ok_or_else(|| bad("未知的引擎"))?;
+            if bot[k] != provider {
+                bot[k] = json!(provider);
+                // A model belongs to one CLI; unless this same request picks one,
+                // the new CLI starts from its default.
+                for field in ["model", "effort", "speed", "vendor"] {
+                    if !fields.contains_key(field) {
+                        bot[field] = Value::Null;
+                    }
+                }
+            }
+        }
+        "model" | "effort" | "speed" | "vendor" => {
+            if !v.is_null() && !v.as_str().is_some_and(valid_choice) {
+                return Err(bad("模型设置无效"));
+            }
+            bot[k] = v.clone();
+        }
+        "access" => {
+            let access = v
+                .as_str()
+                .and_then(runner::Access::parse)
+                .ok_or_else(|| bad("未知的权限级别"))?;
+            if a.shared() && access > a.hooks.policy().capped(a, runner::Access::Workspace) {
+                return Err(bad("文件权限超出当前团队 Bot 的可用范围，请查看权限上限"));
+            }
+            if cfg!(windows) && v == "full" && fields.get("confirm_full") != Some(&json!(true)) {
+                return Err(bad("在 Windows 上给完全权限需要明确确认"));
+            }
+            bot[k] = v.clone();
+        }
+        "connectors" => {
+            let ids: Option<Vec<String>> = serde_json::from_value(v.clone())
+                .map_err(|_| bad("connectors 只能是 null 或 ID 列表"))?;
+            if ids.iter().flatten().any(|id| !a.connectors.exists(id)) {
+                return Err(bad("未知的连接器"));
+            }
+            bot[k] = json!(connector_selection(a, ids));
+        }
+        "widgets_enabled" => {
+            if !v.is_boolean() {
+                return Err(bad("挂件权限只能开启或关闭"));
+            }
+            bot[k] = v.clone();
+        }
+        "name" => {
+            let s = v
+                .as_str()
+                .filter(|s| !s.trim().is_empty() && s.len() <= 100)
+                .ok_or_else(|| bad("Bot 名字无效"))?;
+            bot[k] = json!(s.trim());
+        }
+        "avatar_emoji" => {
+            if !v.as_str().is_some_and(valid_emoji) {
+                return Err(bad("请选一个支持的 Unicode 表情"));
+            }
+            bot[k] = v.clone();
+        }
+        "avatar_shape" => {
+            if !v.as_str().is_some_and(valid_shape) {
+                return Err(bad("未知的头像形状"));
+            }
+            bot[k] = v.clone();
+        }
+        "avatar_angle" => {
+            if !v.as_i64().is_some_and(valid_angle) {
+                return Err(bad("未知的头像角度"));
+            }
+            bot[k] = v.clone();
+        }
+        "avatar_body" | "avatar_face" => {
+            if !v.as_str().is_some_and(valid_tint) {
+                return Err(bad("未知的头像颜色"));
+            }
+            bot[k] = v.clone();
+        }
+        "avatar_material" => {
+            if !v.as_str().is_some_and(valid_material) {
+                return Err(bad("未知的头像材质"));
+            }
+            bot[k] = v.clone();
+        }
+        "main" => {
+            if v != &json!(true) {
+                return Err(bad("请改选另一个主 Bot，不能直接取消"));
+            }
+            if !bot["special"].is_null() {
+                return Err(bad("特殊 Bot 不能当主 Bot"));
+            }
+            tx.execute("UPDATE bot_metadata SET is_main=0 WHERE is_main=1", [])?;
+            bot[k] = json!(true);
+            bot["hidden"] = json!(false);
+        }
+        "backups" => {
+            let order: Option<Vec<&str>> = v
+                .as_array()
+                .and_then(|order| order.iter().map(Value::as_str).collect());
+            let mut fine = order.as_ref().is_some_and(|order| {
+                order.len() <= 8
+                    && order
+                        .iter()
+                        .enumerate()
+                        .all(|(i, p)| !order[..i].contains(p))
+            });
+            if fine {
+                for entry in order.as_deref().unwrap_or_default() {
+                    let valid = if let Some(vid) = entry.strip_prefix("vendor:") {
+                        !vid.is_empty()
+                            && !(providers::is_local_vendor(vid) && a.in_team())
+                            && providers::vendor_exists(tx, vid)?
+                    } else {
+                        runner::known_cli(entry)
+                    };
+                    if !valid {
+                        fine = false;
+                        break;
+                    }
+                }
+            }
+            if !fine {
+                return Err(bad("backups 只能是不重复的引擎或供应商列表"));
+            }
+            bot[k] = v.clone();
+        }
+        "daily_tokens" => {
+            if !(v.is_null() || v.as_i64().is_some_and(|n| n > 0)) {
+                return Err(bad("daily_tokens 只能是 null 或正数"));
+            }
+            bot[k] = v.clone();
+        }
+        "approval" if !a.shared() => {
+            let mode = v
+                .as_str()
+                .filter(|mode| crate::approvals::MODES.contains(mode))
+                .ok_or_else(|| bad("approval 只能是 ask、auto 或 never"))?;
+            crate::approvals::set_mode(tx, id, mode)?;
+        }
+        "approval_operation" => {
+            let operation = v["operation"]
+                .as_str()
+                .filter(|operation| crate::approvals::TEAM_OPERATIONS.contains(operation))
+                .ok_or_else(|| bad("审批类别无效"))?;
+            let mode = v["mode"]
+                .as_str()
+                .filter(|mode| crate::approvals::MODES.contains(mode))
+                .ok_or_else(|| bad("审批方式无效"))?;
+            crate::approvals::set_team_mode(tx, id, operation, mode)?;
+        }
+        "approval" => {
+            return Err(bad("请按当前 Bot 的审批设置修改批准方式"));
+        }
+        "follow_pulls" => {
+            let on = v.as_bool().ok_or_else(|| bad("元数据开关必须是布尔值"))?;
+            crate::bot_pulls::follow::set(tx, id, on)?;
+        }
+        "github_repos" => apply_github_repos_field(tx, id, v)?,
+        "resource_limit" => {} // Prepared before the transaction and saved once below.
+        "pinned" | "unread" | "hidden" | "computer_use" => {
+            if !v.is_boolean() {
+                return Err(bad("元数据开关必须是布尔值"));
+            }
+            bot[k] = v.clone();
+        }
+        "group_id" => {
+            if !v.is_null() {
+                let group = v
+                    .as_str()
+                    .ok_or_else(|| bad("group_id 只能是 null 或已有的分组 ID"))?;
+                let count: i64 = tx.query_row(
+                    "SELECT count(*) FROM bot_groups WHERE id=?1",
+                    [group],
+                    |r| r.get(0),
+                )?;
+                if count == 0 {
+                    return Err(bad("找不到这个分组"));
+                }
+            }
+            bot[k] = v.clone();
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+struct PatchTransition<'a> {
+    windows_full: bool,
+    node_vendor: Option<(&'a str, &'a str)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_model_and_policy_checks<'a>(
+    a: &App,
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    bot: &'a Value,
+    fields: &PatchFields,
+    model_changed: bool,
+    selecting_node_vendor: bool,
+    provider_before: &Value,
+    vendor_before: &Value,
+    validated: Option<([Value; 3], Value)>,
+) -> Result<PatchTransition<'a>, ApiError> {
+    if validated.is_some_and(|(selection, computer)| {
+        selection
+            != [
+                bot["provider"].clone(),
+                bot["model"].clone(),
+                bot["vendor"].clone(),
+            ]
+            || computer != bot["computer"]
+    }) {
+        return Err(conflict("检查时 Bot 的模型设置变了，请重新选择模型"));
+    }
+    if bot["main"] == true && bot["hidden"] == true {
+        return Err(bad("主 Bot 不能从侧边栏隐藏"));
+    }
+    let windows_full =
+        cfg!(windows) && fields.get("access").and_then(Value::as_str) == Some("full");
+    if windows_full {
+        runner::check_launch(
+            bot["provider"].as_str().unwrap_or(""),
+            runner::Access::Full,
+            !bot["vendor"].is_null(),
+            false,
+        )
+        .map_err(bad)?;
+    }
+    let node_vendor = bot["computer"]
+        .as_str()
+        .zip(bot["vendor"].as_str())
+        .filter(|_| selecting_node_vendor);
+    let node_vendor_changed = match node_vendor {
+        Some((computer, vendor)) => !vendor_selected_on(tx, id, computer, vendor)?,
+        None => false,
+    };
+    if bot["provider"] != *provider_before || bot["vendor"] != *vendor_before || node_vendor_changed
+    {
+        // Sessions stay with their CLI, and a vendor's stay apart from the CLI's own,
+        // so the next message hands over instead of resuming.
+        if let Some(reason) = task_context::change_blocker(a, tx, id)? {
+            return Err(conflict(reason));
+        }
+        tx.execute(
+            "UPDATE bots SET provider=?2 WHERE id=?1",
+            params![id, bot["provider"].as_str()],
+        )?;
+        tx.execute("INSERT INTO bot_execution_versions VALUES(?1,1) ON CONFLICT(bot_id) DO UPDATE SET generation=generation+1",[id])?;
+        tx.execute(
+            "DELETE FROM thread_models WHERE thread_id IN
+             (SELECT id FROM bot_threads WHERE bot_id=?1)",
+            [id],
+        )?;
+    }
+    // A saved vendor may belong to a previous execution node. Only model edits need it here.
+    if let Some(vendor) = bot["vendor"].as_str().filter(|_| model_changed) {
+        if a.hooks.execution().chosen(a, tx, id)?.is_none()
+            && providers::vendor_engine(tx, vendor)?.as_deref() != bot["provider"].as_str()
+        {
+            return Err(bad("这个供应商用的是另一个 CLI"));
+        }
+        if bot["model"].is_null() && !a.hooks.policy().company_models(a) {
+            return Err(bad("请选这个供应商的模型"));
+        }
+    }
+    Ok(PatchTransition {
+        windows_full,
+        node_vendor,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_patched_bot(
+    a: &App,
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    bot: &Value,
+    fields: &PatchFields,
+    selecting_node_vendor: bool,
+    vendor_before: &Value,
+    transition: PatchTransition<'_>,
+) -> Result<(), ApiError> {
+    tx.execute(
+        "UPDATE bots SET name=?2 WHERE id=?1",
+        params![id, bot["name"].as_str()],
+    )?;
+    tx.execute("INSERT INTO bot_metadata(bot_id,avatar_shape,pinned,group_id,hidden) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(bot_id) DO UPDATE SET avatar_shape=excluded.avatar_shape,pinned=excluded.pinned,group_id=excluded.group_id,hidden=excluded.hidden",params![id,bot["avatar_shape"].as_str(),bot["pinned"].as_bool(),bot["group_id"].as_str(),bot["hidden"].as_bool()])?;
+    if let Some(unread) = fields.get("unread").and_then(Value::as_bool) {
+        tx.execute(
+            "UPDATE bot_metadata SET unread=?2 WHERE bot_id=?1",
+            params![id, unread],
+        )?;
+    }
+    tx.execute(
+        "UPDATE bot_metadata SET avatar_emoji=?2,avatar_angle=?3,avatar_body=?4,avatar_face=?5,avatar_material=?6 WHERE bot_id=?1",
+        params![
+            id,
+            bot["avatar_emoji"].as_str(),
+            bot["avatar_angle"].as_i64(),
+            bot["avatar_body"].as_str(),
+            bot["avatar_face"].as_str(),
+            bot["avatar_material"].as_str().unwrap_or_default()
+        ],
+    )?;
+    tx.execute(
+        "UPDATE bot_metadata SET access=CASE WHEN ?11 THEN ?2 ELSE access END,connectors=?3,computer_use=?4,is_main=?5,model=?6,effort=?7,speed=?8,vendor=?9,daily_tokens=?10,widgets_enabled=?12 WHERE bot_id=?1",
+        params![
+            id,
+            if transition.windows_full {
+                Some(WINDOWS_CONFIRMED_FULL)
+            } else {
+                bot["access"].as_str()
+            },
+            (!bot["connectors"].is_null()).then(|| bot["connectors"].to_string()),
+            bot["computer_use"].as_bool(),
+            bot["main"].as_bool(),
+            bot["model"].as_str(),
+            bot["effort"].as_str(),
+            bot["speed"].as_str(),
+            bot["vendor"].as_str(),
+            bot["daily_tokens"].as_i64(),
+            !cfg!(windows) || fields.contains_key("access"),
+            bot["widgets_enabled"].as_bool()
+        ],
+    )?;
+    if let Some((computer, vendor)) = transition.node_vendor {
+        tx.execute(
+            "INSERT OR REPLACE INTO bot_vendor_nodes(bot_id,computer,vendor) VALUES(?1,?2,?3)",
+            params![id, computer, vendor],
+        )?;
+    } else if bot["vendor"] != *vendor_before || selecting_node_vendor {
+        tx.execute("DELETE FROM bot_vendor_nodes WHERE bot_id=?1", [id])?;
+    }
+    if fields.contains_key("backups") {
+        tx.execute("DELETE FROM bot_backups WHERE bot_id=?1", [id])?;
+        for (rank, to) in bot["backups"].as_array().into_iter().flatten().enumerate() {
+            tx.execute(
+                "INSERT INTO bot_backups VALUES(?1,?2,?3)",
+                params![id, rank as i64, to.as_str()],
+            )?;
+        }
+    }
+    if a.shared()
+        && ["access", "connectors", "github_repos", "resource_limit"]
+            .iter()
+            .any(|field| fields.contains_key(*field))
+    {
+        crate::approvals::revoke_connector_writes(a, tx)?;
+    }
+    Ok(())
+}
+
+pub async fn patch(
+    State(a): State<App>,
+    Path(id): Path<String>,
+    Json(fields): Json<Value>,
+) -> ApiResult {
+    let fields = validate_patch_fields(&fields)?;
+    let selecting_node_vendor = a.shared() && fields.contains_key("vendor");
+    let model_changed = ["model", "provider", "vendor", "effort", "speed"]
+        .iter()
+        .any(|key| fields.contains_key(*key));
+    let validated = prevalidate_model_selection(&a, &id, fields).await?;
+    let limit = match fields.get("resource_limit") {
+        Some(value) => Some(crate::bot_resources::prepare(&a, &id, value).await?),
+        None => None,
+    };
+    let mut c = a.db.lock().unwrap();
+    let tx = c.transaction()?;
+    let mut bot = bot_workbench::bot(&a, &tx, &id)?;
+    if (model_changed || fields.contains_key("backups"))
+        && a.hooks.policy().company_model_applies(&a, &bot)
+    {
+        return Err(unknown("找不到这个接口"));
+    }
+    let named = bot["name"].clone();
+    if bot["special"] == "cat" && cat::LOCKED.iter().any(|k| fields.contains_key(*k)) {
+        return Err(bad("小猫不肯"));
+    }
+    if bot["provider"] == rooms::PROVIDER
+        && ["main", "provider"].iter().any(|k| fields.contains_key(*k))
+    {
+        return Err(bad("协作没有引擎，不能当主 Bot"));
+    }
+    let (provider_before, vendor_before) = (bot["provider"].clone(), bot["vendor"].clone());
+    let before = bot["connectors"].clone();
+    for (k, v) in fields {
+        apply_patch_field(&a, &tx, &id, &mut bot, fields, k, v)?;
+    }
+    if let Some(change) = limit {
+        crate::bot_resources::save(&a, &tx, &id, change)?;
+    }
+    if a.shared() && fields.contains_key("connectors") {
+        crate::bot_resources::newly_enabled(&tx, &id, &before, &bot["connectors"])?;
+    }
+    let transition = apply_model_and_policy_checks(
+        &a,
+        &tx,
+        &id,
+        &bot,
+        fields,
+        model_changed,
+        selecting_node_vendor,
+        &provider_before,
+        &vendor_before,
+        validated,
+    )?;
+    persist_patched_bot(
+        &a,
+        &tx,
+        &id,
+        &bot,
+        fields,
+        selecting_node_vendor,
+        &vendor_before,
+        transition,
+    )?;
+    tx.commit()?;
+    if bot["name"] != named {
+        follow_name(&a, &c, &id, bot["name"].as_str().unwrap_or_default());
+    }
+    a.sync.bump_bots();
+    a.sync.bump_chat(&id);
+    let mut bot = bot_workbench::bot(&a, &c, &id)?;
+    task_context::enrich(&a, &c, &mut bot)?;
+    Ok(Json(bot))
+}
+/// A renamed Bot's own folder takes its new name, unless a run holds it, even one whose process
+/// is still ending, or one of its files is open, whose session would bring the old folder back.
+/// A team's stays `bots/<id>`: that is what its sandboxes mount.
+fn follow_name(a: &App, c: &Connection, bot: &str, name: &str) {
+    if a.in_team()
+        || !matches!(task_context::change_blocker(a, c, bot), Ok(None))
+        || !a.space.live.under(&format!("bots/{bot}")).is_empty()
+    {
+        return;
+    }
+    let Ok(project) = c.query_row("SELECT project FROM bots WHERE id=?1", [bot], |r| {
+        r.get::<_, String>(0)
+    }) else {
+        return;
+    };
+    let Some(from) = managed_project(a, c, bot, &project) else {
+        return;
+    };
+    let Some(dir) = from.parent() else { return };
+    let to = crate::space::root::free(dir, name, Some(&from));
+    if to != from {
+        if let Err(error) = crate::space::root::rehome(c, &from, &to) {
+            eprintln!("A renamed Bot's folder kept its old name: {error}");
+        }
+    }
+}
+pub fn managed_project(a: &App, c: &Connection, bot: &str, project: &str) -> Option<PathBuf> {
+    let registered = c
+        .query_row(
+            "SELECT project FROM managed_bot_workspaces WHERE bot_id=?1",
+            [bot],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()?;
+    let root = a.workspace_root.canonicalize().ok()?;
+    let canonical = FsPath::new(project).canonicalize().ok()?;
+    if registered == project
+        && canonical == FsPath::new(project)
+        && canonical.parent() == Some(root.as_path())
+    {
+        Some(canonical)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod plain_and_display_tests {
+    use super::*;
+
+    #[test]
+    fn display_text_supports_string_content_filters_text_blocks_and_joins_with_newlines() {
+        let string_msg = json!({
+            "type": "assistant",
+            "message": { "content": "Direct string reply" }
+        });
+        assert_eq!(
+            display_text(&string_msg).as_deref(),
+            Some("Direct string reply")
+        );
+        let owner = json!({"type": "user", "message": {"role": "user", "content": "more"}});
+        assert_eq!(display_text(&owner), None);
+
+        let mixed_blocks = json!({
+            "type": "assistant",
+            "message": {
+                "content": [
+                    { "type": "thinking", "text": "internal thought must not leak" },
+                    { "type": "text", "text": "Conclusion above card." },
+                    { "type": "tool_use", "name": "bash", "text": "ignored tool field" },
+                    { "type": "text", "text": "```genmubot-card\n{\"t\":\"card\",\"p\":{\"title\":\"Summary\"},\"c\":[\"42 items\"]}\n```" }
+                ]
+            }
+        });
+        let extracted = display_text(&mixed_blocks).unwrap();
+        assert!(!extracted.contains("internal thought"));
+        assert!(!extracted.contains("ignored tool field"));
+        assert!(extracted.contains("Conclusion above card.\n```genmubot-card"));
+        let projected = plain_reply(&extracted);
+        assert_eq!(projected, "Conclusion above card. Summary 42 items");
+        assert!(!projected.contains("genmubot-card"));
+    }
+
+    #[test]
+    fn plain_keeps_nested_labels_and_unfinished_links_on_their_own_line() {
+        assert_eq!(plain("![α [β](two) γ](one) [next](./x)"), "α β γ next");
+        assert_eq!(plain("前缀 [A][](url)(target)"), "前缀 A");
+        assert_eq!(plain("[]](x)(y)"), "](y)");
+        assert_eq!(plain("[dangling\nfoo](url)"), "[dangling foo](url)");
+        assert_eq!(plain("**[A](url)** | [open](…"), "A | [open](…");
+    }
+
+    #[test]
+    fn plain_and_plain_reply_strip_cat_actions_fences_completely() {
+        let with_chips = "喵，去模型设置里填上就行。\n\n```genmubot-cat-actions\n[{\"kind\":\"open\",\"target\":\"models\",\"label\":\"打开模型设置\"}]\n```";
+        assert_eq!(plain_reply(with_chips), "喵，去模型设置里填上就行。");
+        assert_eq!(plain(with_chips), "喵，去模型设置里填上就行。");
+
+        // Unclosed fence mid-stream still strips trailing raw JSON.
+        let streaming = "先点这里试试喵。\n~~~genmubot-cat-actions\n[{\"kind\":\"try_main\",\"prompt\":\"帮我整理";
+        assert_eq!(plain_reply(streaming), "先点这里试试喵。");
+        assert_eq!(plain(streaming), "先点这里试试喵。");
+
+        // Normal code blocks quoted by users stay readable in `plain`.
+        assert_eq!(plain("```rust\nlet x = 1;\n```"), "let x = 1;");
+    }
+}

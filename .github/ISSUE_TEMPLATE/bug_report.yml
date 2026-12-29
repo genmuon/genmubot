@@ -1,0 +1,51 @@
+name: Bug Report
+description: Report a bug in Genmubot Personal Edition (Desktop or Self-Hosted Server)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For **Cloud Hosting / Team Edition / Billing** support, please use https://genmubot.com instead of GitHub Issues.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Windows (x64)
+        - Linux (x64 / arm64)
+        - Headless / Self-Hosted Server
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Genmubot Version / Commit
+      placeholder: e.g. v0.7.22 or git SHA
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs or Screenshots
+      description: Redact any API keys, tokens, or personal paths before pasting.
+      render: text

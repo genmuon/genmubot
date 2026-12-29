@@ -1,0 +1,260 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
+
+jobs:
+  dependencies:
+    uses: ./.github/workflows/dependencies.yml
+
+  checks:
+    name: Quick checks and version scope
+    outputs:
+      version_only: ${{ steps.scope.outputs.version_only }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check Git history and review text
+        run: |
+          python3 scripts/public_content.py --history HEAD
+          python3 scripts/public_content.py --review "$GITHUB_EVENT_PATH"
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 'stable'
+          components: rustfmt
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Run quick checks
+        run: python3 scripts/check-quick.py
+      - name: Identify an exact version bump
+        if: github.event_name == 'pull_request'
+        id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/version_only.py "$BASE" >> "$GITHUB_OUTPUT"
+
+  widget-collab-ubuntu:
+    needs: checks
+    if: needs.checks.outputs.version_only != 'true'
+    name: Widget, Collab & Client-Core (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 'stable'
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            widget -> target
+            collab -> target
+            client-core -> target
+      - name: Install lld on Linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld
+      - name: Test & Clippy widget
+        run: |
+          cargo test --locked --manifest-path widget/Cargo.toml
+          cargo clippy --locked --manifest-path widget/Cargo.toml --all-targets -- -D warnings
+      - name: Test & Clippy collab
+        run: |
+          cargo test --locked --manifest-path collab/Cargo.toml
+          cargo clippy --locked --manifest-path collab/Cargo.toml --all-targets -- -D warnings
+      - name: Test & Clippy client-core
+        run: |
+          cargo test --locked --manifest-path client-core/Cargo.toml
+          cargo clippy --locked --manifest-path client-core/Cargo.toml --all-targets -- -D warnings
+
+  server-ubuntu:
+    needs: checks
+    if: needs.checks.outputs.version_only != 'true'
+    name: Server (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 'stable'
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+      - name: Install lld on Linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld
+      - name: Clippy & Test server
+        run: |
+          cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
+          cargo test --locked --manifest-path server/Cargo.toml
+      - name: Check agent outcomes and interruption recovery offline
+        run: |
+          python3 scripts/test-eval-runtime.py
+          cargo build --locked --manifest-path server/Cargo.toml --bin genmubot
+          python3 scripts/eval-runtime.py target/debug/genmubot --runs 1 --require-trace
+          python3 scripts/test-provider-routing.py target/debug/genmubot
+          python3 scripts/test-workbench-load.py target/debug/genmubot
+
+  client-rune-ubuntu:
+    needs: checks
+    if: needs.checks.outputs.version_only != 'true'
+    name: Client Rune (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/prepare-rune.py
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 'stable'
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            client-rune -> target
+      - name: Install Linux desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            lld libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev \
+            libdbus-1-dev libfontconfig1-dev pkg-config \
+            mesa-vulkan-drivers  # software Vulkan: the runner has no GPU, and the GPU tests need one
+      - name: Clippy & Test client-rune
+        run: |
+          cargo clippy --locked --manifest-path client-rune/Cargo.toml --all-targets -- -D warnings
+          # The cat-ears reference renders blank on lavapipe; scripts/check-macos.sh runs it on a real GPU.
+          cargo test --locked --manifest-path client-rune/Cargo.toml --lib -- --skip gpu_cat_ears_and_halo_match_the_original_unsplit_artwork
+          cargo test --locked --manifest-path client-rune/Cargo.toml --lib localization_tests -- --ignored --test-threads=1
+
+  msrv:
+    needs: checks
+    if: needs.checks.outputs.version_only != 'true'
+    name: Minimum Rust versions (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/prepare-rune.py
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: '1.98'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            client-rune -> target
+      - name: Install Linux desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            lld libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev \
+            libdbus-1-dev libfontconfig1-dev pkg-config
+      - name: Check every crate builds on the declared rust-version
+        run: |
+          for crate in widget collab client-core server; do
+            cargo check --locked --all-targets --manifest-path "$crate/Cargo.toml"
+          done
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: '1.99'
+      - run: cargo check --locked --all-targets --manifest-path client-rune/Cargo.toml
+
+  windows-check:
+    needs: checks
+    if: needs.checks.outputs.version_only != 'true'
+    name: Windows ${{ matrix.check }} (windows-latest)
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - check: Clippy Check
+            workspaces: |
+              . -> target
+              client-rune -> target
+          - check: Server Tests
+            workspaces: . -> target
+          - check: Desktop Tests
+            workspaces: client-rune -> target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: matrix.check != 'Server Tests'
+        run: python scripts/prepare-rune.py
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 'stable'
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.check }}
+          workspaces: ${{ matrix.workspaces }}
+      # build.rs compiles the app icon with rc.exe, which a plain runner shell has no path to.
+      - name: Put the Windows resource compiler on PATH
+        shell: pwsh
+        run: |
+          $rc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\rc.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $rc) { throw "rc.exe not found in the Windows SDK" }
+          Add-Content $env:GITHUB_PATH $rc.DirectoryName
+      - name: Clippy server on Windows
+        if: matrix.check == 'Clippy Check'
+        run: cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
+      - name: Clippy client-rune on Windows
+        if: matrix.check == 'Clippy Check'
+        run: cargo clippy --locked --manifest-path client-rune/Cargo.toml --all-targets -- -D warnings
+      - name: Test installed CLI detection and setup on Windows
+        if: matrix.check == 'Server Tests'
+        run: cargo test --locked --manifest-path server/Cargo.toml --lib -- 'readiness::tests::' 'cli_setup::windows::tests::setup_worker_receives_the_initiating_apps_cli_paths' 'cli_setup::tests::a_stale_install_request'
+      - name: Test desktop fonts, widget regions and dragging on Windows
+        if: matrix.check == 'Desktop Tests'
+        run: cargo test --locked --manifest-path client-rune/Cargo.toml --lib -- 'app_spec::font_tests::' 'desktop::windows_chrome::' 'view::island_dock::windows::tests::' 'onboarding::tests::first_login_reuses_a_verified_cli'
+
+  required:
+    # Keep the existing required status so pending PRs still report it.
+    name: Format, Metadata & Localization
+    needs: [checks, dependencies, widget-collab-ubuntu, server-ubuntu, client-rune-ubuntu, msrv, windows-check]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      # A skipped matrix has a different check name. Only an exact version bump may skip tests.
+      - name: Require quick checks, core tests and dependency checks
+        env:
+          PASSED: >-
+            ${{
+              needs.checks.result == 'success' && needs.dependencies.result == 'success' &&
+              !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') &&
+              (!contains(needs.*.result, 'skipped') || needs.checks.outputs.version_only == 'true')
+            }}
+        run: test "$PASSED" = true

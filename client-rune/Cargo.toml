@@ -1,0 +1,198 @@
+[package]
+name = "genmubot-rune"
+version = "1.0.25"
+edition = "2024"
+rust-version = "1.99"
+license = "AGPL-3.0-only"
+publish = false
+
+[package.metadata.rune]
+git = "https://github.com/anomalyco/rune.git"
+rev = "05f5d0096ca6b058b94b164b87069bf0aa81d864"
+
+[[bin]]
+name = "GenmubotRune"
+path = "src/main.rs"
+test = false
+
+[[bin]]
+name = "GenmubotSetup"
+path = "src/bin/setup.rs"
+
+[features]
+# The macOS bundle's GenmubotRune: loads the app from its bundled library (src/main.rs).
+launcher = []
+# Synthetic headless UI scenes and fixture data (`--scene ...`); excluded from release builds.
+fixtures = []
+
+[dependencies]
+rune = { path = "../.rune/crates/rune", features = ["native-file-dialog", "segmenter-dictionaries"] }
+rune-kit = { path = "../.rune/crates/rune-kit", features = ["markdown", "math", "mermaid"] }
+# Which fence labels name a real language; rune-kit colours any other label by guesswork.
+rune-highlights = { path = "../.rune/crates/rune-highlights" }
+rune-render-core = { path = "../.rune/crates/rune-render-core", default-features = false }
+rune-fx = { path = "../.rune/crates/rune-fx" }
+bytemuck = { version = "1", features = ["derive"] }
+getrandom = "0.4"
+base64 = "0.23"
+# An approval reads a Gmail letter out of its source instead of showing the source.
+mail-parser = { version = "0.11", features = ["full_encoding"] }
+# The HTML parser already used by Rune; approvals need link destinations as plain text.
+dom_query = "=0.28.0"
+regex = "1"
+# The Markdown parser rune-kit reads with: finds links, images and tables in a text before rune-kit
+# draws it (`view/markdown.rs`), and reads a Notion block's words.
+rune-markdown = { path = "../.rune/crates/rune-markdown" }
+# A Linux computer's shell, drawn from what its terminal says.
+vt100 = "0.16"
+tempfile = "3"
+chrono = { version = "0.4", default-features = false, features = ["clock", "unstable-locales"] }
+# The IANA name of this device's time zone, which chrono looks up but does not tell.
+iana-time-zone = "0.1"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+# Only CatArrival's finite affine composition; the same rasterizer Rune already uses.
+resvg = { version = "=0.50.0", default-features = false }
+genmubot-client-core = { path = "../client-core" }
+genmubot-widget = { path = "../widget" }
+# Desktop update transport, already built for client-core.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "deflate", "gzip", "rustls-tls", "system-proxy"] }
+serde_json = "1.0.157"
+serde = { version = "1", features = ["derive"] }
+url = "2.5.9"
+percent-encoding = "2"
+# A folder sent to the chat is zipped; already built for flate2.
+crc32fast = "1"
+# Checks the signature of what the update feed serves; already built for rustls.
+ring = "0.17"
+
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+rfd = "0.17"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+# Desktop notifications over D-Bus; the same zbus Rune's accessibility already builds.
+zbus = { version = "5.19.1", default-features = false, features = ["async-io", "blocking-api"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+# System notifications on both, with a reply box; the macOS window helpers besides.
+rune-mac = { path = "../.rune/crates/rune-mac" }
+tray-icon = { version = "=0.25.1", default-features = false }
+# Only mail letters, document previews and the in-app checkout use an embedded browser.
+# WKWebView and WebView2 are native here. Leave out the GTK and X11 backends.
+wry = { version = "=0.57.1", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+plist = "1.10"
+libc = "0.2"
+# Mail's sandbox blocks page-world evaluation. Use WebKit's isolated client world
+# for the trusted DOM sizing script, with the same versions already used by Wry.
+objc2 = "=0.6.5"
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "block2", "libc", "NSView", "NSResponder", "NSEvent", "NSWindow", "NSAccessibilityProtocols", "NSRunningApplication", "NSWorkspace"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSError", "NSNotification", "NSOperation", "block2"] }
+objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std", "WKWebView", "WKFrameInfo", "WKContentWorld", "block2"] }
+block2 = "=0.6.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "deflate", "gzip", "rustls-tls-native-roots", "system-proxy"] }
+windows-registry = "0.6"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+webview2-com = "=0.39.1"
+windows-core = "=0.62.2"
+# UI Automation reads what other apps have selected, for the selection bar over them; the version
+# WebView2 already builds.
+windows = { version = "=0.62.2", features = ["Win32_System_Com", "Win32_UI_Accessibility"] }
+
+[dev-dependencies]
+genmubot-client-core = { path = "../client-core", features = ["test-support"] }
+# Property tests for the bugs fixed so far (docs/properties.md).
+proptest = { version = "1", default-features = false, features = ["std"] }
+# Exercise Rune's real trace writer; already used by the pinned Rune runtime.
+rune-motion = { path = "../.rune/crates/rune-motion" }
+
+[workspace]
+
+# build.rs packs pdf.js, its character maps and the emoji catalogue; already built for png.
+[build-dependencies]
+flate2 = "1"
+
+[profile.dev]
+debug = "line-tables-only"
+
+# Optimizing third-party dependencies in dev keeps genmubot-rune itself fast to rebuild and fully
+# debuggable while cutting dependency __eh_frame below macOS ld's 16 MB compact-unwind ceiling
+# and speeding up headless UI/layout test runs.
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+# As the root workspace's, which this one is not part of. Parallel ThinLTO across default
+# codegen-units keeps peak RAM well below Docker limits while scaling across all CPU cores.
+[profile.release]
+strip = true
+lto = "thin"
+
+[profile.dist]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+strip = true
+
+[profile.dist.package.rquickjs-sys]
+opt-level = 3
+
+[profile.dist.package.flate2]
+opt-level = 3
+
+[profile.dist.package.zune-jpeg]
+opt-level = 3
+
+[profile.dist.package.png]
+opt-level = 3
+
+[profile.dist.package.tiny-skia]
+opt-level = 3
+
+[profile.dist.package.resvg]
+opt-level = 3
+
+# GenmubotSetup ships uncompressed in front of the NSIS installer, so it is built for size.
+[profile.setup]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+strip = true
+
+# A widget gets 50 ms of CPU time a call; QuickJS built without optimisation is several times
+# slower than what ships, so tests and debug runs would time out on widgets that are fine.
+[profile.dev.package.rquickjs-sys]
+opt-level = 3
+
+# Scroll refills run layout and paint on the UI thread. Keep the rest of the
+# distribution size-optimized, including the installer.
+[profile.dist.package.rune-runtime]
+opt-level = 3
+
+[profile.dist.package.rune-layout]
+opt-level = 3
+
+[profile.dist.package.rune-runtime-paint]
+opt-level = 3
+
+[profile.dist.package.rune-text]
+opt-level = 3
+
+[profile.dist.package.rune-el]
+opt-level = 3

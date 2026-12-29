@@ -1,0 +1,32 @@
+[package]
+name = "genmubot-client-core"
+version = "1.0.25"
+edition = "2021"
+rust-version = "1.98"
+license = "AGPL-3.0-only"
+publish = false
+
+[features]
+test-support = []
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "deflate", "gzip", "json", "rustls-tls"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+serde_json = "1.0.157"
+sha2 = "0.10"
+# The Space documents several people edit at once (docs/space.md).
+genmubot-collab = { path = "../collab" }
+sys-locale = "=0.3.2"
+# Opens the dictionaries build.rs packs; already built for genmubot-collab.
+flate2 = "1"
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
+
+[build-dependencies]
+flate2 = "1"
+
+[dev-dependencies]
+base64 = "0.23"
+syn = { version = "3", default-features = false, features = ["parsing"] }
+
+[workspace]

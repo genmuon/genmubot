@@ -1,0 +1,429 @@
+//! Mailbox settings panel, folder role configuration, and assistant grants.
+use super::*;
+
+pub(super) fn close_settings_account(s: &mut State) {
+    if let Some(b) = s.mail.mailbox_mut() {
+        b.relogin = false;
+    }
+    s.mail.hide();
+    s.mail.leave_draft();
+    s.mail.login = LoginForm::default();
+    s.mail.microsoft = None;
+    s.mail.error = None;
+    s.mail.notice = None;
+    s.mail.activate(None);
+    s.mail.settings_page = true;
+}
+
+pub(super) fn settings_body(s: &View<'_>, k: &Kit) -> El {
+    let blocked = s.mail.busy || !s.ready || s.mail.session.is_none();
+    let add = crate::view::icon_key::icon_key(
+        "mail-settings-add",
+        tr("添加邮箱"),
+        &crate::view::icons::PLUS,
+        crate::view::panels::heading_key(s),
+        k,
+        crate::view::icon_key::Look::accent().disabled(blocked),
+        s.action(|s| {
+            close_settings_account(s);
+            s.mail.enqueue(MailAction::CreateMailbox { settings: true });
+        }),
+    );
+    let mut rows = Vec::new();
+    if let Some(error) = &s.mail.error {
+        let mut alert = row().w_full().px(10.0).py(6.0).center_y().gap(8.0).child(
+            crate::view::notice::danger(k, error.as_str())
+                .grow(1.0)
+                .w(0.0),
+        );
+        if s.mail.current.is_some() {
+            alert = alert.child(compact_btn(
+                s,
+                "mail-settings-retry",
+                "刷新",
+                blocked,
+                k,
+                |s| {
+                    s.mail.refresh();
+                },
+            ));
+        }
+        rows.push(alert);
+    }
+    if let Some(notice) = &s.mail.notice {
+        rows.push(
+            crate::view::notice::success(k, genmubot_client_core::i18n::t_server(notice))
+                .px(10.0)
+                .py(6.0)
+                .key("mail-settings-notice"),
+        );
+    }
+    let mut has_accounts = false;
+    for island in s.islands.iter().filter(|island| island["kind"] == "mail") {
+        let Some(id) = island["id"].as_str() else {
+            continue;
+        };
+        has_accounts = true;
+        let title = crate::view::connector_widget::name(island).unwrap_or_else(|| tr("邮箱"));
+        let name = title.as_str();
+        let status = s.mail.boxes.get(id).and_then(|b| b.status.as_ref());
+        let address = status.and_then(|status| status.address.as_deref());
+        let expanded = s.mail.current.as_deref() == Some(id);
+        let key = format!("mail-settings-account-{id}");
+        let id = id.to_owned();
+        let heading = row()
+            .key(key)
+            .w_full()
+            .min_h(36.0)
+            .padding(6.0)
+            .gap(8.0)
+            .center_y()
+            .radius(crate::theme::radius::XS)
+            .hover(crate::theme::hover_fill(k))
+            .focus_halo(k, crate::theme::radius::XS)
+            .focusable(true)
+            .role("button")
+            .label(address.unwrap_or(name))
+            .expanded(expanded)
+            .disabled(blocked || s.mail.confirmation.is_some())
+            .on_press(s.action(move |s: &mut State| {
+                let opening = s.mail.current.as_ref() != Some(&id);
+                close_settings_account(s);
+                if opening {
+                    s.mail.activate(Some(id.clone()));
+                    if let Some(b) = s.mail.mailbox_mut() {
+                        b.relogin = false;
+                    }
+                    s.mail.settings_page = true;
+                    s.mail.open(id.clone());
+                }
+            }))
+            .child(logo(
+                address.map_or("imap", |address| {
+                    provider_of(
+                        address,
+                        status.is_some_and(|status| status.protocol == "pop"),
+                    )
+                }),
+                k,
+            ))
+            .child(copy(address.unwrap_or(name), k).grow(1.0).min_w(0.0))
+            .child(note(
+                match status {
+                    Some(status) if status.address.is_some() => {
+                        if status.protocol == "pop" {
+                            "POP3".into()
+                        } else {
+                            "IMAP".into()
+                        }
+                    }
+                    Some(_) => tr("未登录"),
+                    None => String::new(),
+                },
+                k,
+            ))
+            .child(crate::view::menu_chevron(expanded, 14.0).color(k.c.icon_base));
+        let mut account = col().w_full().padding(4.0).child(heading);
+        if expanded {
+            account = account
+                .gap(8.0)
+                .px(10.0)
+                .pb(10.0)
+                .child(crate::theme::hairline(k));
+            account = if let Some(b) = s.mail.mailbox().filter(|b| b.status.is_some()) {
+                if address.is_none() || b.relogin {
+                    account
+                        .child(crate::view::field::field(
+                            k,
+                            tr("邮箱挂件名"),
+                            false,
+                            copy(name, k),
+                        ))
+                        .child(sign_in(s, k))
+                } else {
+                    account.child(settings(s, k))
+                }
+            } else if s.mail.error.is_none() {
+                account.child(crate::view::loading(k))
+            } else {
+                account
+            };
+        }
+        rows.push(account);
+    }
+    if !has_accounts && s.mail.error.is_none() {
+        rows.push(
+            crate::view::muted(tr("还没有邮箱"), k)
+                .key("mail-settings-empty")
+                .role("status")
+                .px(10.0)
+                .py(8.0),
+        );
+    }
+    crate::view::panels::section(k, "账号", Some(add), rows).key("mail-settings-page")
+}
+
+pub(super) fn settings(s: &View<'_>, k: &Kit) -> El {
+    let b = s.mail.mailbox().unwrap();
+    let id = s.mail.current.clone().unwrap();
+    let name_id = id.clone();
+    let signature_id = id.clone();
+    let blocked = s.mail.busy || !s.ready || s.mail.session.is_none();
+    let mut rows = Vec::new();
+    if let Some(name) = s
+        .islands
+        .iter()
+        .find(|island| island["id"] == id)
+        .and_then(crate::view::connector_widget::name)
+    {
+        rows.push(crate::view::field::field(
+            k,
+            tr("邮箱挂件名"),
+            false,
+            copy(name, k),
+        ));
+    }
+    // Each under its name: two empty boxes say nothing of what goes in them.
+    rows.push(crate::view::field::field(
+        k,
+        tr("发件人名称"),
+        false,
+        crate::theme::well(
+            k,
+            TextInput::new(&b.name)
+                .label(tr("发件人名称"))
+                .width(None)
+                .disabled(blocked)
+                .on_edit(s.edit(move |s: &mut State| {
+                    &mut s.mail.boxes.entry(name_id.clone()).or_default().name
+                }))
+                .on_submit(s.tx(|s: &mut State, _| save_mail_profile_or_settings(s)))
+                .plain()
+                .build(k),
+            b.name.focused,
+        )
+        .key("mail-sender-name"),
+    ));
+    rows.push(crate::view::field::field(
+        k,
+        tr("签名"),
+        false,
+        crate::view::parts::Textarea::new(&b.signature)
+            .label(tr("签名"))
+            .rows(3)
+            .disabled(blocked)
+            .on_edit(s.edit(move |s: &mut State| {
+                &mut s
+                    .mail
+                    .boxes
+                    .entry(signature_id.clone())
+                    .or_default()
+                    .signature
+            }))
+            .build(k)
+            .key("mail-signature"),
+    ));
+    // Under the two fields it saves: the folder boxes and the switch below save themselves.
+    rows.push(row().w_full().justify_end().child(btn(
+        s,
+        "mail-save-settings",
+        "保存",
+        blocked,
+        k,
+        save_mail_profile_or_settings,
+    )));
+    if !b.pop() {
+        let mut roles = row().gap(5.0).flex_wrap().justify_end();
+        // Only the roles that can become tabs: a box for any other would change nothing.
+        for role in &TAB_ROLES[1..] {
+            let role = role.to_string();
+            let key = format!("mail-role-{role}");
+            let selected = b.setting_roles.contains(&role);
+            let label = tr(role_name(&role));
+            roles = roles.child(
+                Checkbox::new(selected)
+                    .label(label)
+                    .disabled(blocked)
+                    .on_toggle(s.action(move |s: &mut State| {
+                        let next = if let Some(b) = s.mail.mailbox_mut() {
+                            if b.setting_roles.contains(&role) {
+                                b.setting_roles.retain(|r| r != &role);
+                            } else {
+                                b.setting_roles.push(role.clone());
+                                b.setting_roles.sort_by_key(|role| {
+                                    ROLES
+                                        .iter()
+                                        .position(|name| *name == role.as_str())
+                                        .unwrap_or(ROLES.len())
+                                });
+                            }
+                            Some(b.setting_roles.clone())
+                        } else {
+                            None
+                        };
+                        if let Some(roles) = next {
+                            patch_mail_setting(s, "folders", json!(roles));
+                        }
+                    }))
+                    .build(k)
+                    .key(key),
+            );
+        }
+        rows.push(
+            row()
+                .w_full()
+                .min_h(32.0)
+                .gap(12.0)
+                .center_y()
+                .flex_wrap()
+                .child(crate::view::panels::general::label("挂件里显示", k).grow(1.0))
+                .child(roles),
+        );
+        rows.push(
+            crate::theme::Toggle::new(b.unread_only)
+                .label(tr("只显示未读"))
+                .disabled(blocked)
+                .on_toggle(s.action(|s: &mut State| {
+                    let next = s.mail.mailbox_mut().map(|b| {
+                        b.unread_only = !b.unread_only;
+                        b.unread_only
+                    });
+                    if let Some(unread_only) = next {
+                        patch_mail_setting(s, "unread_only", json!(unread_only));
+                    }
+                }))
+                .build(k)
+                .key("mail-unread-only"),
+        );
+    }
+    rows.push(mailbox_grants(s, k, blocked));
+    rows.push(
+        row()
+            .w_full()
+            .pt(2.0)
+            .gap(6.0)
+            .flex_wrap()
+            .child(btn(
+                s,
+                "mail-login-again",
+                "重新登录",
+                blocked,
+                k,
+                begin_relogin,
+            ))
+            .child(
+                crate::theme::Button::new(tr("退出登录"))
+                    .control_size(ControlSize::Small)
+                    .danger_ghost()
+                    .disabled(blocked)
+                    .on_press(s.action(|s| {
+                        if let Some(scope) = s.mail.scope() {
+                            s.mail.confirmation = Some(Confirmation::Logout(scope));
+                        }
+                    }))
+                    .build_beside_chat(s, k)
+                    .key("mail-logout"),
+            ),
+    );
+    crate::view::divided(k, rows).gap(3.5)
+}
+
+fn mail_profile_changes(b: &Mailbox) -> serde_json::Map<String, serde_json::Value> {
+    let mut settings = serde_json::Map::new();
+    let Some(previous) = b.status.as_ref() else {
+        return settings;
+    };
+    let trimmed = b.name.text.trim();
+    if trimmed != previous.name.as_str() {
+        settings.insert("name".into(), json!(trimmed));
+    }
+    if b.signature.text != previous.signature {
+        settings.insert("signature".into(), json!(b.signature.text));
+    }
+    settings
+}
+
+fn patch_mail_setting(s: &mut State, key: &str, value: serde_json::Value) {
+    if s.mail.owner_busy() || !s.ready || s.mail.session.is_none() {
+        return;
+    }
+    let mut settings = serde_json::Map::new();
+    settings.insert(key.into(), value);
+    invoke(s, |scope| MailAction::Settings {
+        scope,
+        settings: serde_json::Value::Object(settings),
+    });
+}
+
+fn save_mail_profile_or_settings(s: &mut State) {
+    if s.mail.owner_busy() || !s.ready || s.mail.session.is_none() {
+        return;
+    }
+    let Some(b) = s.mail.mailbox() else { return };
+    let settings = mail_profile_changes(b);
+    if !settings.is_empty() {
+        invoke(s, |scope| MailAction::Settings {
+            scope,
+            settings: serde_json::Value::Object(settings),
+        });
+    }
+}
+
+/// Who may use the mailbox: folded away, and open, a table with a switch for every Bot.
+pub(super) fn mailbox_grants(s: &View<'_>, k: &Kit, blocked: bool) -> El {
+    let open = s.mail.grants_open;
+    let table = col().w_full().child(
+        crate::view::disclosure_head(k, "mail-grants", tr("允许哪些 Bot 使用这个邮箱"), open)
+            .px(0.0)
+            .radius(crate::theme::radius::XS)
+            .on_press(s.action(|s: &mut State| {
+                s.mail.grants_open = !s.mail.grants_open;
+            })),
+    );
+    if !open {
+        return table;
+    }
+    let allowed = s
+        .mail
+        .mailbox()
+        .and_then(|b| b.status.as_ref())
+        .and_then(|status| status.bots.as_ref());
+    let rows: Vec<El> = s
+        .work_bots()
+        .filter(|bot| bot["provider"] != "room")
+        .filter_map(|bot| {
+            let id = bot["id"].as_str()?.to_owned();
+            let allowed = allowed?;
+            let on = allowed.contains(&id);
+            let key = format!("mail-grant-{id}");
+            let switch = crate::theme::Toggle::new(on)
+                .label(bot["name"].as_str().unwrap_or("Bot"))
+                .disabled(blocked)
+                .on_toggle(s.action(move |s: &mut State| {
+                    let bot = id.clone();
+                    invoke(s, |scope| MailAction::Grant {
+                        scope,
+                        bot,
+                        on: !on,
+                    });
+                }))
+                .build(k)
+                .key(key);
+            Some(
+                row()
+                    .w_full()
+                    .min_h(36.0)
+                    .center_y()
+                    .child(switch.grow(1.0)),
+            )
+        })
+        .collect();
+    let has_rows = !rows.is_empty();
+    table
+        .children(allowed.is_none().then(|| {
+            el().py(8.0)
+                .child(note(tr("请更新主服务器后查看和修改邮箱的 Bot 授权。"), k))
+        }))
+        .children(has_rows.then(|| crate::theme::hairline(k)))
+        .children(has_rows.then(|| crate::view::divided(k, rows).pl(10.0)))
+}

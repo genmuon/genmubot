@@ -1,0 +1,848 @@
+//! Owner-only chunked file transfer into `~/Desktop` or `~/Downloads`.
+//! Runs directly in Rust so macOS, Windows, and Linux share identical safety rules.
+use base64::Engine;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+
+const MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ACTIVE_UPLOADS: usize = 8;
+const MAX_TOTAL_STAGED_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_UPLOAD_CHUNK_BYTES: usize = 1024 * 1024;
+const STALE_UPLOAD_TTL: Duration = Duration::from_secs(10 * 60);
+const STAGING_PREFIX: &str = ".genmubot-part-";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetDir {
+    Desktop,
+    Downloads,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FileRequest {
+    UploadChunk {
+        transfer_id: String,
+        name: String,
+        target: TargetDir,
+        offset: u64,
+        #[serde(default)]
+        total: Option<u64>,
+        data: String,
+        #[serde(default, alias = "final")]
+        done: bool,
+    },
+}
+
+struct ActiveUpload {
+    target: TargetDir,
+    name: String,
+    staging_path: PathBuf,
+    written: u64,
+    expected_total: Option<u64>,
+    updated: Instant,
+}
+
+fn uploads() -> &'static Mutex<HashMap<String, ActiveUpload>> {
+    static UPLOADS: OnceLock<Mutex<HashMap<String, ActiveUpload>>> = OnceLock::new();
+    UPLOADS.get_or_init(Default::default)
+}
+
+pub(super) async fn handle(a: &crate::App, arguments: Value) -> Result<Value, String> {
+    file_request(a, arguments, |data| {
+        let mut reply = json!({"isError": false, "content": [{"type":"text"}]});
+        reply["content"][0]["text"] = Value::String(data.to_string());
+        reply
+    })
+    .await
+}
+
+pub(super) async fn handle_json(a: &crate::App, arguments: Value) -> Result<Value, String> {
+    file_request(a, arguments, std::convert::identity).await
+}
+
+// Keep both file I/O and encoding large tool replies off the async worker.
+async fn file_request(
+    a: &crate::App,
+    arguments: Value,
+    reply: fn(Value) -> Value,
+) -> Result<Value, String> {
+    let roots = roots_of(&a.profile);
+    tokio::task::spawn_blocking(move || {
+        let req: FileRequest =
+            serde_json::from_value(arguments).map_err(|_| "输入无效".to_owned())?;
+        handle_sync(req, &roots).map(reply)
+    })
+    .await
+    .map_err(|_| "电脑操作失败了。".to_owned())?
+}
+
+struct Roots {
+    desktop: PathBuf,
+    downloads: PathBuf,
+}
+
+impl Roots {
+    fn get(&self, target: TargetDir) -> &Path {
+        match target {
+            TargetDir::Desktop => &self.desktop,
+            TargetDir::Downloads => &self.downloads,
+        }
+    }
+}
+
+fn roots_of(profile: &crate::service::Profile) -> Roots {
+    Roots {
+        desktop: account_dir(profile, TargetDir::Desktop),
+        downloads: account_dir(profile, TargetDir::Downloads),
+    }
+}
+
+/// The account's own Desktop or Downloads: a desktop backend's HOME is the app's isolated profile.
+pub(crate) fn account_dir(profile: &crate::service::Profile, target: TargetDir) -> PathBuf {
+    let home = profile.cli_home();
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::{
+            FOLDERID_Desktop, FOLDERID_Downloads, FOLDERID_Profile,
+        };
+        // A trial with a home of its own stays in it.
+        if known_folder(&FOLDERID_Profile).as_deref() == Some(home) {
+            let moved = known_folder(match target {
+                TargetDir::Desktop => &FOLDERID_Desktop,
+                TargetDir::Downloads => &FOLDERID_Downloads,
+            });
+            if let Some(dir) = moved {
+                // Stored as `%USERPROFILE%\…`, which this process has set to the app's profile.
+                return match dir.strip_prefix(&profile.home) {
+                    Ok(rest) => home.join(rest),
+                    Err(_) => dir,
+                };
+            }
+        }
+    }
+    home.join(match target {
+        TargetDir::Desktop => "Desktop",
+        TargetDir::Downloads => "Downloads",
+    })
+}
+
+/// A folder of the Windows account, which OneDrive or its owner may have moved.
+#[cfg(windows)]
+fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::{System::Com::CoTaskMemFree, UI::Shell::SHGetKnownFolderPath};
+    let mut path = std::ptr::null_mut();
+    // SAFETY: a valid folder id and out pointer; the shell allocates a NUL-terminated string,
+    // read up to its NUL and then freed with CoTaskMemFree as the API requires.
+    unsafe {
+        let ok = SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut path) >= 0;
+        let folder = ok.then(|| {
+            let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+            std::ffi::OsString::from_wide(std::slice::from_raw_parts(path, len)).into()
+        });
+        CoTaskMemFree(path.cast());
+        folder
+    }
+}
+
+fn valid_transfer_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// `stem` is a file name up to its first dot: Windows opens the device whatever follows it.
+pub(crate) fn is_windows_reserved_name(stem: &str) -> bool {
+    if stem.len() == 3 {
+        stem.eq_ignore_ascii_case("CON")
+            || stem.eq_ignore_ascii_case("PRN")
+            || stem.eq_ignore_ascii_case("AUX")
+            || stem.eq_ignore_ascii_case("NUL")
+    } else if stem.len() == 4 {
+        let bytes = stem.as_bytes();
+        (b'1'..=b'9').contains(&bytes[3])
+            && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
+    } else {
+        false
+    }
+}
+
+/// Strict single-segment filename validation rejecting traversal, separators, NUL, control chars,
+/// trailing dots/spaces, Windows-invalid chars, and Windows reserved device names.
+pub(super) fn valid_filename(name: &str) -> bool {
+    if name.is_empty() || name.len() > 255 {
+        return false;
+    }
+    if name == "." || name == ".." || name.starts_with(STAGING_PREFIX) {
+        return false;
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return false;
+    }
+    if name.contains(['/', '\\', '\0', ':', '<', '>', '"', '|', '?', '*'])
+        || name.chars().any(char::is_control)
+    {
+        return false;
+    }
+    if is_windows_reserved_name(name.split('.').next().unwrap_or(name).trim()) {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+fn resolve_target_dir(dir: &Path) -> Result<PathBuf, String> {
+    let meta = fs::symlink_metadata(dir).map_err(|_| "路径无效".to_owned())?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("路径无效".to_owned());
+    }
+    fs::canonicalize(dir).map_err(|_| "路径无效".to_owned())
+}
+
+fn open_nofollow_write(path: &Path, create_new: bool) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(create_new);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
+fn total_staged_bytes(map: &HashMap<String, ActiveUpload>) -> u64 {
+    map.values()
+        .fold(0u64, |acc, entry| acc.saturating_add(entry.written))
+}
+
+fn sweep_stale_staging_files(dir: &Path, map: &HashMap<String, ActiveUpload>, ttl: Duration) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(STAGING_PREFIX) || !name.ends_with(".part") {
+            continue;
+        }
+        let path = entry.path();
+        if map.values().any(|active| active.staging_path == path) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let expired = meta
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= ttl);
+        if expired {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn prune_stale_uploads(map: &mut HashMap<String, ActiveUpload>, now: Instant) {
+    map.retain(|_, upload| {
+        if now.duration_since(upload.updated) <= STALE_UPLOAD_TTL {
+            return true;
+        }
+        let _ = fs::remove_file(&upload.staging_path);
+        false
+    });
+}
+
+fn split_stem_ext(name: &str) -> (&str, &str) {
+    // Keep leading dot on dotfiles (e.g. ".gitignore") as stem without extension.
+    if let Some(dot) = name.rfind('.') {
+        if dot > 0 && dot + 1 < name.len() {
+            return (&name[..dot], &name[dot..]);
+        }
+    }
+    (name, "")
+}
+
+/// Atomically moves `staging` into `dir` under `name`, or `stem (1).ext`, `stem (2).ext`, ...
+/// without overwriting any existing file or symlink.
+fn finalize_unique(staging: &Path, dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let (stem, ext) = split_stem_ext(name);
+    for index in 0..=1000u32 {
+        let candidate_name = if index == 0 {
+            name.to_owned()
+        } else {
+            format!("{stem} ({index}){ext}")
+        };
+        if !valid_filename(&candidate_name) {
+            continue;
+        }
+        let candidate = dir.join(&candidate_name);
+        match fs::hard_link(staging, &candidate) {
+            Ok(()) => {
+                let _ = fs::remove_file(staging);
+                // Double-check the destination remained inside the canonical target dir.
+                let canonical =
+                    fs::canonicalize(&candidate).map_err(|_| "写入文件失败".to_owned())?;
+                if canonical.parent() != Some(dir) {
+                    let _ = fs::remove_file(&candidate);
+                    return Err("路径无效".to_owned());
+                }
+                return Ok(canonical);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                // No hard links here (FAT32, exFAT, a synced folder), by whatever error.
+                if fs::symlink_metadata(&candidate).is_ok() {
+                    continue;
+                }
+                fs::rename(staging, &candidate).map_err(|_| "写入文件失败".to_owned())?;
+                let canonical =
+                    fs::canonicalize(&candidate).map_err(|_| "写入文件失败".to_owned())?;
+                if canonical.parent() != Some(dir) {
+                    let _ = fs::remove_file(&candidate);
+                    return Err("路径无效".to_owned());
+                }
+                return Ok(canonical);
+            }
+        }
+    }
+    Err("写入文件失败".to_owned())
+}
+
+fn handle_sync(req: FileRequest, roots: &Roots) -> Result<Value, String> {
+    handle_sync_with_limits(
+        req,
+        roots,
+        uploads(),
+        MAX_ACTIVE_UPLOADS,
+        MAX_TOTAL_STAGED_BYTES,
+    )
+}
+
+fn handle_sync_with_limits(
+    req: FileRequest,
+    roots: &Roots,
+    active_uploads: &Mutex<HashMap<String, ActiveUpload>>,
+    max_active_uploads: usize,
+    max_total_staged_bytes: u64,
+) -> Result<Value, String> {
+    match req {
+        FileRequest::UploadChunk {
+            transfer_id,
+            name,
+            target,
+            offset,
+            total,
+            data,
+            done,
+        } => {
+            if !valid_transfer_id(&transfer_id) || !valid_filename(&name) {
+                return Err("路径无效".to_owned());
+            }
+            if total.is_some_and(|t| t > MAX_UPLOAD_BYTES) {
+                return Err("附件过大".to_owned());
+            }
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(data.as_bytes())
+                .map_err(|_| "输入无效".to_owned())?;
+            if decoded.len() > MAX_UPLOAD_CHUNK_BYTES {
+                return Err("附件过大".to_owned());
+            }
+            let new_end = offset
+                .checked_add(decoded.len() as u64)
+                .ok_or_else(|| "附件过大".to_owned())?;
+            if new_end > MAX_UPLOAD_BYTES {
+                // Abort and clean up any active upload for this transfer.
+                if let Some(removed) = active_uploads.lock().unwrap().remove(&transfer_id) {
+                    let _ = fs::remove_file(&removed.staging_path);
+                }
+                return Err("附件过大".to_owned());
+            }
+            let dir = resolve_target_dir(roots.get(target))?;
+            let mut map = active_uploads.lock().unwrap();
+            prune_stale_uploads(&mut map, Instant::now());
+
+            // Sweep orphaned files once per transfer. Every chunk still checks active timeouts.
+            let first = offset == 0;
+            let (staging_path, previous_total) = if first {
+                sweep_stale_staging_files(&dir, &map, STALE_UPLOAD_TTL);
+                if let Some(prev) = map.remove(&transfer_id) {
+                    let _ = fs::remove_file(&prev.staging_path);
+                }
+                let path = dir.join(format!("{STAGING_PREFIX}{transfer_id}.part"));
+                if fs::symlink_metadata(&path).is_ok() {
+                    let _ = fs::remove_file(&path);
+                }
+                (path, None)
+            } else {
+                // A stray chunk must leave the original transfer available for retry.
+                let entry = map.remove(&transfer_id).ok_or("请求无效")?;
+                if entry.target != target || entry.name != name || entry.written != offset {
+                    map.insert(transfer_id, entry);
+                    return Err("请求无效".to_owned());
+                }
+                (entry.staging_path, entry.expected_total)
+            };
+
+            // This transfer is out of the map until the write succeeds. Count all its
+            // bytes once, including the part already staged.
+            let expected_total = total.or(previous_total);
+            let result = (|| -> Result<Option<PathBuf>, String> {
+                if previous_total
+                    .zip(total)
+                    .is_some_and(|(prev, next)| prev != next)
+                    || expected_total
+                        .is_some_and(|size| new_end > size || (done && new_end != size))
+                {
+                    return Err("输入无效".to_owned());
+                }
+                if first && map.len() >= max_active_uploads {
+                    return Err("请求无效".to_owned());
+                }
+                if total_staged_bytes(&map).saturating_add(new_end) > max_total_staged_bytes {
+                    return Err("附件过大".to_owned());
+                }
+                if !first
+                    && fs::symlink_metadata(&staging_path)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(true)
+                {
+                    return Err("路径无效".to_owned());
+                }
+                let mut file = open_nofollow_write(&staging_path, first)
+                    .map_err(|_| "写入文件失败".to_owned())?;
+                if !first {
+                    file.seek(SeekFrom::Start(offset))
+                        .map_err(|_| "写入文件失败".to_owned())?;
+                }
+                file.write_all(&decoded)
+                    .map_err(|_| "写入文件失败".to_owned())?;
+                file.flush().map_err(|_| "写入文件失败".to_owned())?;
+                drop(file);
+                done.then(|| finalize_unique(&staging_path, &dir, &name))
+                    .transpose()
+            })();
+
+            match result {
+                Ok(Some(saved)) => Ok(json!({"ok":true, "saved_path":saved.to_string_lossy()})),
+                Ok(None) => {
+                    map.insert(
+                        transfer_id,
+                        ActiveUpload {
+                            target,
+                            name,
+                            staging_path,
+                            written: new_end,
+                            expected_total,
+                            updated: Instant::now(),
+                        },
+                    );
+                    Ok(json!({"ok":true}))
+                }
+                Err(err) => {
+                    let _ = fs::remove_file(staging_path);
+                    Err(err)
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_roots() -> (tempfile::TempDir, Roots) {
+        let dir = tempfile::tempdir().unwrap();
+        let desktop = dir.path().join("Desktop");
+        let downloads = dir.path().join("Downloads");
+        fs::create_dir_all(&desktop).unwrap();
+        fs::create_dir_all(&downloads).unwrap();
+        (dir, Roots { desktop, downloads })
+    }
+
+    #[tokio::test]
+    async fn files_go_to_the_accounts_own_desktop_not_the_app_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, account) = (dir.path().join("profile"), dir.path().join("account"));
+        fs::create_dir_all(home.join("Desktop")).unwrap();
+        fs::create_dir_all(account.join("Desktop")).unwrap();
+        let (mut a, _folder) = crate::tests::with_bot();
+        let mut profile = (*a.profile).clone();
+        (profile.home, profile.history) = (home, Some(account.clone()));
+        a.profile = std::sync::Arc::new(profile);
+        let sent = json!({
+            "action":"upload_chunk", "transfer_id":uuid::Uuid::new_v4().to_string(),
+            "name":"notes.txt", "target":"desktop", "offset":0, "data":b64(b"hello"), "final":true,
+        });
+        handle_json(&a, sent).await.unwrap();
+        assert_eq!(
+            fs::read(account.join("Desktop/notes.txt")).unwrap(),
+            b"hello"
+        );
+    }
+
+    fn b64(data: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(data)
+    }
+
+    #[test]
+    fn chunked_upload_deduplicates_filenames_and_preserves_content() {
+        let (_dir, roots) = test_roots();
+        let tid1 = format!("t-{}", uuid::Uuid::new_v4());
+        let first = handle_sync(
+            FileRequest::UploadChunk {
+                transfer_id: tid1.clone(),
+                name: "report.pdf".into(),
+                target: TargetDir::Desktop,
+                offset: 0,
+                total: Some(11),
+                data: b64(b"hello "),
+                done: false,
+            },
+            &roots,
+        )
+        .unwrap();
+        assert_eq!(first, json!({ "ok": true }));
+
+        let second = handle_sync(
+            FileRequest::UploadChunk {
+                transfer_id: tid1,
+                name: "report.pdf".into(),
+                target: TargetDir::Desktop,
+                offset: 6,
+                total: Some(11),
+                data: b64(b"world"),
+                done: true,
+            },
+            &roots,
+        )
+        .unwrap();
+        assert_eq!(second["ok"], true);
+        let saved1 = PathBuf::from(second["saved_path"].as_str().unwrap());
+        assert_eq!(saved1.file_name().unwrap(), "report.pdf");
+        assert_eq!(fs::read(&saved1).unwrap(), b"hello world");
+
+        // Uploading a second file with the same name produces "report (1).pdf" without overwriting,
+        // and accepts wire alias `"final"` + `"total"` from Rune clients.
+        let tid2 = format!("t-{}", uuid::Uuid::new_v4());
+        let dup_req: FileRequest = serde_json::from_value(json!({
+            "action": "upload_chunk",
+            "transfer_id": tid2,
+            "name": "report.pdf",
+            "target": "desktop",
+            "offset": 0,
+            "total": 11,
+            "data": b64(b"second copy"),
+            "final": true,
+        }))
+        .unwrap();
+        let dup = handle_sync(dup_req, &roots).unwrap();
+        let saved2 = PathBuf::from(dup["saved_path"].as_str().unwrap());
+        assert_eq!(saved2.file_name().unwrap(), "report (1).pdf");
+        assert_eq!(fs::read(&saved2).unwrap(), b"second copy");
+        assert_eq!(fs::read(&saved1).unwrap(), b"hello world");
+    }
+
+    #[test]
+    fn out_of_order_chunks_are_retryable_but_expired_uploads_are_not() {
+        let (_dir, roots) = test_roots();
+        let active = Mutex::new(HashMap::new());
+        let chunk = |offset, data: &[u8], done| {
+            handle_sync_with_limits(
+                FileRequest::UploadChunk {
+                    transfer_id: "retry".into(),
+                    name: "transfer.bin".into(),
+                    target: TargetDir::Downloads,
+                    offset,
+                    total: (offset == 0).then_some(4),
+                    data: b64(data),
+                    done,
+                },
+                &roots,
+                &active,
+                1,
+                4,
+            )
+        };
+        let staged = roots.downloads.join(".genmubot-part-retry.part");
+        let target = roots.downloads.join("transfer.bin");
+        chunk(0, b"ab", false).unwrap();
+        for offset in [1, 3, 4] {
+            assert!(chunk(offset, b"X", false).is_err());
+            assert_eq!(fs::read(&staged).unwrap(), b"ab");
+            assert!(!target.exists());
+        }
+        chunk(2, b"c", false).unwrap();
+        prune_stale_uploads(
+            &mut active.lock().unwrap(),
+            Instant::now() + STALE_UPLOAD_TTL + Duration::from_secs(1),
+        );
+        assert!(chunk(3, b"d", true).is_err());
+        assert!(!staged.exists());
+        assert!(!target.exists());
+        assert!(active.lock().unwrap().is_empty());
+
+        chunk(0, b"X", false).unwrap();
+        chunk(0, b"ab", false).unwrap();
+        chunk(2, b"cd", true).unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"abcd");
+        assert!(!staged.exists());
+        assert!(active.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn path_traversal_and_oversized_uploads_are_rejected() {
+        let (_dir, roots) = test_roots();
+        for bad_name in [
+            "",
+            ".",
+            "..",
+            "../evil.txt",
+            "sub/file.txt",
+            "sub\\file.txt",
+            "bad\0name.txt",
+            "C:evil.txt",
+            ".genmubot-part-hack",
+        ] {
+            assert!(!valid_filename(bad_name), "should reject {bad_name:?}");
+            let res = handle_sync(
+                FileRequest::UploadChunk {
+                    transfer_id: format!("t-{}", uuid::Uuid::new_v4()),
+                    name: bad_name.into(),
+                    target: TargetDir::Downloads,
+                    offset: 0,
+                    total: None,
+                    data: b64(b"x"),
+                    done: true,
+                },
+                &roots,
+            );
+            assert!(res.is_err(), "upload should reject {bad_name:?}");
+        }
+
+        // Size cap enforcement (> 64 MiB).
+        let oversize = handle_sync(
+            FileRequest::UploadChunk {
+                transfer_id: format!("t-{}", uuid::Uuid::new_v4()),
+                name: "big.bin".into(),
+                target: TargetDir::Downloads,
+                offset: MAX_UPLOAD_BYTES,
+                total: None,
+                data: b64(b"x"),
+                done: true,
+            },
+            &roots,
+        );
+        assert!(oversize.is_err());
+    }
+
+    #[test]
+    fn windows_reserved_names_trailing_dots_spaces_and_bad_chars_are_rejected() {
+        for bad_name in [
+            "CON",
+            "con",
+            "PRN",
+            "aux.txt",
+            "NUL.tar.gz",
+            "COM1",
+            "com9.log",
+            "LPT1",
+            "lpt9.pdf",
+            "CON .txt",
+            "file.",
+            "file ",
+            "file. ",
+            "a<b.txt",
+            "a>b.txt",
+            "a\"b.txt",
+            "a|b.txt",
+            "a?b.txt",
+            "a*b.txt",
+        ] {
+            assert!(!valid_filename(bad_name), "should reject {bad_name:?}");
+        }
+        for ok_name in [
+            "console.txt",
+            "null.bin",
+            "COM0.txt",
+            "COM10.txt",
+            "LPT0.txt",
+            ".gitignore",
+            "report (1).pdf",
+        ] {
+            assert!(valid_filename(ok_name), "should allow {ok_name:?}");
+        }
+    }
+
+    #[test]
+    fn total_mismatch_and_concurrent_or_aggregate_caps_reject_and_clean_staging() {
+        let (_dir, roots) = test_roots();
+        let active: Mutex<HashMap<String, ActiveUpload>> = Mutex::new(HashMap::new());
+
+        // Single-chunk total mismatch is rejected without leaving a staging file.
+        let single_mismatch = handle_sync_with_limits(
+            FileRequest::UploadChunk {
+                transfer_id: "mismatch-1".into(),
+                name: "one.txt".into(),
+                target: TargetDir::Downloads,
+                offset: 0,
+                total: Some(10),
+                data: b64(b"short"),
+                done: true,
+            },
+            &roots,
+            &active,
+            MAX_ACTIVE_UPLOADS,
+            MAX_TOTAL_STAGED_BYTES,
+        );
+        assert!(single_mismatch.is_err());
+        assert!(!roots
+            .downloads
+            .join(".genmubot-part-mismatch-1.part")
+            .exists());
+
+        // Multi-chunk total mismatch removes staging file and map entry.
+        handle_sync_with_limits(
+            FileRequest::UploadChunk {
+                transfer_id: "mismatch-2".into(),
+                name: "two.txt".into(),
+                target: TargetDir::Downloads,
+                offset: 0,
+                total: Some(10),
+                data: b64(b"hello"),
+                done: false,
+            },
+            &roots,
+            &active,
+            MAX_ACTIVE_UPLOADS,
+            MAX_TOTAL_STAGED_BYTES,
+        )
+        .unwrap();
+        let multi_mismatch = handle_sync_with_limits(
+            FileRequest::UploadChunk {
+                transfer_id: "mismatch-2".into(),
+                name: "two.txt".into(),
+                target: TargetDir::Downloads,
+                offset: 5,
+                total: Some(10),
+                data: b64(b"!!"),
+                done: true,
+            },
+            &roots,
+            &active,
+            MAX_ACTIVE_UPLOADS,
+            MAX_TOTAL_STAGED_BYTES,
+        );
+        assert!(multi_mismatch.is_err());
+        assert!(!roots
+            .downloads
+            .join(".genmubot-part-mismatch-2.part")
+            .exists());
+        assert!(active.lock().unwrap().is_empty());
+
+        // Concurrent upload cap rejects the (N+1)th upload until one finishes.
+        for i in 0..MAX_ACTIVE_UPLOADS {
+            handle_sync_with_limits(
+                FileRequest::UploadChunk {
+                    transfer_id: format!("slot-{i}"),
+                    name: format!("f{i}.bin"),
+                    target: TargetDir::Downloads,
+                    offset: 0,
+                    total: Some(4),
+                    data: b64(b"ab"),
+                    done: false,
+                },
+                &roots,
+                &active,
+                MAX_ACTIVE_UPLOADS,
+                MAX_TOTAL_STAGED_BYTES,
+            )
+            .unwrap();
+        }
+        let over_slots = handle_sync_with_limits(
+            FileRequest::UploadChunk {
+                transfer_id: "slot-extra".into(),
+                name: "extra.bin".into(),
+                target: TargetDir::Downloads,
+                offset: 0,
+                total: Some(2),
+                data: b64(b"xy"),
+                done: false,
+            },
+            &roots,
+            &active,
+            MAX_ACTIVE_UPLOADS,
+            MAX_TOTAL_STAGED_BYTES,
+        );
+        assert!(over_slots.is_err());
+        assert!(!roots
+            .downloads
+            .join(".genmubot-part-slot-extra.part")
+            .exists());
+
+        // Aggregate in-flight staged bytes cap rejects uploads that exceed the total cap.
+        let capped: Mutex<HashMap<String, ActiveUpload>> = Mutex::new(HashMap::new());
+        handle_sync_with_limits(
+            FileRequest::UploadChunk {
+                transfer_id: "agg-1".into(),
+                name: "a.bin".into(),
+                target: TargetDir::Desktop,
+                offset: 0,
+                total: None,
+                data: b64(b"123456"),
+                done: false,
+            },
+            &roots,
+            &capped,
+            MAX_ACTIVE_UPLOADS,
+            10,
+        )
+        .unwrap();
+        let over_agg = handle_sync_with_limits(
+            FileRequest::UploadChunk {
+                transfer_id: "agg-2".into(),
+                name: "b.bin".into(),
+                target: TargetDir::Desktop,
+                offset: 0,
+                total: None,
+                data: b64(b"12345"),
+                done: false,
+            },
+            &roots,
+            &capped,
+            MAX_ACTIVE_UPLOADS,
+            10,
+        );
+        assert!(over_agg.is_err());
+        assert!(!roots.desktop.join(".genmubot-part-agg-2.part").exists());
+
+        // Stale orphan .genmubot-part-*.part files are swept without touching active ones.
+        let orphan = roots.desktop.join(".genmubot-part-orphan.part");
+        fs::write(&orphan, b"stale").unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        // The resolved folder, as uploads use (macOS's /var is a symlink to /private/var).
+        sweep_stale_staging_files(
+            &resolve_target_dir(&roots.desktop).unwrap(),
+            &capped.lock().unwrap(),
+            Duration::from_millis(1),
+        );
+        assert!(!orphan.exists());
+        assert!(roots.desktop.join(".genmubot-part-agg-1.part").exists());
+    }
+}

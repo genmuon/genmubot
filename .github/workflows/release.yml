@@ -1,0 +1,356 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/release.yml'
+      - '.github/workflows/dependencies.yml'
+      - 'scripts/version_only.py'
+      - 'scripts/bump.py'
+      - 'scripts/package-personal.py'
+      - 'scripts/package-personal.iss'
+      - 'scripts/public_content.py'
+      - 'scripts/workbench_fixture.py'
+      - 'helper/macos/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  dependencies:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/dependencies.yml
+
+  version:
+    name: Check release version
+    runs-on: ubuntu-latest
+    outputs:
+      version_only: ${{ steps.scope.outputs.version_only }}
+      platforms: ${{ steps.targets.outputs.platforms }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check Git history and release metadata
+        run: |
+          tip=HEAD
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            tip="$GITHUB_REF"
+            git merge-base --is-ancestor HEAD refs/remotes/origin/main
+            test "$(git rev-parse "$tip^{commit}")" = "$(git rev-parse HEAD)"
+          fi
+          python3 scripts/public_content.py --history "$tip"
+          python3 scripts/public_content.py --review "$GITHUB_EVENT_PATH"
+      - name: Check version and release tag
+        shell: bash
+        run: |
+          python3 scripts/bump.py --check
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            version=$(python3 -c 'import tomllib; print(tomllib.load(open("server/Cargo.toml", "rb"))["package"]["version"])')
+            [[ "$GITHUB_REF_NAME" == "v$version" ]] || { echo "Expected tag v$version"; exit 1; }
+          fi
+      - name: Select package targets
+        id: targets
+        shell: python
+        run: |
+          import json, os
+          targets = {"windows-x64": "windows-latest", "linux-x64": "ubuntu-22.04", "linux-arm64": "ubuntu-22.04-arm"}
+          if os.environ["GITHUB_EVENT_NAME"] == "push":
+              targets.update({"macos-arm64": "macos-26", "macos-x64": "macos-26-intel"})
+          matrix = [{"platform": platform, "os": runner} for platform, runner in targets.items()]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("platforms=" + json.dumps(matrix), file=output)
+      - name: Identify an exact version bump
+        if: github.event_name == 'pull_request'
+        id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/version_only.py "$BASE" >> "$GITHUB_OUTPUT"
+
+  package:
+    needs: version
+    if: needs.version.outputs.version_only != 'true'
+    name: Package ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.version.outputs.platforms) }}
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=lld
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - run: python scripts/prepare-rune.py
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 'stable'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.platform }}
+      - name: Install Linux desktop build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            lld libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev \
+            libdbus-1-dev libfontconfig1-dev pkg-config desktop-file-utils
+      - name: Locate the Windows resource and installer compilers
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $rc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\rc.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $rc) { throw "rc.exe not found in the Windows SDK" }
+          Add-Content $env:GITHUB_PATH $rc.DirectoryName
+          if (-not (Get-Command ISCC.exe -ErrorAction SilentlyContinue)) {
+            $inno = "${env:ProgramFiles(x86)}\Inno Setup 6"
+            if (-not (Test-Path "$inno\ISCC.exe")) { throw "Inno Setup 6 not found" }
+            Add-Content $env:GITHUB_PATH $inno
+          }
+      - name: Check the bundled Mac helper before building Rust
+        if: runner.os == 'macOS'
+        run: swift build -c release --package-path helper/macos --scratch-path "$CARGO_TARGET_DIR/swift"
+      - name: Build the Personal Edition
+        shell: bash
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          test -n "$host"
+          CARGO_ENCODED_RUSTFLAGS=$(python scripts/public_content.py --rustflags "$host")
+          export CARGO_ENCODED_RUSTFLAGS
+          # QuickJS also embeds C source paths via __FILE__.
+          if [[ "$RUNNER_OS" != Windows ]]; then
+            export CFLAGS="${CFLAGS:-} -ffile-prefix-map=$CARGO_TARGET_DIR=/build/target"
+            CFLAGS+=" -ffile-prefix-map=${CARGO_HOME:-$HOME/.cargo}=/build/cargo"
+            CFLAGS+=" -ffile-prefix-map=$PWD=/build/source"
+          fi
+          cargo build --locked --profile dist --manifest-path server/Cargo.toml --bin genmubot
+          cargo build --locked --profile dist --manifest-path client-rune/Cargo.toml --bin GenmubotRune
+          python scripts/package-personal.py "${{ matrix.platform }}"
+      - name: Inspect the packaged application
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mount="$RUNNER_TEMP/personal-image"
+          mkdir "$mount"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" dist/personal/*.dmg
+          trap 'hdiutil detach "$mount"' EXIT
+          python3 scripts/public_content.py --package "$mount/Genmubot Personal.app"
+          python3 scripts/workbench_fixture.py "$mount/Genmubot Personal.app/Contents/MacOS/bin/genmubot"
+      - name: Verify the Debian desktop entry and bundled binaries
+        if: runner.os == 'Linux'
+        run: |
+          deb=dist/personal/Genmubot-Personal-${{ matrix.platform }}.deb
+          test "$(dpkg-deb -f "$deb" Architecture)" = "$(dpkg --print-architecture)"
+          test "$(dpkg-deb -f "$deb" Package)" = genmubot-personal
+          root="$RUNNER_TEMP/personal-deb"
+          dpkg-deb -x "$deb" "$root"
+          python3 scripts/public_content.py --package "$root"
+          python3 scripts/workbench_fixture.py "$root/opt/genmubot-personal/bin/genmubot"
+          desktop-file-validate "$root/usr/share/applications/genmubot-personal.desktop"
+          test -s "$root/usr/share/icons/hicolor/512x512/apps/genmubot-personal.png"
+          for file in GenmubotRune bin/genmubot; do
+            test -x "$root/opt/genmubot-personal/$file"
+            cmp "$root/opt/genmubot-personal/$file" "$CARGO_TARGET_DIR/dist/${file##*/}"
+          done
+      - name: Test the per-user installer and uninstaller
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $folder = "$env:LOCALAPPDATA\Programs\Genmubot Personal"
+          $flags = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-'
+          $installer = 'dist\personal\Genmubot-Personal-windows-x64.exe'
+          if ((Start-Process $installer -ArgumentList $flags -Wait -PassThru).ExitCode) { throw 'Install failed' }
+          # Compare every delivered file to the scanned ZIP. Inno writes its own uninstall log on this PC.
+          $archive = Join-Path $env:RUNNER_TEMP 'personal-zip'
+          Expand-Archive -LiteralPath 'dist\personal\Genmubot-Personal-windows-x64.zip' -DestinationPath $archive
+          $reference = Join-Path $archive 'Genmubot Personal'
+          python scripts/public_content.py --package "$reference"
+          if ($LASTEXITCODE) { throw 'Package content rejected' }
+          foreach ($item in (Get-ChildItem -LiteralPath $reference -Recurse -File)) {
+            $relative = [IO.Path]::GetRelativePath($reference, $item.FullName)
+            $installed = Join-Path $folder $relative
+            if (!(Test-Path -LiteralPath $installed) -or (Get-FileHash $item.FullName).Hash -ne (Get-FileHash $installed).Hash) {
+              throw 'Installed content differs from the ZIP'
+            }
+          }
+          foreach ($item in (Get-ChildItem -LiteralPath $folder -Recurse -File -Force)) {
+            $relative = [IO.Path]::GetRelativePath($folder, $item.FullName)
+            if ($relative -in 'unins000.exe', 'unins000.dat') { continue }
+            if (!(Test-Path -LiteralPath (Join-Path $reference $relative) -PathType Leaf)) {
+              throw 'Installed file missing from the ZIP'
+            }
+          }
+          foreach ($file in 'GenmubotRune.exe', 'bin\genmubot.exe') {
+            $source = Join-Path "$env:CARGO_TARGET_DIR\dist" (Split-Path $file -Leaf)
+            if ((Get-FileHash "$folder\$file").Hash -ne (Get-FileHash $source).Hash) {
+              throw "Unexpected installed file: $file"
+            }
+          }
+          python scripts/workbench_fixture.py "$folder\bin\genmubot.exe"
+          if ($LASTEXITCODE) { throw 'Installed server failed to reopen its workbench' }
+          if ((Start-Process "$folder\unins000.exe" -ArgumentList $flags -Wait -PassThru).ExitCode) { throw 'Uninstall failed' }
+          if ((Test-Path "$folder\GenmubotRune.exe") -or (Test-Path "$folder\bin\genmubot.exe")) { throw 'Incomplete uninstall' }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: personal-${{ matrix.platform }}
+          path: dist/personal/*
+          if-no-files-found: error
+          compression-level: 0
+
+  checksums:
+    name: Verify the complete set of downloads
+    runs-on: ubuntu-latest
+    needs: package
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: personal-*
+          merge-multiple: true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: source
+          sparse-checkout: scripts
+      - name: Check selected platforms and write SHA256SUMS
+        run: |
+          files=(Genmubot-Personal-{windows-x64.{zip,exe},linux-{x64,arm64}.{tar.gz,deb}})
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            files+=(Genmubot-Personal-macos-{arm64,x64}.dmg)
+          fi
+          for file in "${files[@]}"; do test -s "$file"; done
+          unzip -q Genmubot-Personal-windows-x64.zip -d windows
+          test -s "windows/Genmubot Personal/GenmubotRune.exe"
+          test -s "windows/Genmubot Personal/bin/genmubot.exe"
+          for arch in x64 arm64; do
+            mkdir "$arch"
+            tar -xzf "Genmubot-Personal-linux-$arch.tar.gz" -C "$arch"
+            test -x "$arch/Genmubot Personal/GenmubotRune"
+            test -x "$arch/Genmubot Personal/bin/genmubot"
+          done
+          for folder in windows x64 arm64; do
+            python3 source/scripts/public_content.py --package "$folder"
+          done
+          sha256sum "${files[@]}" > SHA256SUMS
+          sha256sum -c --strict SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: personal-checksums
+          path: SHA256SUMS
+          if-no-files-found: error
+
+  provenance:
+    name: Sign release provenance
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    needs: [checksums, dependencies]
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: personal-checksums
+      - name: Include the manifest itself in the signed subjects
+        run: |
+          test "$(wc -l < SHA256SUMS)" -eq 8
+          cp SHA256SUMS subjects.txt
+          sha256sum SHA256SUMS >> subjects.txt
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        id: attest
+        with:
+          subject-checksums: subjects.txt
+          create-storage-record: false
+      - name: Keep a downloadable Sigstore bundle
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: cp "$BUNDLE" Genmubot-Personal.sigstore.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: personal-attestation
+          path: Genmubot-Personal.sigstore.json
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    needs: provenance
+    permissions:
+      contents: write
+      attestations: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: personal-*
+          merge-multiple: true
+      - name: Publish all verified packages together
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          files=(Genmubot-Personal-*)
+          test "${#files[@]}" -eq 8
+          bundle=Genmubot-Personal.sigstore.json
+          for file in SHA256SUMS "${files[@]}"; do
+            gh attestation verify "$file" --bundle "$bundle" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          done
+          sha256sum -c --strict SHA256SUMS
+          tag="$GITHUB_REF_NAME"
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          base="$url/releases/download/$tag"
+          cat > notes.md <<EOF
+          ## Genmubot Personal Edition
+
+          - macOS 14+: [Apple silicon]($base/Genmubot-Personal-macos-arm64.dmg) · [Intel]($base/Genmubot-Personal-macos-x64.dmg)
+          - Windows x64: [Per-user installer]($base/Genmubot-Personal-windows-x64.exe) · [ZIP]($base/Genmubot-Personal-windows-x64.zip)
+          - Linux x64: [DEB]($base/Genmubot-Personal-linux-x64.deb) · [tar.gz]($base/Genmubot-Personal-linux-x64.tar.gz)
+          - Linux ARM64: [DEB]($base/Genmubot-Personal-linux-arm64.deb) · [tar.gz]($base/Genmubot-Personal-linux-arm64.tar.gz)
+          - [SHA256SUMS for all eight downloads]($base/SHA256SUMS) · [Sigstore bundle]($base/$bundle)
+
+          Verify a download with GitHub CLI (replace FILE with the downloaded path).
+
+          ~~~sh
+          gh release verify-asset $tag FILE --repo $GITHUB_REPOSITORY
+          gh attestation verify FILE --repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml --source-ref $GITHUB_REF --source-digest $GITHUB_SHA --deny-self-hosted-runners
+          ~~~
+
+          Open the app to start the bundled local server. No GenmuID is required. Model providers still require their own authorization.
+
+          The macOS apps are ad hoc signed and unnotarized. The Windows and Linux downloads have no OS-level publisher signature. See the [installation and source guide]($url/blob/$tag/README.md) or use the [signed website packages](https://genmubot.com).
+          EOF
+          # With assets, gh stages a draft and publishes only after every upload succeeds.
+          gh release create "$tag" --verify-tag --title "Genmubot $tag" \
+            --generate-notes --notes-file notes.md SHA256SUMS "$bundle" "${files[@]}"
+          # GitHub issues the release attestation after publishing the immutable assets.
+          for delay in 0 3 10 30; do
+            sleep "$delay"
+            if gh release verify "$tag"; then
+              for file in SHA256SUMS "$bundle" "${files[@]}"; do
+                gh release verify-asset "$tag" "$file"
+              done
+              exit 0
+            fi
+          done
+          exit 1

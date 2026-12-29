@@ -1,0 +1,1558 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index f93092e6d89a9aa271cc109061ae8a1d03b0cce0..904f78e87e0e1f5efd3d8c637139e3108d0dea81 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2265,4 +2265,5 @@ name = "rune-text"
+ version = "0.0.1"
+ dependencies = [
++ "icu_segmenter",
+  "libc",
+  "procwatch",
+diff --git a/changelog/unreleased/2026-12-21-compositor-backdrops.md b/changelog/unreleased/2026-12-21-compositor-backdrops.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..035f10a6c32dcb490659d30478291b45645200fd
+--- /dev/null
++++ b/changelog/unreleased/2026-12-21-compositor-backdrops.md
+@@ -0,0 +1 @@
++- Let lens compositors copy beyond a slot's clip with `El::effect_backdrop_reach` and check atlas generations and LCD mode before reusing a prepared background with `Renderer::prefix_resources`.
+diff --git a/changelog/unreleased/2026-12-21-instance-distortion-shader.md b/changelog/unreleased/2026-12-21-instance-distortion-shader.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..8b416de7b125a1adefe40ca279e79ea9ff884b60
+--- /dev/null
++++ b/changelog/unreleased/2026-12-21-instance-distortion-shader.md
+@@ -0,0 +1 @@
++- `rune-fx` adds `FxRenderer::with_distort_shader` to customize distortion WGSL for one renderer while keeping the built-in pipelines available to other renderers.
+diff --git a/changelog/unreleased/2026-12-21-mac-cjk-dictionary.md b/changelog/unreleased/2026-12-21-mac-cjk-dictionary.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ef168561c745b5431aafbb96a6ccdd4f9d72a6e
+--- /dev/null
++++ b/changelog/unreleased/2026-12-21-mac-cjk-dictionary.md
+@@ -0,0 +1 @@
++- On macOS, `segmenter-dictionaries` now lets apps share one ICU4X Chinese and Japanese dictionary across threads for text layout and selection. Default builds still use the system tokenizer.
+diff --git a/changelog/unreleased/2026-12-21-shared-window-popup-menu.md b/changelog/unreleased/2026-12-21-shared-window-popup-menu.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..23c30308a5a927cd5567f00602832d9e125795a4
+--- /dev/null
++++ b/changelog/unreleased/2026-12-21-shared-window-popup-menu.md
+@@ -0,0 +1 @@
++- `SharedWindowSpec::on_popup_menu` lets a shared window display and resolve its own in-window context menus, including text editing actions.
+diff --git a/changelog/unreleased/2026-12-25-cjk-latin-gap-and-tidy-breaks.md b/changelog/unreleased/2026-12-25-cjk-latin-gap-and-tidy-breaks.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..b54cb9664434d88e241f7c9770b75401be464c43
+--- /dev/null
++++ b/changelog/unreleased/2026-12-25-cjk-latin-gap-and-tidy-breaks.md
+@@ -0,0 +1 @@
++- Add `rune::text::set_cjk_latin_gap`, an app-wide switch that leaves a sixth of an em where Han or kana meets Latin letters or digits without a space, and `MarkdownStyle::tidy_breaks`, which keeps a number on one line with its unit and lets settled prose wrap pretty; both are off by default.
+diff --git a/crates/rune-el/src/el/effect.rs b/crates/rune-el/src/el/effect.rs
+index 9a15698a79ce05b09be9a30909b3e1832bc91dec..ab61137062a25590e4d04448cb3dc9dc64f814b8 100644
+--- a/crates/rune-el/src/el/effect.rs
++++ b/crates/rune-el/src/el/effect.rs
+@@ -21,4 +21,6 @@ use crate::{Color, El};
+     /// Asks for a backdrop copy (`El::effect_backdrop`).
+     pub backdrop: bool,
++    /// Additional points sampled outside the slot, independent of the draw clip.
++    pub reach: f32,
+     /// Bounds the backdrop copy and draw scissor to the slot's clipped screen-space rect + bleed
+     /// (or explicit `backdrop_rect` when set) (`El::effect_backdrop_bounded`).
+@@ -43,4 +45,5 @@ impl PartialEq for EffectSlot {
+         self.bleed == o.bleed
+             && self.backdrop == o.backdrop
++            && self.reach == o.reach
+             && self.backdrop_bounded == o.backdrop_bounded
+             && self.backdrop_coalesce == o.backdrop_coalesce
+@@ -114,4 +117,12 @@ impl El {
+         self
+     }
++    /// Limits a backdrop copy to the slot's rect padded by `pt` points without changing the
++    /// draw scissor. Use with [`Self::effect_backdrop`] for lenses that sample past their clip.
++    /// Zero, invalid values and isolated layers keep full copies. Explicit bounded copies
++    /// ([`Self::effect_backdrop_bounded`]) take precedence.
++    pub fn effect_backdrop_reach(mut self, pt: f32) -> Self {
++        self.effect_slot_mut().reach = if pt.is_finite() { pt.max(0.0) } else { 0.0 };
++        self
++    }
+     /// Bounds an [`El::effect_backdrop(true)`](Self::effect_backdrop) copy — and the slot's
+     /// `EffectPhase::Draw` scissor (`EffectSite::scissor`) — to the slot's clipped screen-space
+diff --git a/crates/rune-fx/src/pack.rs b/crates/rune-fx/src/pack.rs
+index c4dfd4a6e26017f7833aa8d04b5d034c7af2b9e7..ec2a325b144e96d7ead15a6deaa47dce528440f2 100644
+--- a/crates/rune-fx/src/pack.rs
++++ b/crates/rune-fx/src/pack.rs
+@@ -177,5 +177,5 @@ const KIND_PULSE: usize = 1;
+ const KIND_ELECTRIC: usize = 2;
+ const KIND_FIRE: usize = 3;
+-const KIND_DISTORT: usize = 4;
++pub(crate) const KIND_DISTORT: usize = 4;
+ const KIND_MOTION: usize = 5;
+ const KIND_EXTRAS: usize = 6;
+diff --git a/crates/rune-fx/src/pipes.rs b/crates/rune-fx/src/pipes.rs
+index 622547bed43142202ecbb7e6251bda41d6e011b8..8d0e807e3a90ee17d2d138255eb15349b9965e1d 100644
+--- a/crates/rune-fx/src/pipes.rs
++++ b/crates/rune-fx/src/pipes.rs
+@@ -185,7 +185,7 @@ impl Pipes {
+     }
+
+-    fn module(&self, kind: usize) -> &rune_gpu::ShaderModule {
++    pub(crate) fn module(&self, kind: usize, src: &str) -> &rune_gpu::ShaderModule {
+         self.modules[kind].get_or_init(|| {
+-            let (name, src) = SOURCES[kind];
++            let name = SOURCES[kind].0;
+             #[cfg(all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(test)))]
+             let source = std::borrow::Cow::Borrowed(src);
+@@ -202,5 +202,5 @@ impl Pipes {
+
+     fn build(&self, kind: usize, blend: usize, format: rune_gpu::TextureFormat) -> rune_gpu::RenderPipeline {
+-        let module = self.module(kind);
++        let module = self.module(kind, SOURCES[kind].1);
+         self.device.create_render_pipeline(&rune_gpu::RenderPipelineDescriptor {
+             label: Some(SOURCES[kind].0),
+diff --git a/crates/rune-fx/src/renderer.rs b/crates/rune-fx/src/renderer.rs
+index 85974ef0e3363f99391b26abe358d316dc8806c0..581ddea98573d50f2b9956cfdee2a365c9ca7cc7 100644
+--- a/crates/rune-fx/src/renderer.rs
++++ b/crates/rune-fx/src/renderer.rs
+@@ -325,4 +325,21 @@ impl FxRenderer {
+     }
+
++    /// Creates a renderer with custom WGSL for its entire [`Fx::Distort`] family.
++    ///
++    /// The source follows the shared clip and effect prelude and must define
++    /// `fn shade(i: Inst, px: vec2f) -> vec4f` returning premultiplied linear color.
++    /// On native platforms, call `rune::gpu::register_wgsl_compiler()` before construction.
++    #[cfg(feature = "wgsl-compiler")]
++    pub fn with_distort_shader(
++        device: &rune_gpu::Device,
++        format: rune_gpu::TextureFormat,
++        opts: FxOptions,
++        source: &str,
++    ) -> FxRenderer {
++        let renderer = Self::new(device, format, opts);
++        renderer.pipes.module(crate::pack::KIND_DISTORT, source);
++        renderer
++    }
++
+     /// Like [`Self::new`], passing an optional `rune_gpu::PipelineCache` to lazily compiled effect,
+     /// mask-pyramid, backdrop-blur, and fire-simulation pipelines on `device`.
+diff --git a/crates/rune-fx/tests/integration/lifecycle.rs b/crates/rune-fx/tests/integration/lifecycle.rs
+index 1d1fa1aecdc57bf05b3294819b56f3a0898dd8d3..b8cf6531a88ac17c1b0344a9e7de429e066a80ff 100644
+--- a/crates/rune-fx/tests/integration/lifecycle.rs
++++ b/crates/rune-fx/tests/integration/lifecycle.rs
+@@ -85,4 +85,32 @@ fn draw(gpu: &Gpu, fx: &mut FxRenderer, layers: &[FxLayer], into_encoder: bool)
+ }
+
++#[cfg(feature = "wgsl-compiler")]
++#[test]
++fn custom_distortion_is_local_to_one_renderer_and_effect_family() {
++    let Some(gpu) = Gpu::test_headless() else {
++        return;
++    };
++    rune::gpu::register_wgsl_compiler();
++    let mut custom = FxRenderer::with_distort_shader(
++        &gpu.device,
++        FORMAT,
++        FxOptions::default(),
++        "fn shade(i: Inst, px: vec2f) -> vec4f { return vec4f(0.0, i.p1.x, 0.0, 1.0); }",
++    );
++    let mut builtin = FxRenderer::new(&gpu.device, FORMAT, FxOptions::default());
++    let center = ((40 * SIZE + 40) * 4) as usize;
++    let green = [0, 255, 0, 255];
++    for into_encoder in [false, true] {
++        let a = draw(&gpu, &mut custom, &[frosted()], into_encoder);
++        let b = draw(&gpu, &mut builtin, &[frosted()], into_encoder);
++        assert_eq!(a[center..center + 4], green);
++        assert_ne!(b[center..center + 4], green);
++        assert_eq!(
++            draw(&gpu, &mut custom, &[glow()], into_encoder),
++            draw(&gpu, &mut builtin, &[glow()], into_encoder)
++        );
++    }
++}
++
+ #[test]
+ fn uploads_recorded_into_the_frame_encoder_draw_the_same_without_a_submission_of_their_own() {
+diff --git a/crates/rune-host/src/app/shared_runtime/window_parts.rs b/crates/rune-host/src/app/shared_runtime/window_parts.rs
+index c504db05940d6426b2ad06ddac3093291971004f..1a1505a4116bfe1b2a878bf66c55b5fd4a9dd9ec 100644
+--- a/crates/rune-host/src/app/shared_runtime/window_parts.rs
++++ b/crates/rune-host/src/app/shared_runtime/window_parts.rs
+@@ -134,4 +134,5 @@ fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
+     core.host.has_on_frame_landed = hooks.on_frame_landed.is_some();
+     hooks.on_ime = spec.on_ime;
++    hooks.on_popup_menu = spec.on_popup_menu;
+     hooks.on_back_gesture = spec.on_back_gesture;
+     hooks.turn_scope = turn_scope;
+diff --git a/crates/rune-host/src/window/spec/shared.rs b/crates/rune-host/src/window/spec/shared.rs
+index a135417bfee0355e9e5e812f31f6f92e40f76519..2eb1a59e3057f2954bfdf2d0ff0df82602917302 100644
+--- a/crates/rune-host/src/window/spec/shared.rs
++++ b/crates/rune-host/src/window/spec/shared.rs
+@@ -38,4 +38,5 @@ pub struct SharedWindowSpec<S: 'static> {
+     #[doc(hidden)] pub on_frame_landed: Option<std::sync::Arc<dyn Fn(&mut S, crate::FrameLanded, &mut Tx) + Send + Sync>>,
+     #[doc(hidden)] pub on_ime: Option<fn(&mut S, &Ime, &mut Tx) -> bool>,
++    #[doc(hidden)] pub on_popup_menu: Option<fn(&mut S, rune_el::popup_menu::PopupMenuRequest, &mut Tx)>,
+     #[doc(hidden)] pub on_back_gesture: Option<fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool>,
+     #[cfg(not(target_arch = "wasm32"))]
+@@ -180,5 +181,5 @@ impl<S: 'static> SharedWindowSpec<S> {
+             poll: None, on_key: None, on_key_capture: None, on_key_up_capture: None,
+             on_focus: None, on_mods: None, on_visibility: None, on_network_change: None, on_input_source_change: None, on_clock_change: None, on_frame_landed: None, on_ime: None,
+-            on_back_gesture: None,
++            on_popup_menu: None, on_back_gesture: None,
+             #[cfg(not(target_arch = "wasm32"))]
+             on_window_event: None,
+@@ -284,4 +285,8 @@ impl<S: 'static> SharedWindowSpec<S> {
+
+     spec_setters! { @opt
++        /// Handles in-window pop-up and context menus for this shared window.
++        /// Inherits [`App::in_window_popup_menus`](crate::App::in_window_popup_menus).
++        /// Call [`Tx::resolve_popup_menu`] in the window that opened the menu.
++        on_popup_menu(f: fn(&mut S, rune_el::popup_menu::PopupMenuRequest, &mut Tx)) => on_popup_menu;
+         /// Runs when this window becomes visible or hidden/occluded.
+         on_visibility(f: fn(&mut S, bool, &mut Tx)) => on_visibility;
+diff --git a/crates/rune-kit-core/src/markdown.rs b/crates/rune-kit-core/src/markdown.rs
+index 237ff6310484fecbfbe9493a8b74072ebf5317c2..75acdc215829a0d015c35e1b05254b50035b082a 100644
+--- a/crates/rune-kit-core/src/markdown.rs
++++ b/crates/rune-kit-core/src/markdown.rs
+@@ -747,4 +747,6 @@ mod justify_stream_tests;
+ mod justify_tests;
+ #[cfg(test)]
++mod tidy_breaks_tests;
++#[cfg(test)]
+ mod mermaid_stream_tests;
+ #[cfg(test)]
+diff --git a/crates/rune-kit-core/src/markdown/render.rs b/crates/rune-kit-core/src/markdown/render.rs
+index b3171354a39d3a6eaf8c9d96862a0e77f4379a00..f72009b65dbfee715c78d1032b0125abbe2e018b 100644
+--- a/crates/rune-kit-core/src/markdown/render.rs
++++ b/crates/rune-kit-core/src/markdown/render.rs
+@@ -9,4 +9,5 @@ mod code;
+ mod hyphens;
+ mod inline;
++mod units;
+ mod source_copy;
+
+diff --git a/crates/rune-kit-core/src/markdown/render/blocks.rs b/crates/rune-kit-core/src/markdown/render/blocks.rs
+index 4ffdd22b73cdfbd11cd7ae1185e9b1ba6d8beec3..0c035bd6aa668de3d4d73db231fd25c0cd73abc4 100644
+--- a/crates/rune-kit-core/src/markdown/render/blocks.rs
++++ b/crates/rune-kit-core/src/markdown/render/blocks.rs
+@@ -269,5 +269,5 @@ impl Renderer<'_> {
+                         s.headings[idx],
+                         s.heading_ink(*l),
+-                        super::inline::ParaJustify::Ragged,
++                        self.ragged(open_tail && self.streaming),
+                     )
+                     .role("heading")
+diff --git a/crates/rune-kit-core/src/markdown/render/inline.rs b/crates/rune-kit-core/src/markdown/render/inline.rs
+index 427cff26e972c6f01f5f1de9523c183105c7fa5d..d0b9983f507caa8c50daae9e88f0d84b75bf51bc 100644
+--- a/crates/rune-kit-core/src/markdown/render/inline.rs
++++ b/crates/rune-kit-core/src/markdown/render/inline.rs
+@@ -190,4 +190,7 @@ pub(in crate::markdown) enum ParaJustify {
+     /// Greedy line breaks, ragged right (default, headings, and block quotes with inline code).
+     Ragged,
++    /// Ragged right without a lone word on the last line, where the app wraps pretty
++    /// ([`MarkdownStyle::tidy_breaks`]).
++    Tidy,
+     /// Greedy line breaks with flush-justified closed lines and non-breaking code/link atoms:
+     /// avoids re-running global total-fit reflow on an actively extending streaming tail.
+@@ -733,4 +736,9 @@ impl Renderer<'_> {
+     }
+
++    /// How unjustified prose breaks: an arriving tail stays greedy, so its lines hold still.
++    pub(in crate::markdown) fn ragged(&self, arriving: bool) -> ParaJustify {
++        if self.s.tidy_breaks && !arriving { ParaJustify::Tidy } else { ParaJustify::Ragged }
++    }
++
+     /// Justification mode for a `Block::Para`: keeps greedy breaks on an actively growing
+     /// streaming tail (without [`Markdown::reveal_lines`]) and preserves greedy breaks when that
+@@ -738,12 +746,12 @@ impl Renderer<'_> {
+     /// to settled blocks, blank-line-closed paragraphs, static documents, and line-revealed tails.
+     pub(in crate::markdown) fn para_justify(&self, open_tail: bool, block_key: &str, map: Option<&SpanMap>, text: &str) -> ParaJustify {
+-        if !self.justify {
+-            return ParaJustify::Ragged;
+-        }
+-        let flow = self.flow.get();
+         let live_tail = open_tail
+             && self.streaming
+             && self.reveal_lines.is_none()
+             && (self.input_transform.is_some() || !self.tail_para_closed);
++        if !self.justify {
++            return self.ragged(live_tail);
++        }
++        let flow = self.flow.get();
+         if live_tail {
+             if let Some(doc_id) = self.doc_id {
+@@ -803,9 +811,6 @@ impl Renderer<'_> {
+         }
+         let code = inl.spans.iter().any(|s| matches!(s.2, Style::Code));
+-        let effective = if inl.text.contains(' ') && !(code && self.flow.get().quoted) {
+-            justify
+-        } else {
+-            ParaJustify::Ragged
+-        };
++        let stretches = inl.text.contains(' ') && !(code && self.flow.get().quoted);
++        let effective = if stretches || justify == ParaJustify::Tidy { justify } else { ParaJustify::Ragged };
+         #[cfg(test)]
+         record_para_justify(&inl.text, effective);
+@@ -813,6 +818,12 @@ impl Renderer<'_> {
+             ParaJustify::TotalFit => e.justify_total_fit().no_wrap_ranges(atoms(&resolved)),
+             ParaJustify::Greedy => e.justify().wrap_greedy().no_wrap_ranges(atoms(&resolved)),
+-            ParaJustify::Ragged => super::hyphens::apply_inline_code_hyphens(e.wrap_greedy(), self.s.inline_code_keep_hyphens, &resolved, &shortcuts),
++            ParaJustify::Ragged | ParaJustify::Tidy => super::hyphens::apply_inline_code_hyphens(
++                if effective == ParaJustify::Tidy { e } else { e.wrap_greedy() },
++                self.s.inline_code_keep_hyphens, &resolved, &shortcuts,
++            ),
+         };
++        if self.s.tidy_breaks {
++            e = e.no_wrap_ranges(super::units::ranges(&inl.text));
++        }
+         if self.wrap_anywhere {
+             e = e.wrap_anywhere();
+diff --git a/crates/rune-kit-core/src/markdown/render/units.rs b/crates/rune-kit-core/src/markdown/render/units.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..412404ddab2add85f0f0c606646c1ee6682fc62f
+--- /dev/null
++++ b/crates/rune-kit-core/src/markdown/render/units.rs
+@@ -0,0 +1,61 @@
++//! Which stretches of prose keep a number and its unit on one line ([`MarkdownStyle::tidy_breaks`]).
++
++use std::ops::Range;
++
++/// Units set after a number and a space. A word that only starts like one (`5 minutes`) isn't one.
++const LATIN: &[&str] = &[
++    "%", "‰", "°", "°C", "°F", "℃", "℉", "Ω", "A", "B", "GB", "GHz", "GW", "Gbps", "GiB", "Hz", "J", "K", "KB", "KiB", "L",
++    "M", "MB", "MHz", "MW", "Mbps", "MiB", "N", "PB", "Pa", "TB", "TiB", "V", "W", "Wh", "cm", "cm²", "dB", "dpi", "fps", "ft",
++    "g", "h", "hPa", "in", "kB", "kHz", "kPa", "kW", "kWh", "kbps", "kg", "km", "km/h", "km²", "lb", "m", "m/s", "mA", "mAh",
++    "mL", "mV", "mW", "mg", "min", "ml", "mm", "ms", "m²", "m³", "nm", "ns", "oz", "ppi", "pt", "px", "rpm", "s", "tok/s",
++    "x", "μm", "μs", "µm", "µs",
++];
++
++/// Counters and units set after a number, with a space or without.
++const HAN: &str = "个個只件条條张張本次回遍位名人岁歳歲年月日天周週号號时時点點分秒刻元円圆圓块塊角万萬亿億千百倍成折度米里克斤吨噸升\
++                   亩畝层層楼樓页頁行章节節步项項种種家台部套组組份匹杯枚冊階軒";
++
++/// From the number's last digit to the end of its unit, for each number in `text` that has one.
++/// Known limit: `the 2 A teams` reads as amperes; it only keeps the two together.
++pub(super) fn ranges(text: &str) -> Vec<Range<usize>> {
++    let mut out = Vec::new();
++    let bytes = text.as_bytes();
++    for (at, _) in bytes.iter().enumerate().filter(|(_, b)| b.is_ascii_digit()) {
++        let after = &text[at + 1..];
++        let unit = after.strip_prefix([' ', '\u{a0}']).unwrap_or(after);
++        let from = text.len() - unit.len();
++        let Some(first) = unit.chars().next() else { continue };
++        if HAN.contains(first) {
++            out.push(at..from + first.len_utf8());
++        } else if from > at + 1 {
++            let end = unit.find(|c: char| !(c.is_alphanumeric() || "%‰°/²³".contains(c)) || is_cjk(c)).unwrap_or(unit.len());
++            if LATIN.contains(&&unit[..end]) {
++                out.push(at..from + end);
++            }
++        }
++    }
++    out
++}
++
++fn is_cjk(c: char) -> bool {
++    ('\u{2E80}'..='\u{9FFF}').contains(&c)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::ranges;
++
++    fn kept(text: &str) -> Vec<&str> {
++        ranges(text).into_iter().map(|r| &text[r]).collect()
++    }
++
++    #[test]
++    fn a_number_keeps_its_unit_and_nothing_else() {
++        assert_eq!(kept("内存 512 GB，延迟 20 ms。"), ["2 GB", "0 ms"]);
++        assert_eq!(kept("16 GB内存，跑 30 天，共3个"), ["6 GB", "0 天", "3个"]);
++        assert_eq!(kept("At 90 km/h for 5 min, 45 % full"), ["0 km/h", "5 min", "5 %"]);
++        assert!(kept("5 minutes, 3 cats, v2 of 2026 and GB 12").is_empty());
++        assert!(kept("").is_empty());
++        assert!(kept("7 ").is_empty());
++    }
++}
+diff --git a/crates/rune-kit-core/src/markdown/style.rs b/crates/rune-kit-core/src/markdown/style.rs
+index c95c270d3771e24b836d18897ae2f9f667006096..06758fa45bb5a858efed0135edbbe4bf4087c1d4 100644
+--- a/crates/rune-kit-core/src/markdown/style.rs
++++ b/crates/rune-kit-core/src/markdown/style.rs
+@@ -55,4 +55,6 @@ pub struct MarkdownStyle {
+     /// Whether a heading opening the document keeps its top margin (`false` by default).
+     pub(super) lead_heading_margin: bool,
++    /// See [`MarkdownStyle::tidy_breaks`].
++    pub(super) tidy_breaks: bool,
+     /// Optional line height in points for list item paragraphs (and markers/tasks).
+     pub(super) list_item_line_height: Option<f32>,
+@@ -283,4 +285,5 @@ impl MarkdownStyle {
+             heading_rule: [None; 6],
+             lead_heading_margin: false,
++            tidy_breaks: false,
+             list_item_line_height: None,
+             linked_code_chip: None,
+diff --git a/crates/rune-kit-core/src/markdown/style/builders.rs b/crates/rune-kit-core/src/markdown/style/builders.rs
+index 6723c64037407361b0976db2dca1d3d07e744484..30783f9e5692b048409dcf2466799e1db35a010a 100644
+--- a/crates/rune-kit-core/src/markdown/style/builders.rs
++++ b/crates/rune-kit-core/src/markdown/style/builders.rs
+@@ -139,4 +139,10 @@ impl MarkdownStyle {
+         /// ```
+         [set] lead_heading_margin(on: bool) => lead_heading_margin;
++        /// Breaks prose the way a careful typesetter does (`false` by default): a number stays on
++        /// one line with its unit (`512 GB`, `30 天`), and under [`rune::text::set_pretty_wrap`] a
++        /// paragraph or heading doesn't end on a lone word. The paragraph still arriving under
++        /// [`Markdown::streaming`] keeps greedy lines until it closes, so only its last lines
++        /// move, once.
++        [set] tidy_breaks(on: bool) => tidy_breaks;
+         /// Line height in points for paragraphs inside lists (and their list markers / task
+         /// checkboxes), leaving top-level and quote paragraphs at [`Self::body_font`]'s line height.
+diff --git a/crates/rune-kit-core/src/markdown/style/hash.rs b/crates/rune-kit-core/src/markdown/style/hash.rs
+index 190febd639bc8dabf642573d81ae2558c8caa84c..a995dc3675744985646d8e7bf1525c314840b5eb 100644
+--- a/crates/rune-kit-core/src/markdown/style/hash.rs
++++ b/crates/rune-kit-core/src/markdown/style/hash.rs
+@@ -241,4 +241,5 @@ fn hash_style_pair(s: &MarkdownStyle) -> (u64, u64) {
+         heading_rule,
+         lead_heading_margin,
++        tidy_breaks,
+         list_item_line_height,
+         linked_code_chip,
+@@ -407,4 +408,5 @@ fn hash_style_pair(s: &MarkdownStyle) -> (u64, u64) {
+     state.write(&[
+         u8::from(*lead_heading_margin),
++        u8::from(*tidy_breaks),
+         u8::from(*list_outside),
+         u8::from(*table_align),
+@@ -642,4 +644,5 @@ mod tests {
+
+         // Sibling-module builders (`link_icon`, `margin`, `table`, `task`).
++        assert_invalidates(&base, base_true, "tidy_breaks", |s| s.tidy_breaks(true));
+         assert_invalidates(&base, base_true, "link_icons", |s| s.link_icons(14.0, 4.0));
+         assert_invalidates(&base, base_true, "list_margin", |s| s.list_margin(10.0, 20.0));
+diff --git a/crates/rune-kit-core/src/markdown/tidy_breaks_tests.rs b/crates/rune-kit-core/src/markdown/tidy_breaks_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4dd97a9677bf44251b25c5ebd960510152c4f3de
+--- /dev/null
++++ b/crates/rune-kit-core/src/markdown/tidy_breaks_tests.rs
+@@ -0,0 +1,29 @@
++//! [`MarkdownStyle::tidy_breaks`]: which paragraphs give up greedy lines, and when.
++
++use super::render::{ParaJustify, capture_para_justifies};
++use super::*;
++
++type Doc = (String, bool, bool);
++
++fn view((src, tidy, streaming): &Doc, _: &mut rune::Cx<Doc>) -> rune::El {
++    let style = MarkdownStyle::neutral(false).tidy_breaks(*tidy);
++    rune::col().w(320.0).child(Markdown::new(src.clone()).streaming(*streaming).render(&style))
++}
++
++fn modes(src: &str, tidy: bool, streaming: bool) -> Vec<ParaJustify> {
++    let doc = (src.to_owned(), tidy, streaming);
++    capture_para_justifies(|| rune::Runtime::new(doc, view, (360.0, 600.0), rune::Env::new(false, 1.0)).frame(0.0))
++        .1
++        .into_iter()
++        .map(|(_, mode)| mode)
++        .collect()
++}
++
++#[test]
++fn prose_is_tidy_once_it_has_stopped_arriving() {
++    use ParaJustify::{Ragged, Tidy};
++    let src = "# 标题\n\n第一段已经写完。\n\n- 一项\n\n最后一段还在";
++    assert_eq!(modes(src, false, false), [Ragged; 4]);
++    assert_eq!(modes(src, true, false), [Tidy; 4]);
++    assert_eq!(modes(src, true, true), [Tidy, Tidy, Tidy, Ragged]);
++}
+diff --git a/crates/rune-paint/src/instance.rs b/crates/rune-paint/src/instance.rs
+index 7ae555612e8118015463c09ade946e8581c59284..772336c04432a90a641b5b5abdc05585fdef76ee 100644
+--- a/crates/rune-paint/src/instance.rs
++++ b/crates/rune-paint/src/instance.rs
+@@ -237,6 +237,7 @@ pub const KIND_RADIAL: f32 = Kind::Radial.as_f32();
+ /// stream, so `Renderer::draw_range_with` or `Renderer::draw_with` can hand the compositor the pass
+ /// at exactly this point, inside the enclosing isolated layer if there is one. `rect` is the
+-/// element, `clip`/`fade` (and the rounded-clip radius in `fade[3]`) its clip, `params.x` `1.0`
+-/// when the slot requests a backdrop copy (`El::effect_backdrop(true)`), `params.z` the bleed past
++/// element, `clip`/`fade` (and the rounded-clip radius in `fade[3]`) its clip, `params.x`
++/// `1.0 + reach_px` for a backdrop copy (`El::effect_backdrop_reach`, zero reach by default)
++/// or `0.0` without a copy, `params.z` the bleed past
+ /// `rect` in device pixels and `params.w` the slot's scale in device pixels per point (`Env::scale`
+ /// times any element or ancestor `scale` / `live_scale`). `fill[3]` is `1.0` by default (a faded
+diff --git a/crates/rune-render-core/src/draw/frame.rs b/crates/rune-render-core/src/draw/frame.rs
+index 1dc5d7a8c12befecc17bfa8195f7a36fc9aeaac9..b5009d28ff6a3cd484325a677d2b249c1628b080 100644
+--- a/crates/rune-render-core/src/draw/frame.rs
++++ b/crates/rune-render-core/src/draw/frame.rs
+@@ -5,4 +5,33 @@ use crate::{EffectBackdropHook, EffectHook, EffectPhase, Renderer};
+
+ impl Renderer {
++    /// Glyph and image atlas generations and LCD mode for a prepared prefix `0..end`.
++    /// Returns `None` for cuts through layers or independently changing inputs. The compositor
++    /// must also compare renderer identity, instances, frame settings and its own effects.
++    pub fn prefix_resources(&self, end: u32) -> Option<(u64, u64, bool)> {
++        if end > self.count
++            || self.has_any_surfaces()
++            || self.async_pipelines_pending()
++            || self.has_active_spatial_nodes()
++            || !self.layers.pending_backdrop_filters.is_empty()
++            || self.layers.effect_backdrops.pending.iter().any(|draw| draw.at < end)
++        {
++            return None;
++        }
++        for layer in &self.layers.plan {
++            if layer.begin < end
++                && (layer.end >= end
++                    || layer.cache.is_some()
++                    || layer.shader.is_some()
++                    || layer.mask.is_some()
++                    || layer.motion_blur.is_some()
++                    || layer.scroll_fade_blur.is_some()
++                    || layer.drop_shadow.is_some())
++            {
++                return None;
++            }
++        }
++        Some((self.layers.atlas_content_gen, self.layers.image_content_gen, self.lcd_frame))
++    }
++
+     /// Encodes isolated layers and draws the frame into `view` (cleared to `clear`), calling
+     /// `hook` at each effect slot (`El::effect`) in painter order. At slots with
+diff --git a/crates/rune-render-core/src/pass/split.rs b/crates/rune-render-core/src/pass/split.rs
+index cc70b57974ab2e0ed21a764b8d25c6baf5849e29..099f01b732408944ec28d9841bf6092a24f40515 100644
+--- a/crates/rune-render-core/src/pass/split.rs
++++ b/crates/rune-render-core/src/pass/split.rs
+@@ -213,4 +213,13 @@ fn log_split_fallback(
+ }
+
++// A lens can read beyond its draw clip. Isolated layers can be rotated, so copy them whole.
++pub(super) fn backdrop_window(instance: &Instance, in_layer: bool) -> Option<[f32; 4]> {
++    let reach = instance.params[0] - 1.0;
++    (reach > 0.0 && reach.is_finite() && !in_layer).then(|| {
++        let [x, y, w, h] = instance.rect;
++        [x - reach, y - reach, x + w + reach, y + h + reach]
++    })
++}
++
+ impl<'a, 'p> ActivePass<'a, 'p> {
+     #[allow(clippy::too_many_arguments)]
+@@ -228,4 +237,5 @@ impl<'a, 'p> ActivePass<'a, 'p> {
+         hook: &mut EffectBackdropHook<'_>,
+     ) -> Option<&'r rune_gpu::TextureView> {
++        let window = backdrop_window(instance, in_layer);
+         self.split_for_backdrop_batch(
+             renderer,
+@@ -235,5 +245,5 @@ impl<'a, 'p> ActivePass<'a, 'p> {
+             size,
+             in_layer,
+-            copy,
++            copy.or_else(|| window.as_ref().map(std::slice::from_ref)),
+             hook,
+         )
+diff --git a/crates/rune-render-core/src/pass_tests.rs b/crates/rune-render-core/src/pass_tests.rs
+index b91b24964363128ab77b51258a781cde3f22b7ac..5e31edb74cc18f48f92f84c2f9ed547c92ead7ed 100644
+--- a/crates/rune-render-core/src/pass_tests.rs
++++ b/crates/rune-render-core/src/pass_tests.rs
+@@ -455,4 +455,29 @@ fn missing_copy_diagnostic_dedup_suppresses_overflow_and_resets_on_new_tap_epoch
+ }
+
++#[test]
++fn backdrop_reach_extends_the_copy_past_the_clip_only_for_root_slots() {
++    use super::split::backdrop_window;
++    use crate::{Instance, KIND_EFFECT};
++
++    let mut slot = Instance {
++        rect: [10.0, 20.0, 30.0, 40.0],
++        clip: [16.0, 26.0, 38.0, 58.0],
++        params: [1.0, KIND_EFFECT, 0.0, 2.0],
++        ..bytemuck::Zeroable::zeroed()
++    };
++    for request in [0.0, 1.0, f32::INFINITY, f32::NAN] {
++        slot.params[0] = request;
++        assert_eq!(backdrop_window(&slot, false), None);
++    }
++    for reach in [0.5, 8.0, 24.0] {
++        slot.params[0] = 1.0 + reach;
++        assert_eq!(
++            backdrop_window(&slot, false),
++            Some([10.0 - reach, 20.0 - reach, 40.0 + reach, 60.0 + reach]),
++        );
++        assert_eq!(backdrop_window(&slot, true), None);
++    }
++}
++
+ #[test]
+ fn clamp_copy_rect_and_plan_copy_use_exact_i64_bounds() {
+diff --git a/crates/rune-runtime-paint/src/runtime/paint/slots.rs b/crates/rune-runtime-paint/src/runtime/paint/slots.rs
+index 515b6e78b588d001ef789d2341d750c45e022ac5..87d4a55801a8e02b13a474a87bf2dcc7587b77ec 100644
+--- a/crates/rune-runtime-paint/src/runtime/paint/slots.rs
++++ b/crates/rune-runtime-paint/src/runtime/paint/slots.rs
+@@ -136,5 +136,10 @@ fn push_effect_backdrop_draw(
+         fill: [fb_rgb[0], fb_rgb[1], fb_rgb[2], if effect.applies_opacity { o } else { 1.0 }],
+         border: [(mark & 0xFFFF) as f32, (mark >> 16) as f32, slant, fb_bw],
+-        params: [if effect.backdrop { 1.0 } else { 0.0 }, KIND_EFFECT, effect.bleed * k_px, k_px],
++        params: [
++            if effect.backdrop { 1.0 + effect.reach * k_px } else { 0.0 },
++            KIND_EFFECT,
++            effect.bleed * k_px,
++            k_px,
++        ],
+         uv: effect.data,
+         clip,
+@@ -179,5 +184,5 @@ fn push_effect_backdrop_draw(
+         fill: [fb_rgb[0], fb_rgb[1], fb_rgb[2], o.clamp(0.0, 1.0)],
+         border: [(mark & 0xFFFF) as f32, (mark >> 16) as f32, slant, fb_bw],
+-        params: [1.0, KIND_EFFECT, effect.bleed * k_px, k_px],
++        params: [1.0 + effect.reach * k_px, KIND_EFFECT, effect.bleed * k_px, k_px],
+         uv: effect.data,
+         clip,
+diff --git a/crates/rune-text-types/src/lib.rs b/crates/rune-text-types/src/lib.rs
+index b2182d8f0e390454270449a510d50f6c699710b3..b54309ceed90e845f346ffdce8d03718a294fd4b 100644
+--- a/crates/rune-text-types/src/lib.rs
++++ b/crates/rune-text-types/src/lib.rs
+@@ -109,6 +109,6 @@ pub use spec::{
+     ColumnPolicy, DEFAULT_MONO_TAB_COLUMNS, LineLayout, MiddleFit, MiddleTruncate,
+     MiddleTruncateOptions, Run,
+-    TextColumns, set_pretty_wrap,
++    TextColumns, set_cjk_latin_gap, set_pretty_wrap,
+ };
+ #[doc(hidden)]
+-pub use spec::{HangingIndent, TextInput, pretty_wrap, trim_line_layouts};
++pub use spec::{HangingIndent, TextInput, cjk_latin_gap, pretty_wrap, trim_line_layouts};
+diff --git a/crates/rune-text-types/src/spec.rs b/crates/rune-text-types/src/spec.rs
+index d8111f59dd72bb421e93bdc4319d42111d777d9b..f741343aa596fa55eac69f87b7a4a7b4e8e99836 100644
+--- a/crates/rune-text-types/src/spec.rs
++++ b/crates/rune-text-types/src/spec.rs
+@@ -843,2 +843,18 @@ pub fn pretty_wrap() -> bool {
+     PRETTY.load(Ordering::Relaxed)
+ }
++
++static CJK_LATIN_GAP: AtomicBool = AtomicBool::new(false);
++
++/// Leaves a sixth of an em between Chinese or Japanese and Latin letters or digits that touch
++/// without a space, as CSS `text-autospace: normal` does. The text keeps its bytes, so a copy, a
++/// caret and a selection see nothing added. A seam at a space, at punctuation, in a fixed-pitch
++/// face or in right-to-left text gets none. Call it before any text is laid out: layouts are
++/// cached. A browser build sets its own text and keeps it closed up.
++pub fn set_cjk_latin_gap(on: bool) {
++    CJK_LATIN_GAP.store(on, Ordering::Relaxed);
++}
++
++#[doc(hidden)]
++pub fn cjk_latin_gap() -> bool {
++    CJK_LATIN_GAP.load(Ordering::Relaxed)
++}
+diff --git a/crates/rune-text/Cargo.toml b/crates/rune-text/Cargo.toml
+index 4cb1f3322279e894f4177b5f21380ad25119aece..738213125d0c237e9b61082e28341bf15f3beee6 100644
+--- a/crates/rune-text/Cargo.toml
++++ b/crates/rune-text/Cargo.toml
+@@ -103,10 +103,7 @@ autohint = ["text-full", "rune-font?/autohint"]
+ # scaled unhinted outlines instead.
+ tt-hinting = ["text-full", "rune-font?/tt-hinting"]
+-# Compatibility feature alias retained after retiring ICU4X's bundled complex-script dictionaries
+-# (~3.8 MB). `rune-text` now uses `rune-unicode` for rule-based UAX #29/#14 segmentation plus
+-# OS system delegation (`icu.dll` on Windows, public `CoreFoundation` `CFStringTokenizer` on Apple
+-# by default or `libicucore.A.dylib` with `apple-private-apis`, `libicu.so` on Android,
+-# `libicuuc.so` on Linux/BSD) and browser `Intl.Segmenter` on web.
+-segmenter-dictionaries = []
++# On macOS, share one ICU4X dictionary for Han and kana rather than keeping
++# a system MeCab tokenizer resident per thread. Other targets use the OS.
++segmenter-dictionaries = ["dep:icu_segmenter"]
+ # macOS/iOS: opt-in `libicucore.A.dylib` `ubrk_*` break-iterator delegation for complex-script
+ # word and line segmentation (matching Chromium / `cjdict` on Japanese compounds such as `日本語`).
+@@ -160,4 +157,7 @@ rune-unicode = { workspace = true, optional = true }
+ wasm-bindgen = { workspace = true, optional = true }
+
++[target.'cfg(target_os = "macos")'.dependencies]
++icu_segmenter = { version = "2.3", optional = true, default-features = false, features = ["compiled_data"] }
++
+ [target.'cfg(target_vendor = "apple")'.dependencies]
+ # Minimal Apple runtime, CoreFoundation, CoreGraphics bitmap context rasterization (iOS colour
+diff --git a/crates/rune-text/src/engine/cjk_gap.rs b/crates/rune-text/src/engine/cjk_gap.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..07064aba2d2b38394ee07b21a952428d1fca3a0d
+--- /dev/null
++++ b/crates/rune-text/src/engine/cjk_gap.rs
+@@ -0,0 +1,144 @@
++//! The gap between Chinese or Japanese and Latin letters or digits that touch without a space
++//! ([`crate::set_cjk_latin_gap`]), after CSS `text-autospace: normal`. It is room on the glyph
++//! before the seam, so the text, what a copy takes and the shaping of either side stay as they are.
++
++use rune_font::FontRef;
++use rune_unicode::Script;
++
++use super::InlineBox;
++use super::shaped::{RUN_FLAG_IS_EMOJI, ShapedParagraphBuilder};
++use super::unicode::UnicodeData;
++
++/// The gap, in ems of the text before it.
++const GAP_EM: f32 = 1.0 / 6.0;
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Side {
++    Cjk,
++    Latin,
++}
++
++fn side(ch: char) -> Option<Side> {
++    if ch.is_ascii() {
++        return ch.is_ascii_alphanumeric().then_some(Side::Latin);
++    }
++    if !ch.is_alphanumeric() {
++        return None;
++    }
++    // The prolonged sound mark belongs to both kana, so its script is Common.
++    if ch == 'ー' {
++        return Some(Side::Cjk);
++    }
++    match UnicodeData::new().script(ch) {
++        Script::Han | Script::Hiragana | Script::Katakana => Some(Side::Cjk),
++        // A fullwidth letter is Latin by script, and carries its own room.
++        Script::Latin | Script::Greek | Script::Cyrillic if !('\u{FF00}'..='\u{FFEF}').contains(&ch) => Some(Side::Latin),
++        _ => None,
++    }
++}
++
++/// The last cluster seen, when a gap may follow it.
++struct Before {
++    run: usize,
++    cluster: usize,
++    end: usize,
++    side: Side,
++}
++
++/// Widens the clusters of `builder` that end where Chinese or Japanese meets Latin. `text` is the
++/// whole paragraph, also when `builder` holds only a window of it.
++///
++/// Known limits: the gap is part of the character before the seam, so that character wraps when only
++/// its gap doesn't fit, and an underline or fill that ends there runs on under the gap. A ligature
++/// right before a seam gets none.
++pub(super) fn apply(text: &str, inline_boxes: &[InlineBox], builder: &mut ShapedParagraphBuilder) {
++    let mut before: Option<Before> = None;
++    // Whether each face is fixed pitch, once asked: columns of code stay columns.
++    let mut fixed: Vec<Option<bool>> = vec![None; builder.faces.len()];
++    let mut widened: Option<usize> = None;
++    for run in 0..builder.runs.len() {
++        let r = builder.runs[run];
++        if r.is_rtl() || r.flags & RUN_FLAG_IS_EMOJI != 0 {
++            before = None;
++            continue;
++        }
++        for cluster in r.cluster_range() {
++            let start = builder.clusters[cluster].byte_start as usize;
++            let here = text[start..].chars().next().and_then(side);
++            if let (Some(b), Some(here)) = (&before, here)
++                && b.side != here
++                && b.end == start
++                && !inline_boxes.iter().any(|x| x.index == start)
++            {
++                let latin = if here == Side::Latin { run } else { b.run };
++                if !fixed_pitch(builder, latin, &mut fixed) {
++                    widen(builder, b.run, b.cluster);
++                    if widened.is_some_and(|w| w != b.run) {
++                        resum(builder, widened);
++                    }
++                    widened = Some(b.run);
++                }
++            }
++            before = here.map(|side| Before { run, cluster, end: start + byte_len(builder, cluster), side });
++        }
++    }
++    // A window ends inside the paragraph: its last cluster may touch text the window leaves out.
++    if let Some(b) = before
++        && let Some(after) = text.get(b.end..).and_then(|t| t.chars().next()).and_then(side)
++        && after != b.side
++        && !inline_boxes.iter().any(|x| x.index == b.end)
++        && !fixed_pitch(builder, b.run, &mut fixed)
++    {
++        widen(builder, b.run, b.cluster);
++        if widened.is_some_and(|w| w != b.run) {
++            resum(builder, widened);
++        }
++        widened = Some(b.run);
++    }
++    resum(builder, widened);
++}
++
++fn byte_len(builder: &ShapedParagraphBuilder, cluster: usize) -> usize {
++    usize::from(builder.clusters[cluster].byte_len)
++}
++
++fn fixed_pitch(builder: &ShapedParagraphBuilder, run: usize, known: &mut [Option<bool>]) -> bool {
++    let id = builder.runs[run].face_id as usize;
++    *known[id].get_or_insert_with(|| {
++        let face = &builder.faces[id];
++        FontRef::from_index(face.blob.data(), face.index)
++            .ok()
++            .and_then(|f| f.post().ok())
++            .is_some_and(|p| p.is_fixed_pitch)
++    })
++}
++
++fn widen(builder: &mut ShapedParagraphBuilder, run: usize, cluster: usize) {
++    let c = builder.clusters[cluster];
++    if c.is_ligature_cont() {
++        return;
++    }
++    let gap = builder.runs[run].font_size * GAP_EM;
++    if !c.is_inline_glyph() {
++        let Some(last) = c.glyph_len().checked_sub(1) else { return };
++        builder.glyphs[c.glyph_data as usize + last].advance += gap;
++    }
++    builder.clusters[cluster].advance += gap;
++}
++
++/// Adds a widened run up again in the order the shaper does, so a window's run and the same run
++/// shaped whole agree to the last bit.
++fn resum(builder: &mut ShapedParagraphBuilder, run: Option<usize>) {
++    let Some(run) = run else { return };
++    let r = builder.runs[run];
++    builder.runs[run].advance = super::incremental::sum_cluster_advances(
++        &builder.clusters,
++        &builder.ligature_advances,
++        r.cluster_start as usize,
++        r.cluster_end as usize,
++    );
++}
++
++#[cfg(test)]
++#[path = "cjk_gap_tests.rs"]
++mod tests;
+diff --git a/crates/rune-text/src/engine/cjk_gap_tests.rs b/crates/rune-text/src/engine/cjk_gap_tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..91be0efff59a0e963ada98cb09ae0d3eb6676ead
+--- /dev/null
++++ b/crates/rune-text/src/engine/cjk_gap_tests.rs
+@@ -0,0 +1,90 @@
++use std::sync::Arc;
++
++use super::{GAP_EM, apply, side};
++use crate::engine::{
++    AnalysisMode, BaseDirection, EngineScratch, FamilyStack, InlineBox, LineBreakConfig, ShapedParagraph, SpanInput,
++};
++use crate::engine::shaped::{ShapedParagraphBuilder, ShapedRun};
++use crate::fonts::blob::FontBlob;
++use crate::fonts::collection::FontCollection;
++
++const INTER: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
++const SIZE: f32 = 12.0;
++
++/// Inter alone, so Han shapes as missing glyphs: only where the gap lands is under test.
++fn inter() -> FontCollection {
++    let mut fonts = FontCollection::new();
++    fonts.register_fonts(FontBlob::from_static(INTER), None);
++    fonts
++}
++
++fn shape(fonts: &FontCollection, text: &str) -> Arc<ShapedParagraph> {
++    let mut sans = FamilyStack::new();
++    sans.push(fonts.family_id("Inter").expect("Inter registers"));
++    EngineScratch::new().shape_paragraph(
++        text,
++        &SpanInput::plain(sans, SIZE),
++        &[],
++        &[],
++        &[],
++        BaseDirection::Auto,
++        AnalysisMode::default(),
++        LineBreakConfig::default(),
++        true,
++        fonts,
++    )
++}
++
++fn builder(p: &ShapedParagraph) -> ShapedParagraphBuilder {
++    let mut b = ShapedParagraphBuilder::new(p.text_len, p.base_level, p.quantize);
++    b.runs.clone_from(&p.runs);
++    b.run_style_indices.clone_from(&p.run_style_indices);
++    b.clusters.clone_from(&p.clusters);
++    b.glyphs.clone_from(&p.glyphs);
++    b.faces.clone_from(&p.faces);
++    b
++}
++
++/// The characters of `text` a gap follows, each with its run's growth checked against it.
++fn gaps(fonts: &FontCollection, text: &str, boxes: &[InlineBox]) -> String {
++    let plain = shape(fonts, text);
++    let mut b = builder(&plain);
++    apply(text, boxes, &mut b);
++    let mut out = String::new();
++    for (was, now) in plain.clusters.iter().zip(&b.clusters) {
++        if now.advance != was.advance {
++            assert!((now.advance - was.advance - SIZE * GAP_EM).abs() < 1e-3);
++            out.push_str(&text[now.byte_range()]);
++        }
++    }
++    let total = |runs: &[ShapedRun]| runs.iter().map(|r| r.advance).sum::<f32>();
++    let grown = total(&b.runs) - total(&plain.runs);
++    assert!((grown - out.chars().count() as f32 * SIZE * GAP_EM).abs() < 1e-2, "{text}: runs grew by {grown}");
++    out
++}
++
++#[test]
++fn a_gap_stands_only_where_cjk_meets_latin_without_a_space() {
++    let fonts = inter();
++    assert_eq!(gaps(&fonts, "用Rust写UI", &[]), "用t写");
++    assert_eq!(gaps(&fonts, "第3章，共12章", &[]), "第3共2");
++    assert_eq!(gaps(&fonts, "データはJSONです", &[]), "はN");
++    // A space, punctuation, one script alone and Hangul keep what they have.
++    for text in ["用 Rust 写", "（Rust）写，A", "只有中文", "only latin 12", "한국어ABC", "中１", "中😀A"] {
++        assert_eq!(gaps(&fonts, text, &[]), "", "{text}");
++    }
++}
++
++#[test]
++fn a_box_at_the_seam_keeps_its_own_room() {
++    let at = "用".len();
++    let boxed = InlineBox::new(1, at, 8.0, 8.0);
++    assert_eq!(gaps(&inter(), "用Rust写", &[boxed]), "t");
++}
++
++#[test]
++fn the_long_vowel_mark_and_iteration_mark_are_cjk() {
++    assert!(side('ー') == side('漢') && side('々') == side('漢') && side('漢').is_some());
++    assert!(side('é') == side('7') && side('é').is_some());
++    assert!(side('・').is_none() && side('%').is_none());
++}
+diff --git a/crates/rune-text/src/engine/incremental/mod.rs b/crates/rune-text/src/engine/incremental/mod.rs
+index 17a6a0be5b8bb5d0a81584e926f65d8180e55787..6822727d0743122e534b52ba548e3d5555e27456 100644
+--- a/crates/rune-text/src/engine/incremental/mod.rs
++++ b/crates/rune-text/src/engine/incremental/mod.rs
+@@ -27,4 +27,5 @@ mod tests;
+
+ pub(crate) use audit::{VerifiedFace, face_is_window_safe};
++pub(in crate::engine) use splice::sum_cluster_advances;
+
+ const CORE_PAD: usize = 32;
+diff --git a/crates/rune-text/src/engine/incremental/splice.rs b/crates/rune-text/src/engine/incremental/splice.rs
+index f87bffefd6ced6ae893e456c61d24ef8d2854656..2db9c1cbbf3a9266dc279a7ef08b9d5c06be9639 100644
+--- a/crates/rune-text/src/engine/incremental/splice.rs
++++ b/crates/rune-text/src/engine/incremental/splice.rs
+@@ -241,5 +241,5 @@ fn cluster_glyph_len_raw(
+ }
+
+-fn sum_cluster_advances(clusters: &[ShapedCluster], ligs: &[(u32, f32)], start: usize, end: usize) -> f32 {
++pub(in crate::engine) fn sum_cluster_advances(clusters: &[ShapedCluster], ligs: &[(u32, f32)], start: usize, end: usize) -> f32 {
+     let mut sum = 0.0_f32;
+     let mut ci = start;
+diff --git a/crates/rune-text/src/engine/mod.rs b/crates/rune-text/src/engine/mod.rs
+index 431e4af1aad95f18427ceab894759583b2a188d7..5f5b51fb9496b66fde7f0b9506e920c04373d348 100644
+--- a/crates/rune-text/src/engine/mod.rs
++++ b/crates/rune-text/src/engine/mod.rs
+@@ -17,4 +17,5 @@ pub mod bidi;
+ pub mod break_table;
+ pub mod breaker;
++mod cjk_gap;
+ pub(crate) mod incremental;
+ pub mod shaped;
+@@ -630,4 +631,7 @@ impl EngineScratch {
+                 &mut builder,
+             );
++            if crate::cjk_latin_gap() && !text.is_ascii() {
++                cjk_gap::apply(text, inline_boxes, &mut builder);
++            }
+         }
+         spans::finalize_span_metrics_cached(
+diff --git a/crates/rune-text/src/engine/shaper/window.rs b/crates/rune-text/src/engine/shaper/window.rs
+index e43e6d37859112ab70afabb0ac255b354c9f1da8..a39c091bc4a1460b71471eb01336dce3234ca554 100644
+--- a/crates/rune-text/src/engine/shaper/window.rs
++++ b/crates/rune-text/src/engine/shaper/window.rs
+@@ -225,4 +225,6 @@ impl Shaper {
+         if !ok {
+             reset_window_builder(&mut builder, text_len, base_level, quantize);
++        } else if crate::cjk_latin_gap() && !full_text.is_ascii() {
++            crate::engine::cjk_gap::apply(full_text, &[], &mut builder);
+         }
+         self.window_builder = Some(builder);
+diff --git a/crates/rune-text/src/exports.rs b/crates/rune-text/src/exports.rs
+index 287f259c40e4008bfb687089216359950424f94a..b583205591e9fc3b12000b916e10639eaa238dd4 100644
+--- a/crates/rune-text/src/exports.rs
++++ b/crates/rune-text/src/exports.rs
+@@ -282,4 +282,7 @@ pub use crate::layout::pill_chips::pill_chips_with_images_in_lines;
+ pub use crate::layout::pretty::pretty_wrap;
+ pub use crate::layout::pretty::set_pretty_wrap;
++#[doc(hidden)]
++pub use rune_text_types::cjk_latin_gap;
++pub use rune_text_types::set_cjk_latin_gap;
+ pub use crate::layout::rich::DEFAULT_MONO_TAB_COLUMNS;
+ pub use crate::layout::rich::RichLayoutOptions;
+diff --git a/crates/rune-text/src/layout/box_decos_tests.rs b/crates/rune-text/src/layout/box_decos_tests.rs
+index 986cc057ce686238719ce5cceff1cf0e412d0b09..96adcfbfa485a1a8fc1638c3612c9a1d52a23970 100644
+--- a/crates/rune-text/src/layout/box_decos_tests.rs
++++ b/crates/rune-text/src/layout/box_decos_tests.rs
+@@ -819,5 +819,6 @@ fn span_box_decorations_linear_visits_and_bit_exact_parity_across_ltr_rtl_and_bi
+     }
+
+-    // 3. Zero-padding span boxes + underline brush spans genuinely split one shaped Run into many
++    // 3. Paint-only underlines skip SpanId. Explicitly set the same size on each chip
++    //    to keep the shaping metrics identical while splitting the Run into many
+     //    GlyphRuns sharing the same `run().index()`: cluster visits must remain O(G) (no O(S * G)).
+     let zero_pad_style = SpanBox::new().bg(KEY_BG).border(RING, 1.0).corners([4.0; 4]);
+@@ -826,5 +827,5 @@ fn span_box_decorations_linear_visits_and_bit_exact_parity_across_ltr_rtl_and_bi
+         .iter()
+         .enumerate()
+-        .map(|(i, r)| Span::new(r.start as usize, r.end as usize).underline(if i % 2 == 0 { OVER_C } else { UNDER_C }))
++        .map(|(i, r)| Span::new(r.start as usize, r.end as usize).size(style.size).underline(if i % 2 == 0 { OVER_C } else { UNDER_C }))
+         .collect();
+     let split_input = TextInput {
+diff --git a/crates/rune-text/src/layout/pretty.rs b/crates/rune-text/src/layout/pretty.rs
+index 736caa7e7454ac687b27811741d4e3bfd1fe85a9..ddeca55a255219959b09766bf7e0281f1b5f7c23 100644
+--- a/crates/rune-text/src/layout/pretty.rs
++++ b/crates/rune-text/src/layout/pretty.rs
+@@ -14,4 +14,5 @@ use rune_core::rest_hooks::{hash_usable_cap, register_thread_rest_hook, register
+ use rune_unicode::{LineBreakOptions, line_break_boundaries};
+
++use crate::engine::break_table::chromium_break_override;
+ use crate::engine::{BreakReason, BrokenParagraph, InlineBoxKind, LineView, PositionedItem};
+
+@@ -146,9 +147,20 @@ fn line_breaks_into(
+     let no_wrap = &no_wrap_ranges[start_idx..];
+     let mut cursor = NoWrapCursor::new(no_wrap);
+-    breaks.extend(
+-        line_break_boundaries(slice, LineBreakOptions::default())
+-            .map(|b| span.start + b)
+-            .filter(|&b| b > span.start && b < span.end && !cursor.contains(b)),
+-    );
++    let unicode_only = crate::engine::break_table::unicode_line_breaks();
++    let mut rule = line_break_boundaries(slice, LineBreakOptions::default()).peekable();
++    let (mut before_prev, mut prev) = (None, None);
++    for (at, ch) in slice.char_indices() {
++        while rule.next_if(|&b| b < at).is_some() {}
++        // The engine's own rules (`analyze`): a break it won't take would cost the text a line.
++        let allowed = prev.is_some_and(|p| {
++            let rule_break = rule.peek() == Some(&at);
++            if unicode_only { rule_break } else { chromium_break_override(before_prev, p, ch).unwrap_or(rule_break) }
++        });
++        let b = span.start + at;
++        if allowed && !cursor.contains(b) {
++            breaks.push(b);
++        }
++        (before_prev, prev) = (prev, Some(ch));
++    }
+     #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+     merge_os_sea_line_breaks(slice, span.start, span.end, no_wrap, breaks, sea);
+diff --git a/crates/rune-text/src/layout/pretty_tests.rs b/crates/rune-text/src/layout/pretty_tests.rs
+index f2d8cdd5ce0f023da446434340e1a9fbbc4f8d7f..ced8d5738af44b5cffb37ce488bd4be7d6d64a50 100644
+--- a/crates/rune-text/src/layout/pretty_tests.rs
++++ b/crates/rune-text/src/layout/pretty_tests.rs
+@@ -4,4 +4,22 @@ use crate::{Alignment, TextStyle, TextSystem};
+ use super::line_breaks;
+
++/// Where the engine itself may break `text`.
++fn engine_soft_breaks(text: &str) -> Vec<usize> {
++    let mut analyzer = crate::engine::Analyzer::default();
++    let mut analysis = crate::engine::Analysis::default();
++    analyzer.analyze(
++        text,
++        crate::engine::BaseDirection::Auto,
++        crate::engine::AnalysisMode::default(),
++        crate::engine::LineBreakConfig::default(),
++        &[],
++        &mut analysis,
++    );
++    text.char_indices()
++        .zip(analysis.info.iter())
++        .filter_map(|((byte, _), info)| info.is_soft_wrap_before().then_some(byte))
++        .collect()
++}
++
+ #[test]
+ fn line_breaks_are_deterministic_across_calls_and_paragraphs() {
+@@ -54,21 +72,4 @@ fn southeast_asian_line_breaks_match_engine_dictionaries() {
+     crate::segmenter::install();
+
+-    fn engine_soft_breaks(text: &str) -> Vec<usize> {
+-        let mut analyzer = crate::engine::Analyzer::default();
+-        let mut analysis = crate::engine::Analysis::default();
+-        analyzer.analyze(
+-            text,
+-            crate::engine::BaseDirection::Auto,
+-            crate::engine::AnalysisMode::default(),
+-            crate::engine::LineBreakConfig::default(),
+-            &[],
+-            &mut analysis,
+-        );
+-        text.char_indices()
+-            .zip(analysis.info.iter())
+-            .filter_map(|((byte, _), info)| info.is_soft_wrap_before().then_some(byte))
+-            .collect()
+-    }
+-
+     for (script, sample) in [
+         ("Thai", "ภาษาไทยเป็นภาษาประจำชาติของประเทศไทย"),
+@@ -116,2 +117,35 @@ fn non_complex_targets_keep_rule_based_line_segmenter() {
+     assert_eq!(line_breaks(latin, 0..latin.len(), &[]), vec![4, 8]);
+ }
++
++/// A break the breaker then refuses would leave the paragraph a line taller than it was.
++#[test]
++fn paths_addresses_and_figures_break_where_the_engine_breaks_and_keep_the_line_count() {
++    let pieces = [
++        "client-rune/src/view/widget/answers.rs", "https://example.com/a/b?c=d&e=f#g", "2026-12-25", "a-1", "and/or",
++        "(see", "below)", "foo_bar::baz", "$1,200.50", "512", "GB", "\"quoted\"", "the", "is", "review", "question",
++        "thread", "用Rust重写", "导出，", "3.5%", "x=y+z", "[1]", "e.g.", "today.", "last", "in",
++    ];
++    let mut ts = TextSystem::default();
++    let (mut seed, mut moved) = (7_u32, 0);
++    for _ in 0..400 {
++        let mut text = String::new();
++        for _ in 0..22 {
++            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
++            text.push_str(pieces[(seed >> 16) as usize % pieces.len()]);
++            text.push(' ');
++        }
++        let text = text.trim_end();
++        assert_eq!(line_breaks(text, 0..text.len(), &[]), engine_soft_breaks(text), "{text}");
++        let width = 150.0 + (seed % 200) as f32;
++        let mut starts = |pretty| {
++            let mut input = TextInput::plain(text, &[], TextStyle::new(14.0, 400.0).lh(20.0));
++            input.pretty = pretty;
++            let laid = ts.layout_for_spec(&input, 1.0, Some(width), Alignment::Start);
++            (0..laid.len()).filter_map(|i| laid.get(i)).map(|l| l.text_range().start).collect::<Vec<_>>()
++        };
++        let (greedy, pretty) = (starts(false), starts(true));
++        assert_eq!(greedy.len(), pretty.len(), "{width}: {text}");
++        moved += usize::from(greedy != pretty);
++    }
++    assert!(moved > 20, "only {moved} paragraphs were broken again");
++}
+diff --git a/crates/rune-text/src/lite_api/hash.rs b/crates/rune-text/src/lite_api/hash.rs
+index e524a2a247d17f718ca049040ccb81a8265022e3..deaf69b465077a754c6dbc4cbdee0812e228c97c 100644
+--- a/crates/rune-text/src/lite_api/hash.rs
++++ b/crates/rune-text/src/lite_api/hash.rs
+@@ -16,5 +16,5 @@ pub use rune_text_types::hash::{
+ };
+ pub use rune_text_types::spec::{
+-    HangingIndent, LineLayout, pretty_wrap, set_pretty_wrap, trim_line_layouts,
++    HangingIndent, LineLayout, cjk_latin_gap, pretty_wrap, set_cjk_latin_gap, set_pretty_wrap, trim_line_layouts,
+ };
+
+diff --git a/crates/rune-text/src/lite_api/mod.rs b/crates/rune-text/src/lite_api/mod.rs
+index 1b4b8611b5059fa1d2baa5fdd1718e45f703795d..ac2d486cdce6248ff101ade746341ad615a15383 100644
+--- a/crates/rune-text/src/lite_api/mod.rs
++++ b/crates/rune-text/src/lite_api/mod.rs
+@@ -202,5 +202,5 @@ pub use hash::{
+     mix_line_widgets, mix_mono_tab_columns, mix_no_wrap_ranges, mix_span_boxes, mix_span_styles,
+     mix_font_extras, mix_text_box_trim, mix_word_break,
+-    pretty_wrap, set_pretty_wrap, shape_key, shape_key_certified, spec_height,
++    cjk_latin_gap, pretty_wrap, set_cjk_latin_gap, set_pretty_wrap, shape_key, shape_key_certified, spec_height,
+     spec_height_with_mode, stream_height_lag, text_hash, text_hash_certified, text_width,
+     trim_line_layouts,
+diff --git a/crates/rune-text/src/measure.rs b/crates/rune-text/src/measure.rs
+index 96ad1027d35157850328a22f19bfaf1dc35190ee..83555cb41b61ab7de141977c000ac2248fcc46a6 100644
+--- a/crates/rune-text/src/measure.rs
++++ b/crates/rune-text/src/measure.rs
+@@ -273,4 +273,5 @@ pub fn metrics_scope_stamp() -> Option<(u64, u64)> {
+                 config_hash: t.measure_config_hash(),
+                 pretty_wrap: crate::pretty_wrap(),
++                cjk_latin_gap: crate::cjk_latin_gap(),
+             }
+             .stamp();
+@@ -320,5 +321,5 @@ pub fn metrics_invalidation_epoch() -> Option<u64> {
+                 t.font_state.fallbacks.unresolved_resolved_epoch,
+                 t.measure_config_hash(),
+-                u64::from(crate::pretty_wrap()),
++                u64::from(crate::pretty_wrap()) | u64::from(crate::cjk_latin_gap()) << 1,
+                 shared_ptr,
+                 shared_mut,
+diff --git a/crates/rune-text/src/measure/cache.rs b/crates/rune-text/src/measure/cache.rs
+index 282a4f31c379fe8ff946cb7eb5c612a3c3b24053..a978254f8bb5a2147897dc9eeca248fd32a4b2e3 100644
+--- a/crates/rune-text/src/measure/cache.rs
++++ b/crates/rune-text/src/measure/cache.rs
+@@ -125,4 +125,5 @@ pub(crate) enum MeasureScope {
+         config_hash: u64,
+         pretty_wrap: bool,
++        cjk_latin_gap: bool,
+     },
+     Local {
+@@ -130,4 +131,5 @@ pub(crate) enum MeasureScope {
+         text_epoch: u64,
+         pretty_wrap: bool,
++        cjk_latin_gap: bool,
+     },
+ }
+@@ -161,9 +163,10 @@ impl MeasureScope {
+                 config_hash,
+                 pretty_wrap,
++                cjk_latin_gap,
+             } => {
+                 let ptr = shared_ptr as u64;
+                 let aliases = aliases_len as u64;
+                 let files = files_len as u64;
+-                let flags = u64::from(pretty_wrap);
++                let flags = u64::from(pretty_wrap) | u64::from(cjk_latin_gap) << 1;
+                 let lo = mix(
+                     SHARED_LO,
+@@ -198,6 +201,7 @@ impl MeasureScope {
+                 text_epoch,
+                 pretty_wrap,
++                cjk_latin_gap,
+             } => {
+-                let flags = u64::from(pretty_wrap);
++                let flags = u64::from(pretty_wrap) | u64::from(cjk_latin_gap) << 1;
+                 let lo = mix(LOCAL_LO, &[instance_id, text_epoch, flags]) | (1u64 << 63);
+                 let hi = mix(LOCAL_HI, &[flags, text_epoch, instance_id]);
+@@ -294,5 +298,5 @@ impl TextSystem {
+ #[inline]
+ pub(crate) fn scope_of(t: &TextSystem) -> MeasureScope {
+-    let pretty_wrap = crate::pretty_wrap();
++    let (pretty_wrap, cjk_latin_gap) = (crate::pretty_wrap(), crate::cjk_latin_gap());
+     if !t.is_isolated()
+         && !t.has_measurer()
+@@ -309,4 +313,5 @@ pub(crate) fn scope_of(t: &TextSystem) -> MeasureScope {
+             config_hash: t.measure_config_hash(),
+             pretty_wrap,
++            cjk_latin_gap,
+         };
+     }
+@@ -315,4 +320,5 @@ pub(crate) fn scope_of(t: &TextSystem) -> MeasureScope {
+         text_epoch: t.text_epoch(),
+         pretty_wrap,
++        cjk_latin_gap,
+     }
+ }
+diff --git a/crates/rune-text/src/segmenter/macos.rs b/crates/rune-text/src/segmenter/macos.rs
+index 5cf7c5b132791b2ab38ba1b9e087fabc3b828d9e..de2ccc3112aa0d3ee1e97c593f5eee1d35988ad2 100644
+--- a/crates/rune-text/src/segmenter/macos.rs
++++ b/crates/rune-text/src/segmenter/macos.rs
+@@ -1,5 +1,5 @@
+ //! Word and line-break boundaries in Thai, Lao, Khmer, Burmese, Chinese and Japanese on macOS and
+ //! iOS, mirroring Windows' `icu.dll` (`segmenter/win32.rs`) and Linux's `libicuuc.so`
+-//! (`segmenter/unix.rs`) backends. Apple builds link none of ICU4X's complex-script dictionaries.
++//! (`segmenter/unix.rs`) backends. The default build needs no bundled dictionaries.
+ //! `engine::analyze` uses these boundaries for word breaks inside those runs and line-break
+ //! opportunities in Thai, Lao, Khmer and Burmese, and selection / word motion use [`words`].
+@@ -9,5 +9,6 @@
+ //! non-public `libicucore` or `ubrk_*` symbol names (Apple's public SDK headers omit `ubrk.h`).
+ //! Note that `CFStringTokenizer` routes Japanese through Apple's MeCab splitter, which splits
+-//! compounds such as `日本語` into `日本` + `語`.
++//! compounds such as `日本語` into `日本` + `語`. On macOS, `segmenter-dictionaries` shares
++//! ICU4X's Chinese/Japanese dictionary across threads instead. It keeps `日本語` intact.
+ //!
+ //! When the opt-in `apple-private-apis` feature is enabled, this module delegates directly to
+@@ -208,4 +209,12 @@ mod backend {
+             return Some(Vec::new());
+         }
++        // Rune groups Han and kana in the same "ja" run. Use the same dictionary
++        // for shaping, selection and accessibility, without converting to UTF-16.
++        #[cfg(all(target_os = "macos", feature = "segmenter-dictionaries"))]
++        if language == "ja" {
++            use icu_segmenter::{WordSegmenter, options::WordBreakInvariantOptions};
++            let segmenter = WordSegmenter::new_dictionary(WordBreakInvariantOptions::default());
++            return Some(segmenter.segment_str(text).skip(1).collect());
++        }
+         let slot_kind = LangSlot::from_language(language);
+
+diff --git a/crates/rune-text/src/segmenter/tests.rs b/crates/rune-text/src/segmenter/tests.rs
+index 5765d1446ce9e572d1763b5d8b9abac8598e4064..d7be63dad95af5f73630fddc7018c7e484e31c87 100644
+--- a/crates/rune-text/src/segmenter/tests.rs
++++ b/crates/rune-text/src/segmenter/tests.rs
+@@ -807,11 +807,14 @@ mod win32_live {
+ #[cfg(not(target_arch = "wasm32"))]
+ #[test]
+-fn manifest_omits_windows_baked_line_dictionaries_by_default() {
++fn bundled_dictionaries_are_opt_in_and_macos_only() {
+     let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+         .expect("read crates/rune-text/Cargo.toml");
+-    assert!(
+-        manifest.contains("segmenter-dictionaries = []"),
+-        "segmenter-dictionaries must remain opt-in without parley"
+-    );
++    let defaults = manifest.lines().find(|line| line.starts_with("default = ")).unwrap();
++    assert!(!defaults.contains("segmenter-dictionaries"));
++    assert!(manifest.contains(r#"segmenter-dictionaries = ["dep:icu_segmenter"]"#));
++    assert_eq!(manifest.matches("icu_segmenter = ").count(), 1);
++    let mac = manifest.split(r#"[target.'cfg(target_os = "macos")'.dependencies]"#)
++        .nth(1).unwrap().split("\n[").next().unwrap();
++    assert!(mac.lines().any(|l| l.starts_with("icu_segmenter = ") && l.contains("optional = true")));
+     assert!(!manifest.contains("parley"), "rune-text manifest must not depend on parley");
+     let win_section = manifest
+@@ -856,4 +859,19 @@ mod macos_live {
+     }
+
++    #[cfg(all(target_os = "macos", feature = "segmenter-dictionaries"))]
++    #[test]
++    fn shared_dictionary_keeps_offsets_consistent() {
++        for text in ["日本語", "私は日本語を話します", "今天的天气很好", "繁體中文斷詞測試"] {
++            let ends = words(text);
++            assert_eq!(ends.last(), Some(&text.len()));
++            assert!(ends.iter().all(|&b| b > 0 && text.is_char_boundary(b)));
++            assert!(ends.windows(2).all(|w| w[0] < w[1]));
++            let mut interior = Vec::new();
++            assert!(super::super::dictionary_words(text, "ja", &mut interior));
++            assert_eq!(interior, &ends[..ends.len() - 1]);
++        }
++        assert_eq!(words("日本語"), vec!["日本語".len()]);
++    }
++
+     #[test]
+     fn japanese_and_chinese_word_boundaries() {
+diff --git a/crates/rune-text/src/segmenter/unix_tests.rs b/crates/rune-text/src/segmenter/unix_tests.rs
+index e6be977fbddeafec9097e8c846b461b75807cde2..6a199beb5e742b67a8537731d89a7ed86c4a6608 100644
+--- a/crates/rune-text/src/segmenter/unix_tests.rs
++++ b/crates/rune-text/src/segmenter/unix_tests.rs
+@@ -1,4 +1,4 @@
+-//! Unit tests for Linux system `libicuuc.so` delegation, manifest dictionary gating for Apple
+-//! (macOS/iOS) and Linux targets, and unavailable-ICU rule-based fallback.
++//! Unit tests for Linux system `libicuuc.so` delegation and unavailable-ICU rule-based fallback.
++
+
+ use super::words_with_complex_segmenter;
+@@ -24,19 +24,4 @@ fn unavailable_icu_falls_back_cleanly_to_rule_based_boundaries() {
+ }
+
+-#[cfg(not(target_arch = "wasm32"))]
+-#[test]
+-fn manifest_omits_ios_and_linux_baked_complex_scripts_by_default() {
+-    let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+-        .expect("read crates/rune-text/Cargo.toml");
+-    assert!(
+-        manifest.contains("segmenter-dictionaries = []"),
+-        "segmenter-dictionaries opt-in feature must remain available for minimal/air-gapped containers",
+-    );
+-    assert!(
+-        !manifest.contains("parley"),
+-        "rune-text manifest must not depend on parley or parley_engine",
+-    );
+-}
+-
+ #[cfg(target_os = "linux")]
+ mod linux_live {
+diff --git a/crates/rune-text/tests/cjk_gap.rs b/crates/rune-text/tests/cjk_gap.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..530446f57a95d5501e4621b3e5574676ded00d74
+--- /dev/null
++++ b/crates/rune-text/tests/cjk_gap.rs
+@@ -0,0 +1,34 @@
++//! [`rune_text::set_cjk_latin_gap`] end to end. It is a switch for the process, so it has a test
++//! binary to itself.
++
++use rune_core::tok::TextStyle;
++use rune_text::{TextSystem, set_cjk_latin_gap};
++
++const SIZE: f32 = 12.0;
++
++fn width(ts: &mut TextSystem, text: &str, style: TextStyle) -> f32 {
++    ts.layout_rich(text, &[], style, 1.0, None).width()
++}
++
++#[test]
++fn text_that_grows_a_letter_at_a_time_ends_as_wide_as_the_same_text_whole() {
++    set_cjk_latin_gap(true);
++    let style = TextStyle::new(SIZE, 400.0);
++    let whole = "用Rust写UI，延迟20ms以内，再用Swift写一遍界面，最后对比GPU占用和内存。".repeat(6);
++    let mut ts = TextSystem::default();
++    for (at, ch) in whole.char_indices() {
++        let part = &whole[..at + ch.len_utf8()];
++        let grown = width(&mut ts, part, style);
++        // The whole text's system never saw a shorter one, so nothing is spliced.
++        if at % 7 == 0 || at > whole.len() - 12 {
++            let fresh = width(&mut TextSystem::default(), part, style);
++            assert_eq!(grown.to_bits(), fresh.to_bits(), "{part}");
++        }
++    }
++
++    // A gap at each side of the letters, none where spaces already stand.
++    let mut fresh = TextSystem::default();
++    let parts = width(&mut fresh, "用", style) + width(&mut fresh, "R", style) + width(&mut fresh, "写", style);
++    let joined = width(&mut fresh, "用R写", style);
++    assert!((joined - parts - SIZE / 3.0).abs() < 0.1, "{joined} against {parts}");
++}
+diff --git a/crates/rune/Cargo.toml b/crates/rune/Cargo.toml
+index f850b551fab42f7b29daf6911a6b8d8c670e96ff..7ef42a6000666e67a141b5cba43f1adb3c146e72 100644
+--- a/crates/rune/Cargo.toml
++++ b/crates/rune/Cargo.toml
+@@ -165,7 +165,5 @@ tooling = ["devtools", "headless", "uber-shaders", "rune-el/tooling", "rune-runt
+ # every build, so `tooling` leaves them out unless `keys-overlay` is explicitly enabled.
+ keys-overlay = ["tooling", "rune-host/keys-overlay"]
+-# Compatibility feature alias forwarded to `rune-text/segmenter-dictionaries`. Bundled ICU4X
+-# word/line dictionaries have been retired in favour of `rune-unicode` plus OS system ICU /
+-# browser `Intl.Segmenter` delegation.
++# Opt into a shared Han/kana dictionary on macOS. Other platforms keep their native backends.
+ segmenter-dictionaries = ["rune-text/segmenter-dictionaries"]
+ # Phase clocks and `RUNE_FRAME_LOG` instrumentation without implying `tooling`, `devtools`,
+diff --git a/crates/rune/src/app/shared_runtime/headless_tests.rs b/crates/rune/src/app/shared_runtime/headless_tests.rs
+index cdc3c1dd96e820fa57598df5d1ff5f5bbdbb50e9..8f6a7a30d34cd580fc7720447ce6678d8643013a 100644
+--- a/crates/rune/src/app/shared_runtime/headless_tests.rs
++++ b/crates/rune/src/app/shared_runtime/headless_tests.rs
+@@ -11,4 +11,52 @@ use crate::{
+ };
+
++#[test]
++fn in_window_popup_menu_is_delivered_and_resolved_in_its_shared_window() {
++    #[derive(Default)]
++    struct State {
++        request: Option<crate::PopupMenuRequest>,
++        picks: Vec<Option<String>>,
++    }
++
++    fn view(_: &State, _: &mut Cx<State>) -> El {
++        el()
++    }
++
++    let mut app = App::new(AppSpec::new("Main", (400.0, 300.0), State::default, view))
++        .in_window_popup_menus(true)
++        .on_popup_menu(|_, _, _| panic!("a shared window's menu reached the main window"));
++    let _panel = app.shared_window(
++        SharedWindowSpec::new("panel", "Panel", (240.0, 160.0), view).on_popup_menu(
++            |s, request, tx| {
++                assert_eq!(tx.window_key(), Some("panel"));
++                s.request = Some(request);
++            },
++        ),
++    );
++    let mut rt = app.headless_runtime((400.0, 300.0), Env::new(false, 1.0));
++    rt.frame(0.0);
++    rt.with_window("panel", |w| {
++        w.window_focus(true);
++        w.frame(0.0);
++        for answer in [Some("copy"), None] {
++            w.update(|_, tx| {
++                let menu = crate::PopupMenu::new().item(crate::PopupItem::new("copy", "Copy"));
++                tx.popup_menu(menu, (10.0, 10.0), |s: &mut State, pick, tx| {
++                    assert_eq!(tx.window_key(), Some("panel"));
++                    s.picks.push(pick.map(str::to_owned));
++                });
++            });
++            w.frame(0.0);
++            assert!(w.state.request.as_ref().unwrap().is_open());
++            w.update(|_, tx| tx.resolve_popup_menu(answer));
++            w.frame(0.0);
++            assert!(!w.state.request.as_ref().unwrap().is_open());
++        }
++    })
++    .unwrap();
++    rt.frame(0.0);
++    assert_eq!(rt.state.picks, [Some("copy".to_owned()), None]);
++}
++
+ #[test]
+ fn startup_shared_window_materializes_inherits_defaults_and_sets_window_keys() {
+diff --git a/crates/rune/src/el/effect_tests.rs b/crates/rune/src/el/effect_tests.rs
+index 495f1641a0b2d812b4abbe6d436aecf3d1b8c77a..33bd0892be264dabde4f4b4260f09d391e84c36f 100644
+--- a/crates/rune/src/el/effect_tests.rs
++++ b/crates/rune/src/el/effect_tests.rs
+@@ -21,4 +21,31 @@ fn default_effect_backdrop_emits_zero_side_table_entries() {
+ }
+
++#[test]
++fn backdrop_reach_scales_with_the_slot_without_changing_its_bleed_or_draw_clip() {
++    fn view(_: &(), _: &mut crate::Cx<()>) -> El {
++        let slot = |mark| effect(mark).size(40.0, 30.0).effect_backdrop_reach(4.0);
++        row()
++            .size(160.0, 40.0)
++            .child(slot(1).effect_backdrop(true))
++            .child(slot(2).effect_backdrop(true).effect_applies_opacity(true))
++            .child(slot(3))
++    }
++    for scale in [1.0, 1.5, 2.0] {
++        let mut rt = Runtime::new((), view, (160.0, 40.0), Env::new(true, scale));
++        rt.frame(0.0);
++        assert!(rt.core().effect_backdrops().is_empty());
++        for mark in 1..=3 {
++            let slot = rt.core().instances.iter().find(|s| s.effect_mark() == Some(mark)).unwrap();
++            assert_eq!(slot.params[0], if mark == 3 { 0.0 } else { 1.0 + 4.0 * scale });
++            assert_eq!(slot.params[2], 0.0);
++        }
++    }
++    let plain = effect(1).vis.cold.effect;
++    assert_ne!(plain, effect(1).effect_backdrop_reach(1.0).vis.cold.effect);
++    for invalid in [-1.0, 0.0, f32::NAN, f32::INFINITY] {
++        assert_eq!(plain, effect(1).effect_backdrop_reach(invalid).vis.cold.effect);
++    }
++}
++
+ #[test]
+ fn bounded_and_coalesce_builders_emit_sparse_side_table_entries() {
+diff --git a/crates/rune/src/render/backdrop_tests.rs b/crates/rune/src/render/backdrop_tests.rs
+index 3bb28dfd532940d074483a2b584a1a2127cd1441..8defcee836820c5c736396edc197febe47fede4d 100644
+--- a/crates/rune/src/render/backdrop_tests.rs
++++ b/crates/rune/src/render/backdrop_tests.rs
+@@ -5,4 +5,40 @@ fn rect(rect: [f32; 4], fill: [f32; 4]) -> Instance {
+ }
+
++#[test]
++fn prefix_resources_track_atlases_and_reject_partial_layers_and_external_inputs() {
++    use rune_paint::SpatialNode;
++
++    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
++    rune_render_fx::layers::register_layer_effects();
++    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
++    let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
++    let tile = rect([0.0, 0.0, 16.0, 16.0], [1.0; 4]);
++    let layer = Instance::begin_layer(tile.rect, NO_CLIP, LayerSpec { opacity: 0.5, ..Default::default() });
++    let probe = Instance { params: [1.0, KIND_EFFECT, 0.0, 1.0], ..tile };
++    let instances = [probe, layer, tile, Instance::end_layer()];
++    renderer.prepare(&gpu.device, &gpu.queue, &mut text.atlas, &instances, (32, 32));
++    let original = renderer.prefix_resources(1).unwrap();
++    assert_eq!(original.2, renderer.lcd_frame);
++    for end in 0..=5 {
++        let expected = matches!(end, 0 | 1 | 4).then_some(original);
++        assert_eq!(renderer.prefix_resources(end), expected, "prefix 0..{end}");
++    }
++
++    renderer.layers.bump_atlas_content_gen();
++    let glyphs = renderer.prefix_resources(1).unwrap();
++    assert_ne!(original.0, glyphs.0);
++    renderer.layers.bump_image_content_gen();
++    assert_ne!(glyphs.1, renderer.prefix_resources(1).unwrap().1);
++    renderer.set_effect_backdrops(&[EffectBackdropDraw::bounded(0)]);
++    assert_eq!(renderer.prefix_resources(1), None);
++    renderer.set_effect_backdrops(&[]);
++    assert!(renderer.prefix_resources(1).is_some());
++    renderer.set_spatial_nodes(&[
++        SpatialNode::IDENTITY,
++        SpatialNode { offset: [1.0, 0.0], ..SpatialNode::IDENTITY },
++    ]);
++    assert_eq!(renderer.prefix_resources(1), None);
++}
++
+ #[test]
+ fn backdrop_pool_is_lazy_reused_resized_and_follows_live_formats() {
+diff --git a/docs/api-index.md b/docs/api-index.md
+index c71ea634c52985d94f63c80aa6b551574f9389af..c0d5a8d4bc283e692ab5c293ecbc693676172dbd 100644
+--- a/docs/api-index.md
++++ b/docs/api-index.md
+@@ -5,9 +5,9 @@ and verify with `python3 scripts/gen-api-index.py --check` when adding or changi
+ methods on `El`, `Cx`, `Tx`, `App`, or `AppSpec`.
+
+-Flat, greppable index of 2123 public entries across `El` (1299), `Cx` (127), `Tx` (442), `App` (240), `AppSpec` (15) (including macro-generated
++Flat, greppable index of 2124 public entries across `El` (1300), `Cx` (127), `Tx` (442), `App` (240), `AppSpec` (15) (including macro-generated
+ builder, setter, handler, and forwarder methods). Feature- or platform-gated entries are
+ marked with `` `[cfg(...)]` ``. Search with e.g. `rg on_input_change docs/api-index.md`.
+
+-## El (1299)
++## El (1300)
+
+ - `El::a11y_action<S: 'static>(self, id: impl Into<String>, label: impl Into<String>, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self` — Add a named custom accessibility action on this element (VoiceOver's Actions rotor on macOS, AT-SPI's `Action` interface on Linux, and visually hidden action buttons in the web… [crates/rune-el/src/el/a11y/actions.rs:114]
+@@ -240,14 +240,15 @@ marked with `` `[cfg(...)]` ``. Search with e.g. `rg on_input_change docs/api-in
+ - `El::drop_feedback<S: 'static>(self, feedback: impl Fn(&S, &DropInfo<'_>) -> DropFeedback + 'static) -> Self` — Choose the drop operation (`Copy`, `Move`, `Link`, or `None` to refuse) and optional native `DropDescription` while a file drag hovers this element, with read access to app… [crates/rune-el/src/el/drop.rs:694]
+ - `El::drop_shadow(self, x: f32, y: f32, blur: f32, color: Color) -> Self` — A drop shadow cast from this element and its subtree's rendered alpha (CSS `filter: drop-shadow(x y blur color)`), rather than its bounding rounded rect. [crates/rune-el/src/el/visuals/paint.rs:129]
+-- `El::effect(self, mark: u32) -> Self` — Makes this element an effect slot for a compositor, tagged `mark`. [crates/rune-el/src/el/effect.rs:88]
+-- `El::effect_applies_opacity(self, on: bool) -> Self` — Tell Rune that this effect slot's compositor applies `EffectSite::opacity` (and `compose::EffectSlot::opacity`) itself, instead of relying on Rune to wrap a self-fading slot in… [crates/rune-el/src/el/effect.rs:172]
+-- `El::effect_backdrop(self, on: bool) -> Self` — Request a backdrop copy up to this effect slot (`EffectSite::backdrop`) when drawn with `Renderer::draw_with`, `Renderer::draw_with_backdrop`, or `Renderer::encode_layers_with`. [crates/rune-el/src/el/effect.rs:112]
+-- `El::effect_backdrop_bounded(self, bounded: bool) -> Self` — Bounds an `El::effect_backdrop(true)` copy — and the slot's `EffectPhase::Draw` scissor (`EffectSite::scissor`) — to the slot's clipped screen-space rectangle plus… [crates/rune-el/src/el/effect.rs:125]
+-- `El::effect_backdrop_coalesce(self, coalesce: bool) -> Self` — Opts a bounded `El::effect_backdrop(true)` slot into disjoint-batch pass-split coalescing with adjacent opted-in bounded slots in the same render pass. [crates/rune-el/src/el/effect.rs:154]
+-- `El::effect_backdrop_rect(self, rect: [f32; 4]) -> Self` — Sets an explicit element-local point bounding box `[x, y, width, height]` for a bounded backdrop copy (for example, a canvas-wide compositor slot that only reads and paints a… [crates/rune-el/src/el/effect.rs:135]
+-- `El::effect_bleed(self, pt: f32) -> Self` — Points past the rect an effect slot may paint (a glow's reach). [crates/rune-el/src/el/effect.rs:97]
+-- `El::effect_data(self, data: [f32; 4]) -> Self` — Four floats this effect slot hands its compositor as `EffectSite::data`, such as which snapshot of data to draw, a seed or a phase. [crates/rune-el/src/el/effect.rs:181]
+-- `El::effect_fallback(self, fill: Color) -> Self` — Sets the fallback fill painted in this effect slot's place whenever a renderer cannot run a GPU compositor — including the web CPU 2D canvas (browsers without WebGPU or… [crates/rune-el/src/el/effect.rs:240]
+-- `El::effect_fallback_border(self, width: f32, color: Color) -> Self` — Sets the fallback border (`width` in points, snapped to device pixels like `Self::border`) painted in this effect slot's place whenever a renderer cannot run a GPU compositor. [crates/rune-el/src/el/effect.rs:250]
++- `El::effect(self, mark: u32) -> Self` — Makes this element an effect slot for a compositor, tagged `mark`. [crates/rune-el/src/el/effect.rs:91]
++- `El::effect_applies_opacity(self, on: bool) -> Self` — Tell Rune that this effect slot's compositor applies `EffectSite::opacity` (and `compose::EffectSlot::opacity`) itself, instead of relying on Rune to wrap a self-fading slot in… [crates/rune-el/src/el/effect.rs:183]
++- `El::effect_backdrop(self, on: bool) -> Self` — Request a backdrop copy up to this effect slot (`EffectSite::backdrop`) when drawn with `Renderer::draw_with`, `Renderer::draw_with_backdrop`, or `Renderer::encode_layers_with`. [crates/rune-el/src/el/effect.rs:115]
++- `El::effect_backdrop_bounded(self, bounded: bool) -> Self` — Bounds an `El::effect_backdrop(true)` copy — and the slot's `EffectPhase::Draw` scissor (`EffectSite::scissor`) — to the slot's clipped screen-space rectangle plus… [crates/rune-el/src/el/effect.rs:136]
++- `El::effect_backdrop_coalesce(self, coalesce: bool) -> Self` — Opts a bounded `El::effect_backdrop(true)` slot into disjoint-batch pass-split coalescing with adjacent opted-in bounded slots in the same render pass. [crates/rune-el/src/el/effect.rs:165]
++- `El::effect_backdrop_reach(self, pt: f32) -> Self` — Limits a backdrop copy to the slot's rect padded by `pt` points without changing the draw scissor. [crates/rune-el/src/el/effect.rs:123]
++- `El::effect_backdrop_rect(self, rect: [f32; 4]) -> Self` — Sets an explicit element-local point bounding box `[x, y, width, height]` for a bounded backdrop copy (for example, a canvas-wide compositor slot that only reads and paints a… [crates/rune-el/src/el/effect.rs:146]
++- `El::effect_bleed(self, pt: f32) -> Self` — Points past the rect an effect slot may paint (a glow's reach). [crates/rune-el/src/el/effect.rs:100]
++- `El::effect_data(self, data: [f32; 4]) -> Self` — Four floats this effect slot hands its compositor as `EffectSite::data`, such as which snapshot of data to draw, a seed or a phase. [crates/rune-el/src/el/effect.rs:192]
++- `El::effect_fallback(self, fill: Color) -> Self` — Sets the fallback fill painted in this effect slot's place whenever a renderer cannot run a GPU compositor — including the web CPU 2D canvas (browsers without WebGPU or… [crates/rune-el/src/el/effect.rs:251]
++- `El::effect_fallback_border(self, width: f32, color: Color) -> Self` — Sets the fallback border (`width` in points, snapped to device pixels like `Self::border`) painted in this effect slot's place whenever a renderer cannot run a GPU compositor. [crates/rune-el/src/el/effect.rs:261]
+ - `El::elide_head(self) -> Self` — Put the ellipsis at the start ("…" replaces the head, keeping the end) without changing wrapping or `El::max_lines`, matching AppKit's `NSLineBreakByTruncatingHead` with… [crates/rune-el/src/el/text/wrap.rs:465]
+ - `El::elide_middle(self) -> Self` — Put the ellipsis in the middle ("…" replaces the middle, keeping both ends) without changing wrapping or `El::max_lines`, matching AppKit's `NSLineBreakByTruncatingMiddle` with… [crates/rune-el/src/el/text/wrap.rs:431]
+@@ -304,5 +305,5 @@ marked with `` `[cfg(...)]` ``. Search with e.g. `rg on_input_change docs/api-in
+ - `El::frame_motion(self, anim: impl Into<Anim>) -> Self` — Override the curve this element's own layout frame changes on, accepting any `Anim` (a spring, a timed `Curve::tween`, or `Anim::INSTANT`). [crates/rune-el/src/el/motion.rs:386]
+ - `El::freeze_while_selected(self, on: bool) -> Self` — Keeps `El::selectable` read-only text in this element (or subtree) pinned to a snapshot of its displayed value while a selection gesture is armed, dragging, or holding a… [crates/rune-el/src/el/selection_scope.rs:91]
+-- `El::fx_dyn(self, f: fn(El) -> El) -> El` — Applies a non-generic effect decorator (`fn(El) -> El`) to this element without generic monomorphization, so lazily loaded GPU effect modules can configure `El::effect` slots… [crates/rune-el/src/el/effect.rs:261]
++- `El::fx_dyn(self, f: fn(El) -> El) -> El` — Applies a non-generic effect decorator (`fn(El) -> El`) to this element without generic monomorphization, so lazily loaded GPU effect modules can configure `El::effect` slots… [crates/rune-el/src/el/effect.rs:272]
+ - `El::gap(self, g: f32) -> Self` [crates/rune-el/src/el/layout/spacing.rs:30]
+ - `El::gaps(self, row: f32, column: f32) -> Self` — Separate row and column gaps (CSS `row-gap`, `column-gap`). [crates/rune-el/src/el/layout/spacing.rs:122]
+@@ -470,5 +471,5 @@ marked with `` `[cfg(...)]` ``. Search with e.g. `rg on_input_change docs/api-in
+ - `El::live_conic_angle(self, value: impl Into<Binding<f32>>) -> Self` — Bind a `conic_gradient`'s start angle in radians directly to a latest-wins `Live` value, smoothed `Live::smooth` binding, or `Tween` without rebuilding or laying out the view. [crates/rune-el/src/el/visuals/paint.rs:659]
+ - `El::live_dash_phase(self, value: impl Into<Binding<f32>>) -> Self` — Bind a dashed border's dash phase (`border_dash` / `border_dash_phase`), in logical points, directly to a latest-wins `Live` value, smoothed `Live::smooth` binding, or `Tween`… [crates/rune-el/src/el/visuals/paint.rs:672]
+-- `El::live_effect_data(self, lane: usize, value: impl Into<Binding<f32>>) -> Self` — Bind one lane (`0..4`) of `Self::effect_data` directly to a latest-wins `Live` value, smoothed `Live::smooth` binding, or `Tween` without rebuilding or laying out the view. [crates/rune-el/src/el/effect.rs:197]
++- `El::live_effect_data(self, lane: usize, value: impl Into<Binding<f32>>) -> Self` — Bind one lane (`0..4`) of `Self::effect_data` directly to a latest-wins `Live` value, smoothed `Live::smooth` binding, or `Tween` without rebuilding or laying out the view. [crates/rune-el/src/el/effect.rs:208]
+ - `El::live_fill(self, value: impl Into<Binding<Color>>) -> Self` [crates/rune-el/src/el.rs:685]
+ - `El::live_gradient(self, top: impl Into<Binding<Color>>, bottom: impl Into<Binding<Color>>) -> Self` — Bind both stops of the vertical gradient `El::gradient` sets, top and bottom. [crates/rune-el/src/el/live_colors.rs:24]

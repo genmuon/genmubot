@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+
+struct SkyKeyboardTarget {
+    let windowID: CGWindowID
+    let pid: pid_t
+}
+
+/// A `cmd`-chord expressed the way AppKit menus advertise their key
+/// equivalents: `AXMenuItemCmdChar` plus the `AXMenuItemCmdModifiers` bitmask
+/// (1 = shift, 2 = option, 4 = control; 8 marks a non-command equivalent).
+struct SkyMenuKeyEquivalent: Equatable, Sendable {
+    let character: String
+    let modifiers: Int
+}
+
+/// Menu-bar key equivalents (`cmd+a`, `cmd+c`, `cmd+t`, ...) are dispatched by
+/// AppKit through `NSMenu`, which only fires for the active app. A background
+/// target instead needs the menu item invoked directly, which is exactly what
+/// the user's keypress would have triggered. Only single-character keys with
+/// a command modifier map to a menu equivalent; everything else (arrows,
+/// return, plain characters, non-command chords) is delivered as key events.
+func skyMenuKeyEquivalent(for parsed: ParsedKeyPress) -> SkyMenuKeyEquivalent? {
+    guard parsed.modifiers.contains(where: { $0.flag == .maskCommand }),
+          parsed.displayValue.count == 1
+    else {
+        return nil
+    }
+
+    var modifiers = 0
+    for modifier in parsed.modifiers {
+        switch modifier.flag {
+        case .maskShift:
+            modifiers |= 1
+        case .maskAlternate:
+            modifiers |= 2
+        case .maskControl:
+            modifiers |= 4
+        default:
+            break
+        }
+    }
+    return SkyMenuKeyEquivalent(character: parsed.displayValue.uppercased(), modifiers: modifiers)
+}
+
+func skyMenuItemMatches(cmdChar: String?, cmdModifiers: Int?, enabled: Bool?, equivalent: SkyMenuKeyEquivalent) -> Bool {
+    guard let cmdChar, enabled != false else {
+        return false
+    }
+    return cmdChar.uppercased() == equivalent.character && (cmdModifiers ?? 0) == equivalent.modifiers
+}
+
+/// Owner check for keyboard targets. Unlike `sky_click`, the window does not
+/// need to be on-screen: keyboard delivery is process-addressed, so a window on
+/// another Space or hidden app is a valid target as long as it still exists
+/// and belongs to the snapshot's process.
+func skyKeyWindowMatchesTarget(
+    windowInfo: [[String: Any]],
+    windowID: CGWindowID,
+    pid: pid_t
+) -> Bool {
+    windowInfo.contains { info in
+        guard
+            let number = info[kCGWindowNumber as String] as? NSNumber,
+            number.uint32Value == windowID,
+            let ownerPID = info[kCGWindowOwnerPID as String] as? NSNumber
+        else {
+            return false
+        }
+
+        return ownerPID.int32Value == pid
+    }
+}
+
+/// `sky_key`: deliver keyboard input to a background window without changing
+/// the real foreground app.
+///
+/// Keyboard events posted to a pid reach any AppKit window, but Chromium and
+/// Electron only insert text while their NSWindow is key (page focus is driven
+/// by `OnWindowIsKeyChanged`). The recipe therefore reuses the `sky_click`
+/// target-only synthetic-active state, then posts the key-window record
+/// pair so the target app makes the window key internally, waits for it to
+/// take effect, delivers the ordinary `CGEvent.postToPid` keyboard events (or
+/// presses the matching menu item for command chords), and releases the
+/// synthetic state again. The real frontmost app keeps its active, key and
+/// first-responder state throughout; the target is never raised and the
+/// pointer never moves.
+enum SkyKeyboardDispatcher {
+    private static let dispatchLock = NSLock()
+    /// The records and key events are ordered, but target applications can
+    /// process them asynchronously. macOS 26 live testing dropped occasional
+    /// keys with zero delay, so retain a small cross-version safety margin.
+    static let keyWindowFallbackSettle = 0.010
+    static let releaseSettle = 0.010
+
+    static func typeText(
+        target: SkyKeyboardTarget,
+        text: String,
+        spi: SkyLightSPI = .shared
+    ) throws {
+        try deliver(to: target, spi: spi) {
+            try InputSimulation.typeText(text, pid: target.pid)
+        }
+    }
+
+    static func pressKey(
+        target: SkyKeyboardTarget,
+        key: String,
+        spi: SkyLightSPI = .shared
+    ) throws {
+        // Reject bad key specs before touching the target's focus state.
+        let parsed = try KeyPressParser.parse(key)
+        try deliver(to: target, spi: spi) {
+            if let equivalent = skyMenuKeyEquivalent(for: parsed),
+               let item = menuItem(matching: equivalent, pid: target.pid) {
+                try computerOperation.check()
+                try requireUsableComputerUseSession()
+                let result = AXUIElementPerformAction(item, kAXPressAction as CFString)
+                guard reachedApp(result) else {
+                    throw ComputerUseError.message(
+                        "sky_key could not press the menu item for '\(key)' (AXError \(result.rawValue))"
+                    )
+                }
+                Thread.sleep(forTimeInterval: 0.1)
+                return
+            }
+
+            try InputSimulation.pressKey(key, pid: target.pid)
+        }
+    }
+
+    private static func deliver(
+        to target: SkyKeyboardTarget,
+        spi: SkyLightSPI,
+        _ body: () throws -> Void
+    ) throws {
+        try requireUsableComputerUseSession()
+        guard spi.capability.isAvailable else {
+            throw ComputerUseError.message(
+                "key_method 'sky_key' is unavailable: \(spi.capability.unavailableReason)"
+            )
+        }
+
+        dispatchLock.lock()
+        defer {
+            dispatchLock.unlock()
+        }
+
+        try validate(target: target)
+
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid {
+            try body()
+            return
+        }
+
+        let focusContext = try spi.beginSyntheticTargetFocus(
+            targetPID: target.pid,
+            targetWindowID: target.windowID
+        )
+        do {
+            try spi.makeSyntheticTargetWindowKey(focusContext)
+            Thread.sleep(forTimeInterval: keyWindowFallbackSettle)
+            try body()
+            Thread.sleep(forTimeInterval: releaseSettle)
+        } catch {
+            try? spi.endSyntheticTargetFocus(focusContext)
+            throw error
+        }
+        try spi.endSyntheticTargetFocus(focusContext)
+    }
+
+    private static func validate(target: SkyKeyboardTarget) throws {
+        // A hidden app (cmd+h) never makes its windows key, so keys would be
+        // silently dropped. Fail closed instead of unhiding on the user's behalf.
+        if NSRunningApplication(processIdentifier: target.pid)?.isHidden == true {
+            throw ComputerUseError.stateUnavailable(
+                "sky_key target app is hidden. Unhide it first; sky_key does not change window visibility."
+            )
+        }
+
+        // `.optionAll`, not `.optionIncludingWindow`: the latter omits windows
+        // that are off-screen (hidden app, minimized, or on another Space).
+        let windowInfo = CGWindowListCopyWindowInfo(
+            [.optionAll],
+            kCGNullWindowID
+        ) as? [[String: Any]] ?? []
+        guard skyKeyWindowMatchesTarget(
+            windowInfo: windowInfo,
+            windowID: target.windowID,
+            pid: target.pid
+        ) else {
+            throw ComputerUseError.stateUnavailable(
+                "sky_key target window no longer exists or is no longer owned by the target app. Run get_app_state again."
+            )
+        }
+    }
+
+    // MARK: - Menu-bar key equivalents
+
+    private static func menuItem(matching equivalent: SkyMenuKeyEquivalent, pid: pid_t) -> AXUIElement? {
+        let application = AXUIElementCreateApplication(pid)
+        guard let menuBar = copyElement(application, attribute: kAXMenuBarAttribute) else {
+            return nil
+        }
+
+        // The first menu is Apple's: lock, log out and shut down are not the app's to press.
+        for menu in (copyArray(menuBar, attribute: kAXChildrenAttribute) ?? []).dropFirst() {
+            if let item = firstMenuItem(in: menu, matching: equivalent, depth: 1) {
+                return item
+            }
+        }
+
+        return nil
+    }
+
+    private static func firstMenuItem(in element: AXUIElement, matching equivalent: SkyMenuKeyEquivalent, depth: Int) -> AXUIElement? {
+        guard depth < 6 else {
+            return nil
+        }
+
+        for child in copyArray(element, attribute: kAXChildrenAttribute) ?? [] {
+            let role = attributeValue(of: child, attribute: kAXRoleAttribute) as? String
+            if role == kAXMenuItemRole as String,
+               skyMenuItemMatches(
+                   cmdChar: attributeValue(of: child, attribute: "AXMenuItemCmdChar") as? String,
+                   cmdModifiers: (attributeValue(of: child, attribute: "AXMenuItemCmdModifiers") as? NSNumber)?.intValue,
+                   enabled: (attributeValue(of: child, attribute: kAXEnabledAttribute) as? NSNumber)?.boolValue,
+                   equivalent: equivalent
+               ) {
+                return child
+            }
+
+            if let nested = firstMenuItem(in: child, matching: equivalent, depth: depth + 1) {
+                return nested
+            }
+        }
+
+        return nil
+    }
+}

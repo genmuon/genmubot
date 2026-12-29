@@ -1,0 +1,148 @@
+//! A small index of the original answers. No controls, field values or copies of
+//! the card are kept here. Both pinned cards and the chat still use their own IDs.
+use super::*;
+use crate::view::{changes, conversation, list_row};
+use genmubot_widget::reply::RECENT_CARDS;
+
+pub(in crate::view) fn sync(s: &mut State) -> bool {
+    let Some(bot) = s
+        .selected
+        .as_deref()
+        .filter(|_| s.ready && !s.fixture && !s.chat_loading)
+    else {
+        return false;
+    };
+    if s.bots
+        .iter()
+        .any(|b| b["id"].as_str() == Some(bot) && b["members"].is_array())
+    {
+        return false;
+    }
+    // Refresh on opening the overview, changing conversations or finishing a
+    // turn. Streaming text, typing and hover must never poll the server.
+    let idle = !s.running && s.thinking.is_empty();
+    let stamp = (s.chat_view, s.message_keys_revision, idle);
+    let previous = s.replies.recent_read.replace(stamp);
+    if previous == Some(stamp)
+        || (!idle && previous.is_some_and(|(view, _, _)| view == s.chat_view))
+    {
+        return false;
+    }
+    s.dispatch(Action::ReadPanel(crate::model::recent_cards_path(bot)));
+    true
+}
+
+pub(in crate::view) fn has_cards(s: &State, bot: &str) -> bool {
+    s.panel_cache
+        .get(&crate::model::recent_cards_path(bot))
+        .and_then(|page| page["cards"].as_array())
+        .is_some_and(|items| !items.is_empty())
+}
+
+/// The compact thread drawer sizes its scroll area from its contents.
+pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
+    let bot = s.selected.as_deref()?;
+    let page = s.panel_cache.get(&crate::model::recent_cards_path(bot))?;
+    let items = page["cards"].as_array()?;
+    let items = &items[..items.len().min(RECENT_CARDS)];
+    if items.is_empty() {
+        return None;
+    }
+    let (head, open) = section_heading(s, k, "chat-side-recent", "近期交互", items.len());
+    if !open {
+        return Some((group(k, "chat-side-recent", head, None), 32.));
+    }
+    let show_source = items.iter().any(|item| {
+        s.normalize_bot_thread(bot, item.str_nonempty("thread")) != s.thread.as_deref()
+    });
+    let choices = show_source.then(|| conversation::conversation_choices(s, bot));
+    let scale = (s.font_size / 14.0).clamp(1.0, 1.35);
+    let mut rows = Vec::with_capacity(items.len());
+    // The heading, the lines between with their gaps, and the card's inset below.
+    let mut total =
+        (32. * scale).ceil() + ROW_INSET + (2. * ROW_GAP + 1.) * (items.len() - 1) as f32;
+    for item in items {
+        let entry_id = item["entry_id"].as_i64()?;
+        let ordinal = item["ordinal"].as_u64()? as usize;
+        let thread = s.normalize_bot_thread(bot, item.str_nonempty("thread"));
+        let source = choices.as_ref().and_then(|tabs| {
+            let (index, (_, saved)) = tabs
+                .iter()
+                .enumerate()
+                .find(|(_, (target, _))| *target == thread)?;
+            Some(conversation::choice_title(s, index, thread, *saved))
+        });
+        let title = item
+            .str_nonempty("title")
+            .map(str::to_owned)
+            .unwrap_or_else(|| tr("交互卡片"));
+        let time = item["created_at"]
+            .as_str()
+            .and_then(changes::format_relative_time);
+        let label = [Some(title.as_str()), source.as_deref(), time.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let hit = crate::model::SearchHit {
+            bot_id: bot.to_owned(),
+            thread: thread.map(str::to_owned),
+            entry_id,
+            from: "bot".into(),
+            text: title.clone(),
+        };
+        let time = time.map(|stamp| {
+            text(stamp)
+                .font(crate::theme::tnum(font(k, 12., 400.)))
+                .color(k.c.text_muted)
+                .max_lines(1)
+        });
+        let title = text(title)
+            .font(font(k, 13., 500.))
+            .color(k.c.text_base)
+            .max_lines(1)
+            .truncate();
+        let height = (32. * scale).ceil();
+        total += height;
+        let title = match source {
+            Some(source) => crate::view::titled(k, title, &source, k.c.text_muted),
+            None => title.min_w(0.).grow(1.),
+        };
+        let name = row().center_y().gap(8.).child(title).children(time);
+        let button = crate::view::icon_key::keeps_typing(row(), crate::view::quota::PHONE)
+            .w_full()
+            .min_w(0.)
+            .px(6.)
+            .min_h(height)
+            .gap(6.)
+            .radius(crate::theme::radius::XS)
+            .center_y()
+            .key(format!("chat-side-card-{entry_id}-{ordinal}"))
+            .role("button")
+            .focusable(true)
+            .disabled(!s.ready || s.busy)
+            .label(label)
+            .child(rune::icon(&icons::GRID2_X2, 16.).color(k.c.icon_base))
+            .child(name.grow(1.).min_w(0.))
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                jump_to_entry(s, tx, &hit, Some(ordinal));
+            });
+        let pin_action = (s.thread.as_deref() == thread)
+            .then(|| crate::view::widget::answers::recent_pin_key(s, k, entry_id, ordinal))
+            .flatten();
+        let line = list_row::states_with_corner(k, button, false, crate::theme::radius::XS);
+        rows.push(if let Some(pin) = pin_action {
+            row()
+                .w_full()
+                .min_w(0.)
+                .center_y()
+                .gap(4.)
+                .child(line.grow(1.).min_w(0.))
+                .child(pin)
+        } else {
+            line
+        });
+    }
+    let rows = lined(k, rows).role("list");
+    Some((group(k, "chat-side-recent", head, Some(rows)), total))
+}
