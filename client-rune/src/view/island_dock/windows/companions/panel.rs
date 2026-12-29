@@ -9,6 +9,9 @@ use crate::view::{
 };
 use std::path::PathBuf;
 
+mod hint;
+pub(super) use hint::{announce, hover};
+
 pub(super) struct Open {
     pub(super) window: Window,
     pub(super) id: String,
@@ -16,12 +19,14 @@ pub(super) struct Open {
     bubble: Bubble,
     pub(super) pending: Vec<Input>,
     pub(super) error: Option<String>,
+    focus_seen: bool,
     voice_on_mount: bool,
     awaiting_receipt: bool,
     reply_task: Option<String>,
 }
 
 enum Page {
+    Hint(hint::Hint),
     Menu,
     Switch,
     Ask(AttachmentScope),
@@ -42,6 +47,7 @@ pub(super) fn decision<'a>(s: &'a State, id: &str) -> Option<&'a Value> {
     s.waiting.iter().find(|a| {
         sidebar::action_pending(a)
             && sidebar::waiting_home(a) == id
+            && a.str_nonempty("id").is_some()
             && a.str_nonempty("bot_id").is_some()
             && a.str_nonempty("payload_hash").is_some()
             && a["connector"] != "question"
@@ -57,11 +63,24 @@ impl Desktop {
 }
 
 impl Open {
+    pub(super) fn pending(&self) -> bool {
+        !self.pending.is_empty() || matches!(self.page, Page::Hint(_))
+    }
+
+    pub(super) fn announces(&self, id: &str) -> bool {
+        self.id == id && matches!(&self.page,Page::Hint(h) if h.reminder())
+    }
+
+    pub(super) fn composing(&self) -> bool {
+        matches!(self.page, Page::Ask(_))
+    }
+
     fn current(&self, s: &State) -> bool {
         s.island_dock.companions.faces.contains_key(&self.id)
             && !self.window.0.is_closed()
             && bot(s, &self.id).is_some()
             && match &self.page {
+                Page::Hint(h) => h.valid(s, &self.id),
                 Page::Ask(scope) => {
                     s.attachment_scope().as_ref() == Some(scope)
                         && !s.editing_current_turn()
@@ -235,13 +254,20 @@ fn open(s: &mut State, id: &str, page: Page, tx: &mut Tx) {
     }) else {
         return;
     };
-    let size = match page {
+    let size = match &page {
+        Page::Hint(h) => {
+            let Some(b) = bot(s, id) else { return };
+            h.size(b)
+        }
         Page::Ask(_) => (356., MIN_HEIGHT),
         Page::Review { .. } => (382., 236.),
-        Page::Menu => (222., if can_switch(s) { 228. } else { 195. }),
+        Page::Menu => {
+            let extra = u8::from(can_switch(s)) + u8::from(needs_review(s, id));
+            (238., 226. + 33. * f32::from(extra))
+        }
         Page::Switch => (
             246.,
-            64. + 38. * (s.bots.iter().filter(|b| eligible(b)).count().clamp(1, 6) as f32),
+            58. + 38. * (s.bots.iter().filter(|b| eligible(b)).count().clamp(1, 6) as f32),
         ),
     };
     let (at, bubble) = anchor(p, size);
@@ -250,24 +276,42 @@ fn open(s: &mut State, id: &str, page: Page, tx: &mut Tx) {
         .window_placement(at)
         .options(
             options(size)
-                .min_size((size.0, MIN_HEIGHT + TAIL))
+                .min_size((size.0, size.1.min(MIN_HEIGHT + TAIL)))
                 .max_size((size.0, bubble.max_height))
                 .macos(|m| m.shadow(true)),
         )
         .on_focus(|s: &mut State, focus, tx| {
-            if !focus && current(s, tx).is_some_and(|p| !matches!(p.page, Page::Ask(_))) {
+            // An inactive notification precedes the first focus gain on
+            // some window managers. Only an actual blur dismisses a menu.
+            let Some(p) = s
+                .island_dock
+                .companions
+                .panel
+                .as_mut()
+                .filter(|p| Some(p.window.0.key()) == tx.window_key())
+            else {
+                return;
+            };
+            if focus {
+                p.focus_seen = true;
+            } else if p.focus_seen && !matches!(p.page, Page::Ask(_) | Page::Hint(_)) {
                 close(s, tx);
             }
         })
         .on_key(|s: &mut State, e, tx| {
             if e.key == rune::Key::Escape && s.composer.preedit().is_none() {
-                close(s, tx);
+                if current(s, tx).is_some_and(|p| matches!(p.page, Page::Switch)) {
+                    back(s, tx);
+                } else {
+                    close(s, tx);
+                }
                 true
             } else {
                 false
             }
         })
-        .on_close(close);
+        .on_close(close)
+        .open_inactive();
     s.island_dock.companions.panel = Some(Open {
         window: Window(tx.open_shared_window(spec)),
         id: id.to_owned(),
@@ -275,6 +319,7 @@ fn open(s: &mut State, id: &str, page: Page, tx: &mut Tx) {
         bubble,
         pending: vec![],
         error: None,
+        focus_seen: false,
         voice_on_mount: false,
         awaiting_receipt: false,
         reply_task: None,
@@ -285,30 +330,25 @@ pub(super) fn menu(s: &mut State, id: &str, tx: &mut Tx) {
     open(s, id, Page::Menu, tx);
 }
 
-pub(super) fn press(s: &mut State, id: &str, tx: &mut Tx) {
-    let pending = decision(s, id);
-    if s.island_dock
-        .companions
-        .panel
-        .as_ref()
-        .is_some_and(|p| p.id == id && (pending.is_none() || matches!(p.page, Page::Review { .. })))
-    {
-        s.island_dock.companions.panel = None;
-    } else if let Some(a) = pending {
+fn back(s: &mut State, tx: &mut Tx) {
+    if let Some(id) = current(s, tx).map(|p| p.id.clone()) {
+        menu(s, &id, tx);
+    }
+}
+
+fn needs_review(s: &State, id: &str) -> bool {
+    bot(s, id).is_some_and(|b| face::status(s, b) == face::Status::Waiting)
+}
+
+fn review(s: &mut State, id: &str, tx: &mut Tx) {
+    if let Some(a) = decision(s, id) {
         let page = Page::Review {
             id: a["id"].as_str().unwrap().into(),
             hash: a["payload_hash"].as_str().unwrap().into(),
         };
         open(s, id, page, tx);
-    } else if bot(s, id).is_some_and(|b| {
-        matches!(
-            sidebar::bot_status(b),
-            Some(crate::model::BotStatus::Failed | crate::model::BotStatus::Waiting)
-        )
-    }) {
-        full(s, id);
     } else {
-        ask(s, id, tx);
+        full(s, id);
     }
 }
 
@@ -376,11 +416,11 @@ pub(crate) fn accepted(s: &mut State, key: &str, task: String) {
     }
 }
 
-pub(super) fn poll(s: &mut State, _tx: &mut Tx) -> bool {
+pub(super) fn poll(s: &mut State, tx: &mut Tx) -> bool {
     let Some(p) = &s.island_dock.companions.panel else {
         return false;
     };
-    if !p.current(s) {
+    if !p.current(s) || matches!(&p.page, Page::Hint(h) if h.expired(tx)) {
         s.island_dock.companions.panel = None;
         return true;
     }
@@ -443,36 +483,86 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     let Some(b) = bot(s, &p.id) else { return el() };
     let k = &theme::with_system_unscaled(s, cx.system_dark());
-    let card = content(s, b, &p.page, k);
-    sidebar::guard_decisions(s, cx, p.bubble.wrap(card, theme::sheet(s, k)))
+    // The native glass and tail remain anchored. Only the content moves.
+    const SETTLE: rune::Beat =
+        rune::Beat::new(0.22).easing(rune::Easing::cubic(0.2, 0.76, 0.22, 1.));
+    const UP: &[rune::Beat] = &[rune::Beat::new(0.).translate(0., 5.).opacity(0.65), SETTLE];
+    const DOWN: &[rune::Beat] = &[rune::Beat::new(0.).translate(0., -5.).opacity(0.65), SETTLE];
+    let wrap = |card| {
+        let card = reveal_seq(s, true, card, if p.bubble.above { UP } else { DOWN });
+        p.bubble.wrap(surface(s, k, card), theme::sheet(s, k))
+    };
+    let name = b.str_nonempty("name").unwrap_or("Bot");
+    let body = match &p.page {
+        Page::Ask(scope) => editor(s, scope, name, k),
+        Page::Review { .. } => scroll().child(fit_content(
+            col().w_full().children(
+                decision(s, b["id"].as_str().unwrap_or_default())
+                    .map(|a| timeline::waiting_card(s, a, None, k)),
+            ),
+            58.,
+        )),
+        Page::Menu => actions(s, b["id"].as_str().unwrap_or_default(), k),
+        Page::Hint(h) => return wrap(hint::body(b, h, k)),
+        Page::Switch => picker(s, b, k),
+    };
+    let panel =
+        content(s, b, matches!(p.page, Page::Switch), body, k).on_mount(|_: &mut State, tx| {
+            // Activate on the first visible frame. Opening an always-on-top menu
+            // during the initiating press can otherwise return focus to the face.
+            tx.after_presented(|s: &mut State, _, tx| {
+                if let Some(p) = current(s, tx) {
+                    p.window.0.focus();
+                }
+            });
+        });
+    sidebar::guard_decisions(s, cx, wrap(panel))
 }
 
-fn content(s: &State, b: &Value, page: &Page, k: &Kit) -> El {
+fn content(s: &State, b: &Value, switching: bool, body: El, k: &Kit) -> El {
     let name = b.str_nonempty("name").unwrap_or("Bot");
     let id = b["id"].as_str().unwrap_or_default().to_owned();
+    let (start, title) = if switching {
+        (
+            icon_key_tx(
+                "desktop-back",
+                tr("返回"),
+                &icons::ARROW_LEFT,
+                28.,
+                k,
+                Look::inline(),
+                back,
+            ),
+            tr("切换 Bot"),
+        )
+    } else {
+        (crate::art::avatar(s, b, 27., k.dark), name.to_owned())
+    };
     let head = row()
         .w_full()
         .min_h(32.)
         .gap(6.)
         .center_y()
-        .child(crate::art::avatar(s, b, 27., k.dark))
+        .child(start)
         .child(
-            text(name)
+            text(title)
                 .min_w(0.)
                 .grow(1.)
                 .max_lines(1)
                 .font(font(k, 14., 600.))
                 .color(k.c.text_base),
         )
-        .child(icon_key_tx(
-            "desktop-open",
-            tr("打开对话"),
-            &icons::MAXIMIZE2,
-            28.,
-            k,
-            Look::inline(),
-            move |s, _| full(s, &id),
-        ))
+        .children((!switching).then(|| {
+            icon_key_tx(
+                "desktop-open",
+                tr("打开对话"),
+                &icons::MAXIMIZE2,
+                28.,
+                k,
+                Look::inline(),
+                move |s, _| full(s, &id),
+            )
+        }))
         .child(icon_key_tx(
             "desktop-close",
             tr("关闭"),
@@ -482,19 +572,7 @@ fn content(s: &State, b: &Value, page: &Page, k: &Kit) -> El {
             Look::inline(),
             close,
         ));
-    let body = match page {
-        Page::Ask(scope) => editor(s, scope, name, k),
-        Page::Review { .. } => scroll().child(fit_content(
-            col().w_full().children(
-                decision(s, b["id"].as_str().unwrap_or_default())
-                    .map(|a| timeline::waiting_card(s, a, None, k)),
-            ),
-            58.,
-        )),
-        Page::Menu => actions(s, k),
-        Page::Switch => picker(s, b, k),
-    };
-    let card = col()
+    col()
         .key("desktop-panel")
         .role("dialog")
         .label(name)
@@ -504,7 +582,10 @@ fn content(s: &State, b: &Value, page: &Page, k: &Kit) -> El {
         .py(10.)
         .gap(6.)
         .child(head)
-        .child(body);
+        .child(body)
+}
+
+fn surface(s: &State, k: &Kit, card: El) -> El {
     let radius = theme::glass_radius(s);
     let card = theme::compact_surface(card, s, k, radius).radius(radius);
     // The raised glass material casts a second rectangular rim across the
@@ -531,7 +612,7 @@ fn can_switch(s: &State) -> bool {
     s.bots.iter().filter(|b| eligible(b)).nth(1).is_some()
 }
 
-fn actions(s: &State, k: &Kit) -> El {
+fn actions(s: &State, id: &str, k: &Kit) -> El {
     let action = |key: &'static str,
                   title: &'static str,
                   icon: &'static rune::Icon,
@@ -555,35 +636,62 @@ fn actions(s: &State, k: &Kit) -> El {
                 }
             })
     };
+    let active = !s.island_dock.companions.settings.quiet.contains(id);
+    let toggle = action(
+        "desktop-announce",
+        "主动提醒",
+        &icons::BELL,
+        |s, id, _| {
+            let quiet = &mut s.island_dock.companions.settings.quiet;
+            if !quiet.remove(id) {
+                quiet.insert(id.to_owned());
+            }
+        },
+    )
+    .role("switch")
+    .checked(active)
+    .child(theme::switch_track(active, false, k));
     scroll()
+        .children(needs_review(s, id).then(|| {
+            action(
+                "desktop-review",
+                "需要你",
+                &panels::icons::SHIELD_CHECK,
+                review,
+            )
+        }))
+        .child(action(
+            "desktop-chat",
+            "发送消息",
+            &panels::icons::PENCIL,
+            |s, id, tx| {
+                ask(s, id, tx);
+            },
+        ))
+        .child(action(
+            "desktop-dictate",
+            "语音输入",
+            &icons::MIC,
+            |s, id, tx| {
+                if ask(s, id, tx)
+                    && let Some(p) = &mut s.island_dock.companions.panel
+                {
+                    // Focus the new input before starting dictation.
+                    p.voice_on_mount = true;
+                }
+            },
+        ))
+        .child(theme::hairline(k))
         .children(can_switch(s).then(|| {
             action(
                 "desktop-switch",
                 "切换 Bot",
-                &crate::view::panels::icons::ARROWS_LEFT_RIGHT,
+                &panels::icons::ARROWS_LEFT_RIGHT,
                 |s, id, tx| open(s, id, Page::Switch, tx),
             )
         }))
+        .child(toggle)
         .children([
-            action(
-                "desktop-region",
-                "圈选提问",
-                &icons::SELECT_AREA,
-                capture::start,
-            ),
-            action(
-                "desktop-dictate",
-                "语音输入",
-                &icons::MIC,
-                |s, id, tx| {
-                    if ask(s, id, tx) {
-                        // The new input must be the key view before system dictation starts.
-                        if let Some(p) = &mut s.island_dock.companions.panel {
-                            p.voice_on_mount = true;
-                        }
-                    }
-                },
-            ),
             action("desktop-settings", "设置", &icons::GEAR, |s, _, tx| {
                 close(s, tx);
                 crate::desktop::return_to_window();

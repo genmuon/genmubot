@@ -3,18 +3,19 @@ use super::*;
 use crate::model::Action;
 use rune::Runtime;
 
+fn screens() -> Vec<rune::Display> {
+    vec![rune::Display {
+        id: None,
+        name: None,
+        primary: true,
+        position: (0, 0),
+        size: (1920, 1080),
+        scale: 1.25,
+    }]
+}
 fn sync(rt: &mut Runtime<State>) {
     rt.update(|s, tx| {
-        companions::poll_on(s, tx, || {
-            vec![rune::Display {
-                id: None,
-                name: None,
-                primary: true,
-                position: (0, 0),
-                size: (1920, 1080),
-                scale: 1.25,
-            }]
-        });
+        companions::poll_on(s, tx, screens);
     });
     rt.frame(0.);
 }
@@ -186,6 +187,252 @@ fn dropped_links_text_and_files_go_to_the_face_and_wait_for_send() {
     assert_eq!(rt.shared_window_keys().len(), 1);
 }
 
+fn right_click(rt: &mut Runtime<State>, face: &str) -> String {
+    rt.with_window(face, |w| {
+        w.frame(0.);
+        w.secondary_down(40., 40.);
+        w.secondary_up(40., 40.);
+        w.frame(0.);
+    })
+    .unwrap();
+    sync(rt);
+    popup(rt, face)
+}
+
+fn choose_action(rt: &mut Runtime<State>, face: &str, key: &str) {
+    let menu = right_click(rt, face);
+    rt.with_window(&menu, |w| press(w, key)).unwrap();
+    sync(rt);
+}
+
+#[test]
+fn hovering_invites_a_message_without_switching_until_invoked() {
+    let mut rt = setup();
+    let face = first(&rt);
+    rt.state.selected = Some("art".into());
+    rt.state.composer = rune::TextEdit::new("other draft");
+    rt.with_window(&face, |w| {
+        w.frame(0.);
+        w.pointer_move(40., 40.);
+        w.frame(0.18);
+    })
+    .unwrap();
+    sync(&mut rt);
+    assert_eq!(rt.shared_window_keys().len(), 1);
+    rt.with_window(&face, |w| {
+        w.frame(0.45);
+    })
+    .unwrap();
+    sync(&mut rt);
+    let hint = popup(&rt, &face);
+    assert_eq!(rt.state.selected.as_deref(), Some("art"));
+    assert!(rt.state.actions.is_empty());
+    rt.with_window(&face, |w| {
+        w.pointer_move(-1., -1.);
+        w.frame(0.);
+    })
+    .unwrap();
+    sync(&mut rt);
+    rt.with_window(&hint, |w| {
+        w.frame(0.);
+        assert!(w.find("desktop-input").is_none());
+        assert!(w.find("desktop-hint-open").is_some());
+        press(w, "desktop-hint-action");
+    })
+    .unwrap();
+    sync(&mut rt);
+    assert_eq!(rt.state.selected.as_deref(), Some("home"));
+    let editor = popup(&rt, &face);
+    rt.with_window(&editor, |w| {
+        w.frame(0.);
+        assert!(w.find("desktop-input").is_some());
+    })
+    .unwrap();
+    rt.state.select_bot("art".into());
+    assert_eq!(rt.state.composer.text, "other draft");
+}
+
+#[test]
+fn menu_goes_back_and_reminders_are_muted_for_one_bot_only() {
+    let mut rt = setup();
+    let face = first(&rt);
+    choose_action(&mut rt, &face, "desktop-switch");
+    let picker = popup(&rt, &face);
+    rt.with_window(&picker, |w| {
+        w.frame(0.);
+        assert!(w.find("desktop-switch-art").is_some());
+        assert!(w.find("desktop-switch-room").is_none());
+        press(w, "desktop-back");
+    })
+    .unwrap();
+    sync(&mut rt);
+    let menu = popup(&rt, &face);
+    rt.with_window(&menu, |w| {
+        press(w, "desktop-announce");
+        press(w, "desktop-close");
+    })
+    .unwrap();
+    sync(&mut rt);
+    let saved = serde_json::to_value(&rt.state.island_dock.companions.settings).unwrap();
+    assert_eq!(saved["quiet"], json!(["home"]));
+    rt.state.island_dock.companions.restore(&saved);
+    rt.state.bots[1]["unread"] = true.into();
+    rt.state.bots[1]["unread_cursor"] = 11.into();
+    sync(&mut rt);
+    assert_eq!(rt.shared_window_keys().len(), 1);
+    choose_action(&mut rt, &face, "desktop-announce");
+    let menu = popup(&rt, &face);
+    rt.with_window(&menu, |w| press(w, "desktop-close"))
+        .unwrap();
+    sync(&mut rt);
+    assert_eq!(rt.shared_window_keys().len(), 1);
+    rt.state.bots[1]["unread_cursor"] = 12.into();
+    sync(&mut rt);
+    assert_eq!(rt.shared_window_keys().len(), 2);
+}
+
+#[test]
+fn only_fresh_reader_activity_speaks_and_read_elsewhere_dismisses_it() {
+    let mut rt = setup();
+    rt.state.selected = Some("art".into());
+    rt.state.composer = rune::TextEdit::new("unfinished");
+    rt.state.island_dock.companions.set_enabled(false);
+    rt.state.bots[1]["unread"] = true.into();
+    rt.state.bots[1]["unread_cursor"] = 43.into();
+    rt.state.island_dock.companions.set_enabled(true);
+    sync(&mut rt);
+    let face = first(&rt);
+    for (cursor, unread) in [(43, true), (44, false), (43, true)] {
+        rt.state.bots[1]["unread_cursor"] = cursor.into();
+        rt.state.bots[1]["unread"] = unread.into();
+        sync(&mut rt);
+        assert_eq!(rt.shared_window_keys().len(), 1);
+    }
+    rt.state.bots[1]["unread_cursor"] = 45.into();
+    sync(&mut rt);
+    let hint = popup(&rt, &face);
+    rt.with_window(&hint, |w| {
+        w.frame(0.);
+        assert!(w.find("desktop-hint-close").is_some());
+        assert!(w.find("desktop-input").is_none());
+    })
+    .unwrap();
+    assert_eq!(rt.state.selected.as_deref(), Some("art"));
+    assert_eq!(rt.state.composer.text, "unfinished");
+    assert!(rt.state.actions.is_empty());
+    rt.state.bots[1]["unread"] = false.into();
+    sync(&mut rt);
+    assert_eq!(rt.shared_window_keys().len(), 1);
+    rt.state.waiting = vec![approval()];
+    rt.state.bots[1]["pending_actions"] = 1.into();
+    sync(&mut rt);
+    let hint = popup(&rt, &face);
+    rt.with_window(&hint, |w| press(w, "desktop-hint-action"))
+        .unwrap();
+    sync(&mut rt);
+    assert!(
+        rt.state
+            .island_dock
+            .companions
+            .reviewing("pending", "accepted-payload")
+    );
+    assert_eq!(rt.state.selected.as_deref(), Some("art"));
+    assert!(rt.state.actions.is_empty());
+}
+
+#[test]
+fn a_new_reply_does_not_replace_the_editor_or_replay_on_close() {
+    let mut rt = setup();
+    let face = first(&rt);
+    choose_action(&mut rt, &face, "desktop-chat");
+    let editor = popup(&rt, &face);
+    rt.state.composer = rune::TextEdit::new("a draft");
+    rt.state.bots[1]["unread"] = true.into();
+    rt.state.bots[1]["unread_cursor"] = 20.into();
+    rt.state.bots[1]["unread_failed"] = true.into();
+    sync(&mut rt);
+    assert_eq!(popup(&rt, &face), editor);
+    rt.with_window(&editor, |w| press(w, "desktop-close"))
+        .unwrap();
+    sync(&mut rt);
+    assert_eq!(rt.shared_window_keys().len(), 1);
+    assert_eq!(rt.state.composer.text, "a draft");
+}
+
+#[test]
+fn selecting_a_region_never_navigates_or_sends_before_a_successful_capture() {
+    let mut rt = setup();
+    let face = first(&rt);
+    rt.state.selected = Some("art".into());
+    rt.state.composer = rune::TextEdit::new("not sent");
+    for exit in ["escape", "secondary", "drag", "account"] {
+        rt.update(|s, tx| companions::capture::begin(s, "home", tx, &screens()));
+        sync(&mut rt);
+        let surface = popup(&rt, &face);
+        rt.with_window(&surface, |w| {
+            w.frame(0.);
+            w.pointer_move(67., 87.);
+            w.frame(0.);
+            assert!(w.find("desktop-region-marker").is_some());
+            assert!(w.find("desktop-region-target").is_none());
+            match exit {
+                "escape" => {
+                    w.key(rune::KeyEvent::from(rune::Key::Escape));
+                }
+                "secondary" => {
+                    w.secondary_down(67., 87.);
+                    w.secondary_up(67., 87.);
+                }
+                "drag" => {
+                    w.pointer_down(67., 87.);
+                    w.pointer_move(405., 222.);
+                    w.frame(0.);
+                    assert!(w.find("desktop-region-target").is_some());
+                    w.pointer_up(405., 222.);
+                }
+                _ => {
+                    w.state.backend_session = Some(23);
+                }
+            }
+            w.frame(0.);
+        })
+        .unwrap();
+        sync(&mut rt);
+        assert_eq!(rt.shared_window_keys().len(), 1, "{exit}");
+        assert_eq!(rt.state.selected.as_deref(), Some("art"));
+        assert_eq!(rt.state.composer.text, "not sent");
+        assert!(rt.state.pending_uploads().is_empty());
+        assert!(rt.state.actions.is_empty());
+    }
+}
+
+#[test]
+fn cancelling_a_selection_restores_the_same_editor() {
+    let mut rt = setup();
+    let face = first(&rt);
+    choose_action(&mut rt, &face, "desktop-chat");
+    let editor = popup(&rt, &face);
+    rt.state.composer = rune::TextEdit::new("keep this");
+    rt.update(|s, tx| companions::capture::begin(s, "home", tx, &screens()));
+    sync(&mut rt);
+    let surface = rt
+        .shared_window_keys()
+        .into_iter()
+        .find(|k| *k != face && *k != editor)
+        .unwrap()
+        .to_owned();
+    rt.with_window(&surface, |w| {
+        w.frame(0.);
+        w.key(rune::KeyEvent::from(rune::Key::Escape));
+        w.frame(0.);
+    })
+    .unwrap();
+    sync(&mut rt);
+    assert_eq!(popup(&rt, &face), editor);
+    assert_eq!(rt.state.composer.text, "keep this");
+    assert!(rt.state.actions.is_empty());
+}
+
 fn approval() -> Value {
     json!({"id":"pending","home":"home","bot_id":"home","status":"pending",
            "can_decide":true,"payload_hash":"accepted-payload","connector":"github",
@@ -201,7 +448,7 @@ fn approval_matches_identity_and_payload_without_navigating() {
         rt.state.selected = Some("art".into());
         rt.state.waiting = vec![approval()];
         sync(&mut rt);
-        rt.with_window(&face, |w| press(w, "desktop-face")).unwrap();
+        choose_action(&mut rt, &face, "desktop-review");
         sync(&mut rt);
         let panel = popup(&rt, &face);
         rt.with_window(&panel, |w| press(w, button)).unwrap();
@@ -224,7 +471,7 @@ fn a_stale_approval_closes_on_revocation_expiry_and_replacement() {
         let face = first(&rt);
         rt.state.waiting = vec![approval()];
         sync(&mut rt);
-        rt.with_window(&face, |w| press(w, "desktop-face")).unwrap();
+        choose_action(&mut rt, &face, "desktop-review");
         sync(&mut rt);
         assert_eq!(rt.shared_window_keys().len(), 2);
         rt.state.waiting[0][field] = value;
@@ -243,15 +490,7 @@ fn a_stale_approval_closes_on_revocation_expiry_and_replacement() {
 fn right_click_hides_only_this_bot_and_keeps_its_identity() {
     let mut rt = setup();
     let face = first(&rt);
-    rt.with_window(&face, |w| {
-        w.frame(0.);
-        w.secondary_down(40., 40.);
-        w.secondary_up(40., 40.);
-        w.frame(0.);
-    })
-    .unwrap();
-    sync(&mut rt);
-    let menu = popup(&rt, &face);
+    let menu = right_click(&mut rt, &face);
     rt.with_window(&menu, |w| press(w, "desktop-hide")).unwrap();
     sync(&mut rt);
     assert!(rt.shared_window_keys().is_empty());
@@ -264,7 +503,7 @@ fn right_click_hides_only_this_bot_and_keeps_its_identity() {
 fn review_takes_priority_over_an_open_draft_and_preserves_it() {
     let mut rt = setup();
     let face = first(&rt);
-    rt.with_window(&face, |w| press(w, "desktop-face")).unwrap();
+    choose_action(&mut rt, &face, "desktop-chat");
     sync(&mut rt);
     rt.with_window(&face, |w| {
         for _ in 0..10 {
@@ -275,7 +514,7 @@ fn review_takes_priority_over_an_open_draft_and_preserves_it() {
     rt.state.composer = rune::TextEdit::new("still writing");
     rt.state.waiting = vec![approval()];
     sync(&mut rt);
-    rt.with_window(&face, |w| press(w, "desktop-face")).unwrap();
+    choose_action(&mut rt, &face, "desktop-review");
     sync(&mut rt);
     let panel = popup(&rt, &face);
     rt.with_window(&panel, |w| press(w, "reject-pending"))
@@ -294,7 +533,7 @@ fn a_different_account_or_thread_cannot_receive_input_from_an_open_panel() {
     for changed_session in [false, true] {
         let mut rt = setup();
         let face = first(&rt);
-        rt.with_window(&face, |w| press(w, "desktop-face")).unwrap();
+        choose_action(&mut rt, &face, "desktop-chat");
         sync(&mut rt);
         let panel = popup(&rt, &face);
         if changed_session {
@@ -354,15 +593,7 @@ fn a_single_available_bot_needs_no_switch_menu() {
     rt.state.bots.remove(0);
     sync(&mut rt);
     let face = first(&rt);
-    rt.with_window(&face, |w| {
-        w.frame(0.);
-        w.secondary_down(40., 40.);
-        w.secondary_up(40., 40.);
-        w.frame(0.);
-    })
-    .unwrap();
-    sync(&mut rt);
-    let menu = popup(&rt, &face);
+    let menu = right_click(&mut rt, &face);
     rt.with_window(&menu, |w| {
         w.frame(0.);
         assert!(w.find("desktop-switch").is_none());

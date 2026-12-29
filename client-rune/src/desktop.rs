@@ -252,7 +252,7 @@ fn reply_to(
 }
 
 /// Opens the conversation a native notification points at.
-fn go_to(state: &mut State, target: notifications::Target) {
+pub(crate) fn go_to(state: &mut State, target: notifications::Target) {
     if state.fixture || !state.ready {
         return;
     }

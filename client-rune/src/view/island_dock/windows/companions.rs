@@ -3,7 +3,7 @@
 use super::*;
 use crate::view::{chat_drop, conversation, selection_bar};
 
-mod capture;
+pub(super) mod capture;
 mod face;
 mod panel;
 pub(crate) use panel::accepted;
@@ -18,6 +18,8 @@ const SIDE: (f32, f32) = (SIZE, SIZE);
 #[serde(default)]
 pub(crate) struct Settings {
     hidden: bool,
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    quiet: std::collections::BTreeSet<String>,
     bots: Vec<String>,
     places: BTreeMap<String, Place>,
 }
@@ -63,6 +65,7 @@ struct Face {
     dropping: bool,
     moved: bool,
     last: face::Status,
+    activity: crate::desktop::notifications::Activity,
     arrived: Option<Instant>,
 }
 
@@ -96,7 +99,7 @@ impl Desktop {
     }
 
     pub(in crate::view) fn pending(&self) -> bool {
-        self.capture.is_some() || self.panel.as_ref().is_some_and(|p| !p.pending.is_empty())
+        self.capture.is_some() || self.panel.as_ref().is_some_and(panel::Open::pending)
     }
 
     pub(crate) fn enabled(&self) -> bool {
@@ -485,11 +488,14 @@ fn open_face(frame: WindowPlacement, preview: bool, tx: &mut Tx) -> Window {
 fn attach(s: &mut State, id: &str, window: Window) {
     let Some(b) = bot(s, id) else { return };
     let last = face::status(s, b);
+    let mut activity = crate::desktop::notifications::Activity::default();
+    activity.observe(b);
     s.island_dock.companions.faces.insert(
         id.to_owned(),
         Face {
             window,
             last,
+            activity,
             animation: Default::default(),
             moved: false,
             hovered: false,

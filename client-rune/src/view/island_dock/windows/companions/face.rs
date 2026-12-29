@@ -30,6 +30,7 @@ const COMPLETE: Duration = Duration::from_millis(1600);
 pub(super) fn poll(s: &mut State, tx: &mut Tx) -> bool {
     let now = Instant::now();
     let mut changed = false;
+    let mut speak = None;
     for b in &s.bots {
         let Some(id) = b.str_nonempty("id") else {
             continue;
@@ -39,6 +40,19 @@ pub(super) fn poll(s: &mut State, tx: &mut Tx) -> bool {
         }
         let next = status(s, b);
         let face = s.island_dock.companions.faces.get_mut(id).unwrap();
+        // Always consume transitions, even while another panel is open or
+        // reminders are muted. Re-enabling never replays older activity.
+        let (asks, answered) = face.activity.observe(b);
+        if (asks || answered)
+            && !face.dropping
+            && !face.window.0.is_concealed()
+            && face.window.0.is_minimized() != Some(true)
+            && !s.island_dock.companions.settings.quiet.contains(id)
+            && !(s.selected.as_deref() == Some(id) && crate::desktop::chat_focused())
+            && (asks || speak.is_none())
+        {
+            speak = Some(id);
+        }
         if face.last != next {
             face.arrived = (face.last == Status::Working && next == Status::Calm).then_some(now);
             face.last = next;
@@ -52,6 +66,9 @@ pub(super) fn poll(s: &mut State, tx: &mut Tx) -> bool {
                 changed = true;
             }
         }
+    }
+    if let Some(id) = speak.map(str::to_owned) {
+        changed |= panel::announce(s, &id, tx);
     }
     changed
 }
@@ -85,6 +102,14 @@ fn mark(k: &Kit, icon: &'static rune::Icon, alert: bool) -> El {
 fn indicator(s: &State, k: &Kit, id: &str, status: Status, drop: bool, done: bool) -> Option<El> {
     if drop {
         return Some(mark(k, &icons::PLUS, false));
+    }
+    if s.island_dock
+        .companions
+        .panel
+        .as_ref()
+        .is_some_and(|p| p.announces(id))
+    {
+        return None;
     }
     match status {
         Status::Waiting => Some(mark(k, &crate::view::panels::icons::SHIELD_CHECK, false)),
@@ -174,7 +199,7 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
         .size(SIZE, SIZE)
         .center()
         .key("desktop-face")
-        .label(name)
+        .label(format!("{} · {}", name, tr("选择窗口")))
         .role("button")
         .focusable(true)
         .focus_halo(&k, radius::PILL)
@@ -199,12 +224,14 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
             }
             tx.live_only();
         })
+        .hover_delays(Duration::from_millis(380), Duration::ZERO)
         .on_hover_change(|s: &mut State, inside, tx| {
             if let Some(face) = current_mut(s, tx) {
                 face.hovered = inside;
                 if !inside {
                     face.animation.pointer(None, false);
                 }
+                panel::hover(s, inside, tx);
                 tx.animated();
             }
         })
@@ -213,12 +240,11 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
             if let Some(id) = current(s, tx)
                 && (!s.island_dock.companions.faces[&id].moved || tx.press_point().is_none())
             {
-                panel::press(s, &id, tx);
-            }
-        })
-        .on_double_press(|s: &mut State, tx: &mut Tx| {
-            if let Some(id) = current(s, tx) {
-                panel::full(s, &id);
+                if tx.press_point().is_some() {
+                    capture::start(s, &id, tx);
+                } else {
+                    panel::ask(s, &id, tx);
+                }
             }
         })
         .on_secondary_press(|s: &mut State, _, tx| {

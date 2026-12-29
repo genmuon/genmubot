@@ -9,10 +9,16 @@ const LIMIT: Duration = Duration::from_secs(90);
 const MIN: f32 = 4.;
 
 pub(super) struct Selection {
-    scope: AttachmentScope,
+    id: String,
+    origin: Option<AttachmentScope>,
+    thread: Option<String>,
+    session: Option<u32>,
+    source: Option<Rect>,
+    pointer: Option<usize>,
+    marker: rune::Live<[f32; 2]>,
     surfaces: Vec<(Window, Screen)>,
     candidates: Vec<Rect>,
-    highlight: Option<(String, Rect)>,
+    highlight: Option<Rect>,
     started: Instant,
     result: Option<Receiver<Option<Vec<u8>>>>,
 }
@@ -55,6 +61,14 @@ impl Screen {
         ])
     }
 
+    fn marker(self, x: f32, y: f32) -> [f32; 2] {
+        let axis = |p: f32, span: f32| {
+            let end = (span / self.unit - 36.).max(0.);
+            (if p + 14. <= end { p + 14. } else { p - 50. }).clamp(0., end)
+        };
+        [axis(x, self.bounds[2]), axis(y, self.bounds[3])]
+    }
+
     fn native(self, [x, y, w, h]: Rect) -> [i32; 4] {
         let [l, t, ..] = self.bounds;
         let px = |n: f32| (n * self.unit).round() as i32;
@@ -76,38 +90,57 @@ fn error(s: &mut State, id: &str, tx: &mut Tx, msg: &str) {
 }
 
 pub(super) fn start(s: &mut State, id: &str, tx: &mut Tx) {
-    if s.island_dock
-        .companions
-        .panel
-        .as_ref()
-        .is_some_and(|p| !p.pending.is_empty())
+    let desk = &s.island_dock.companions;
+    if !supports(s)
+        || bot(s, id).is_none()
+        || !desk.faces.contains_key(id)
+        || desk.capture.is_some()
+        || desk.panel.as_ref().is_some_and(|p| !p.pending.is_empty())
     {
         return;
     }
-    let Some(scope) = panel::prepare(s, id) else {
-        return;
-    };
-    // No permission prompt, enumeration or screen access for a synthetic scene.
-    if s.fixture {
-        return;
-    }
-    if !region::permit() {
-        error(s, id, tx, "请允许屏幕录制后重试");
+    if s.editing_current_turn()
+        || (s.selected.as_deref() == Some(id) && !conversation::accepts_attachments(s))
+    {
+        crate::desktop::return_to_window();
         return;
     }
     let displays = rune::displays();
     if displays.is_empty() {
-        error(s, id, tx, "未能截取选区");
+        if !s.fixture {
+            error(s, id, tx, "未能截取选区");
+        }
         return;
     }
+    begin(s, id, tx, &displays);
+}
+
+pub(in super::super) fn begin(s: &mut State, id: &str, tx: &mut Tx, displays: &[rune::Display]) {
+    // Pointing at another Bot must not switch the workbench, fetch that
+    // conversation or disturb the current draft before a selection succeeds.
+    let origin = s.attachment_scope();
     let desk = &mut s.island_dock.companions;
-    if let Some(p) = desk.panel.take() {
+    if let Some(p) = &desk.panel {
         p.window.0.hide_now();
+        if !p.composing() {
+            desk.panel = None;
+        }
     }
-    for face in desk.faces.values() {
+    let source = desk
+        .faces
+        .get(id)
+        .and_then(|f| f.window.0.placement())
+        .map(|p| desktop_rect(p.content_position, p.content_size, p.scale));
+    for face in desk.faces.values_mut() {
+        face.hovered = false;
+        face.animation.pointer(None, false);
         face.window.0.hide_now();
     }
-    let candidates = region::windows();
+    let candidates = if s.fixture {
+        Vec::new()
+    } else {
+        region::windows()
+    };
     let mut surfaces = Vec::new();
     let primary = displays.iter().position(|d| d.primary).unwrap_or(0);
     for (i, d) in displays.iter().enumerate() {
@@ -127,7 +160,7 @@ pub(super) fn start(s: &mut State, id: &str, tx: &mut Tx) {
             bounds: snap::work(d),
             unit: unit(d.scale),
         };
-        let spec = rune::SharedWindowSpec::new(key(), tr("圈选提问"), size, view)
+        let spec = rune::SharedWindowSpec::new(key(), tr("选择窗口"), size, view)
             .options(options(size))
             .window_placement(placement)
             .on_key(|s: &mut State, e, tx| {
@@ -147,7 +180,13 @@ pub(super) fn start(s: &mut State, id: &str, tx: &mut Tx) {
         surfaces.push((Window(tx.open_shared_window(spec)), screen));
     }
     desk.capture = Some(Selection {
-        scope,
+        id: id.to_owned(),
+        origin,
+        thread: s.thread_of.get(id).cloned(),
+        session: s.backend_session,
+        source,
+        pointer: None,
+        marker: rune::Live::new([0., 0.]),
         surfaces,
         candidates,
         highlight: None,
@@ -159,40 +198,58 @@ pub(super) fn start(s: &mut State, id: &str, tx: &mut Tx) {
 }
 
 impl Selection {
-    fn screen(&self, key: Option<&str>) -> Option<Screen> {
+    fn screen(&self, key: Option<&str>) -> Option<(usize, Screen)> {
         self.surfaces
             .iter()
-            .find_map(|(w, screen)| (key == Some(w.0.key())).then_some(*screen))
+            .enumerate()
+            .find_map(|(i, (w, screen))| (key == Some(w.0.key())).then_some((i, *screen)))
+    }
+
+    fn point(&mut self, index: usize, point: [f32; 2], area: Option<Rect>, tx: &mut Tx) {
+        self.marker.set(point);
+        if self.pointer == Some(index) && self.highlight == area {
+            tx.live_only();
+        } else {
+            self.pointer = Some(index);
+            self.highlight = area;
+            tx.instant();
+        }
     }
 
     fn valid(&self, s: &State) -> bool {
-        s.island_dock.companions.faces.contains_key(&self.scope.bot)
-            && s.attachment_scope().as_ref() == Some(&self.scope)
-            && conversation::accepts_attachments(s)
+        supports(s)
+            && s.backend_session == self.session
+            && s.island_dock.companions.faces.contains_key(&self.id)
+            && s.attachment_scope() == self.origin
+            && s.thread_of.get(&self.id) == self.thread.as_ref()
+            && (s.selected.as_deref() != Some(self.id.as_str())
+                || conversation::accepts_attachments(s))
             && !s.editing_current_turn()
-            && bot(s, &self.scope.bot).is_some()
+            && bot(s, &self.id).is_some()
     }
 }
 
-fn finish(s: &mut State, tx: &mut Tx, restore: bool) -> Option<String> {
+fn finish(s: &mut State, restore: bool) -> Option<String> {
     let desk = &mut s.island_dock.companions;
     let pick = desk.capture.take()?;
     for face in desk.faces.values() {
         face.window.0.show();
     }
-    let id = pick.scope.bot;
     if restore {
-        panel::ask(s, &id, tx);
+        if let Some(p) = &desk.panel {
+            p.window.0.show();
+        }
+    } else {
+        desk.panel = None;
     }
-    Some(id)
+    Some(pick.id)
 }
 
 fn cancel(s: &mut State, tx: &mut Tx) {
     if let Some(pick) = &s.island_dock.companions.capture
         && pick.screen(tx.window_key()).is_some()
     {
-        let valid = pick.valid(s);
-        finish(s, tx, valid);
+        finish(s, pick.valid(s));
     }
 }
 
@@ -201,12 +258,12 @@ pub(super) fn poll(s: &mut State, tx: &mut Tx) -> bool {
         return false;
     };
     if !pick.valid(s) || pick.started.elapsed() >= LIMIT {
-        finish(s, tx, false);
+        finish(s, pick.valid(s));
         return true;
     }
     let Some(rx) = &pick.result else {
         if pick.surfaces.is_empty() || pick.surfaces.iter().any(|(w, _)| w.0.is_closed()) {
-            finish(s, tx, true);
+            finish(s, true);
             return true;
         }
         tx.wake_after(LIMIT.saturating_sub(pick.started.elapsed()));
@@ -220,7 +277,7 @@ pub(super) fn poll(s: &mut State, tx: &mut Tx) -> bool {
         }
         Err(TryRecvError::Disconnected) => None,
     };
-    if let Some(id) = finish(s, tx, false) {
+    if let Some(id) = finish(s, true) {
         if let Some(bytes) = image {
             panel::receive(s, &id, tx, panel::Input::Image(bytes))
         } else {
@@ -238,32 +295,60 @@ fn select(s: &mut State, d: &mut rune::Drag, tx: &mut Tx) {
     let Some(pick) = &s.island_dock.companions.capture else {
         return;
     };
-    let Some(screen) = pick.screen(tx.window_key()) else {
+    let Some((index, screen)) = pick.screen(tx.window_key()) else {
         return;
     };
     if !pick.valid(s) {
-        finish(s, tx, false);
+        finish(s, false);
         return;
     }
     let Some(pick) = &mut s.island_dock.companions.capture else {
         return;
     };
-    let area = if d.dx.abs().max(d.dy.abs()) < MIN {
+    let click = d.dx.abs().max(d.dy.abs()) < MIN;
+    let area = if click {
         screen.hover(&pick.candidates, d.x, d.y)
     } else {
         screen.rect((d.start_x, d.start_y), (d.x, d.y))
     };
-    pick.highlight = area.map(|r| (tx.window_key().unwrap_or_default().into(), r));
     if d.phase != Phase::Up {
-        tx.instant();
+        pick.point(index, screen.marker(d.x, d.y), area, tx);
         return;
     }
     let Some(area) = area else { return };
+    // A second click on a disappearing face must not grab the window
+    // underneath. A deliberate drag remains available immediately.
+    if click
+        && pick.started.elapsed() < Duration::from_millis(320)
+        && pick.source.is_some_and(|r| {
+            gesture::contains_open(
+                r,
+                [
+                    screen.bounds[0] + d.x * screen.unit,
+                    screen.bounds[1] + d.y * screen.unit,
+                ],
+            )
+        })
+    {
+        return;
+    }
     let target = screen.native(area);
     // Rune's synchronous hide waits for the desktop compositor, avoiding both
     // a captured overlay and an arbitrary, racy delay before reading pixels.
     for (w, _) in pick.surfaces.drain(..) {
         w.0.hide_now();
+    }
+    // A scene must never ask for permission, enumerate real windows or
+    // read screen pixels. Pointing alone does none of those reads.
+    if s.fixture {
+        finish(s, true);
+        return;
+    }
+    if !region::permit() {
+        if let Some(id) = finish(s, true) {
+            error(s, &id, tx, "请允许屏幕录制后重试");
+        }
+        return;
     }
     let (writer, reader) = mpsc::channel();
     pick.result = Some(reader);
@@ -279,7 +364,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let Some(pick) = &s.island_dock.companions.capture else {
         return el();
     };
-    let Some(screen) = pick.screen(cx.window_key()) else {
+    let Some((index, screen)) = pick.screen(cx.window_key()) else {
         return el();
     };
     let [_, _, w, h] = screen.bounds;
@@ -298,24 +383,18 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             let Some(pick) = &mut s.island_dock.companions.capture else {
                 return;
             };
-            let Some(screen) = pick.screen(tx.window_key()) else {
+            let Some((index, screen)) = pick.screen(tx.window_key()) else {
                 return;
             };
-            let next = screen
-                .hover(&pick.candidates, p.window_x, p.window_y)
-                .map(|r| (tx.window_key().unwrap_or_default().into(), r));
-            if pick.highlight != next {
-                pick.highlight = next;
-                tx.instant();
-            } else {
-                tx.live_only();
-            }
+            let area = screen.hover(&pick.candidates, p.window_x, p.window_y);
+            pick.point(index, screen.marker(p.window_x, p.window_y), area, tx);
         });
     let dim = rune::Color::BLACK.alpha(0.24);
-    if let Some((name, [x, y, a, b])) = pick.highlight.clone()
-        && Some(name.as_str()) == cx.window_key()
-    {
-        let k = theme::with_system_unscaled(s, cx.system_dark());
+    if pick.pointer != Some(index) {
+        return surface.fill(dim);
+    }
+    let k = theme::with_system_unscaled(s, cx.system_dark());
+    if let Some([x, y, a, b]) = pick.highlight {
         for [l, t, width, height] in [
             [0., 0., w, y],
             [0., y + b, w, h - y - b],
@@ -326,10 +405,29 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 surface = surface.child(el().absolute(l, t).size(width, height).fill(dim));
             }
         }
-        surface.child(el().absolute(x, y).size(a, b).border(2., k.c.text_accent))
+        surface = surface.child(
+            el().key("desktop-region-target")
+                .absolute(x, y)
+                .size(a, b)
+                .border(2., k.c.text_accent)
+                .inert(),
+        );
     } else {
-        surface.fill(dim)
+        surface = surface.fill(dim);
     }
+    if let Some(b) = bot(s, &pick.id) {
+        surface = surface.child(
+            el().key("desktop-region-marker")
+                .absolute(0., 0.)
+                .size(36., 36.)
+                .center()
+                .live_offset(&pick.marker)
+                .inert()
+                .a11y_hidden()
+                .child(crate::art::avatar(s, b, 34., k.dark)),
+        );
+    }
+    surface
 }
 
 #[cfg(test)]
@@ -348,6 +446,17 @@ mod tests {
         let lower = screen.hover(&windows, 10., 20.).unwrap();
         assert_eq!(screen.native(lower), [-1920, 30, 1920, 1050]);
         assert_eq!(screen.hover(&windows, 1536., 90.), None);
+    }
+
+    #[test]
+    fn marker_follows_inside_the_active_display_and_flips_at_the_edge() {
+        let s = Screen {
+            bounds: [-1600., -900., 1600., 900.],
+            unit: 2.,
+        };
+        assert_eq!(s.marker(50., 20.), [64., 34.]);
+        assert_eq!(s.marker(799., 449.), [749., 399.]);
+        assert_eq!(s.marker(-100., 550.), [0., 414.]);
     }
 
     #[test]
