@@ -199,7 +199,7 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
         .size(SIZE, SIZE)
         .center()
         .key("desktop-face")
-        .label(format!("{}, {}", name, tr("选择窗口")))
+        .label(format!("{}, {}", name, tr("桌面 Bot")))
         .role("button")
         .focusable(true)
         .focus_halo(&k, radius::PILL)
