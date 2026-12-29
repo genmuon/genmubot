@@ -45,6 +45,7 @@ fn send_success_removes_only_snapshot_files_and_retains_later_uploads() {
     apply_event(
         &mut state,
         Event::Sent {
+            task_id: None,
             key: "alpha".into(),
             sent: "".into(),
             attachment_ids: vec!["sent".into()],

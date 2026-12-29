@@ -13,6 +13,7 @@ macro_rules! icons {
 }
 
 icons! {
+    SELECT_AREA = "desktop-select-area", r#"<path d="M8 3H6a3 3 0 0 0-3 3v2m13-5h2a3 3 0 0 1 3 3v2M3 16v2a3 3 0 0 0 3 3h2m8 0h2a3 3 0 0 0 3-3v-2M9 12h6m-3-3v6" stroke-width="1.8" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#;
     VAULT_KEY_PLUS = "vault-key-add", r#"<path d="M14 14a6 6 0 1 0-4-4l-8 8v4h4v-3h3v-3h3zM16.5 7.5h.01M18 16v6m-3-3h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#;
     VAULT_KEY = "vault-key", r#"<path d="M14 14a6 6 0 1 0-4-4l-8 8v4h4v-3h3v-3h3zM16.5 7.5h.01" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#;
     VAULT_TOKEN = "vault-token", r#"<path d="M3 6h18v4a2 2 0 0 0 0 4v4H3v-4a2 2 0 0 0 0-4zM15 6v2m0 3v2m0 3v2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#;

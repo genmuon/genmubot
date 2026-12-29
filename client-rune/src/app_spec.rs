@@ -178,6 +178,7 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
         #[cfg(any(test, feature = "fixtures"))]
         scenes: &[
             ("chat", fixtures::chat),
+            ("desktop-bots", fixtures::desktop_bots),
             ("tool-permission-notice", fixtures::tool_permission_notice),
             (
                 "bot-exchange-chat",

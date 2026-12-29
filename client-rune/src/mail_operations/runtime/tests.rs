@@ -104,6 +104,31 @@ fn reply(state: &MailState, kind: Kind, result: Result<Outcome, String>) -> Repl
         result,
     }
 }
+#[test]
+fn a_failed_sender_read_ends_loading_only_in_the_requesting_session() {
+    let mut s = mailbox();
+    s.boxes.get_mut("mail-1").unwrap().status = None;
+    let scope = s.scope().unwrap();
+    s.read_approval(scope.clone(), None);
+    let path = scope.approval_path(None).unwrap();
+    let cache = |s: &MailState| s.boxes["mail-1"].approval_reads[&path].1.is_some();
+    assert!(!cache(&s));
+    let mut stale = reply(&s, Kind::Approval, Err(String::new()));
+    stale.scope.as_mut().unwrap().session += 1;
+    complete(&mut s, stale);
+    assert!(!cache(&s));
+    let failed = reply(&s, Kind::Approval, Err(String::new()));
+    complete(&mut s, failed);
+    assert!(cache(&s));
+    let status = reply(
+        &s,
+        Kind::Approval,
+        Ok(Outcome::Status(MailStatus::default())),
+    );
+    complete(&mut s, status);
+    assert!(!s.boxes["mail-1"].approval_reads.contains_key(&path));
+}
+
 fn status(state: &MailState) -> MailStatus {
     state.boxes["mail-1"].status.clone().unwrap()
 }

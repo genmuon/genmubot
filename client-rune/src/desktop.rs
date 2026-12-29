@@ -36,6 +36,7 @@ pub(crate) mod edge;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod instance;
 pub mod notifications;
+pub(crate) mod region;
 #[cfg(updates)]
 mod release_notes;
 #[cfg(any(updates, target_os = "ios", target_os = "android"))]

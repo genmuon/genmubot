@@ -888,6 +888,7 @@ fn click_snapshot_sends_the_original_refs_after_switching_bots_and_only_success_
         .unwrap();
     events
         .send(Event::Sent {
+            task_id: None,
             key,
             sent,
             attachment_ids: vec![],

@@ -472,16 +472,31 @@ fn avatar_with<S: 'static>(
         }
     }
     let emoji = bot["avatar_emoji"].as_str().unwrap_or("🤖");
-    if !emoji.is_empty() && emoji != "🤖" {
-        return el()
-            .size(size, size)
-            .center()
-            .child(text(emoji).font(crate::theme::ui(size * 0.79, 400.0)));
-    }
-    if let Some(picture) =
+    let picture = if !emoji.is_empty() && emoji != "🤖" {
+        Some(
+            el().size(size, size)
+                .center()
+                .child(text(emoji).font(crate::theme::ui(size * 0.79, 400.0))),
+        )
+    } else {
         portrait_choice(s, bot, source).and_then(|character| portraits::portrait(character, size))
-    {
-        return picture;
+    };
+    if let Some(picture) = picture {
+        if role != "desktop" {
+            return picture;
+        }
+        // Keep existing faces intact. Only move the whole image, so a portrait
+        // or custom emoji never acquires the robot's eyes or silhouette.
+        let id = bot["id"].as_str().unwrap_or("preview");
+        let track = animation(s, bot, role).track(id, id, size, activity, follow);
+        let head = el()
+            .size(size, size)
+            .absolute(0., 0.)
+            .origin(0.5, 0.6)
+            .live_rotation(&track.turn)
+            .live_offset(&track.body_offset)
+            .child(picture);
+        return stage::<S>(s, &track, size, dark, activity, 0., head);
     }
     if let Some((id, png)) = meme_of(bot) {
         return meme::<S>(s, bot, id, png, size, dark, activity, follow, role);
@@ -581,7 +596,7 @@ fn meme<S: 'static>(
         "{}:{id}:{size}:{role}",
         bot["id"].as_str().unwrap_or("preview")
     );
-    let track = s.characters.track(&identity, seed, size, activity, follow);
+    let track = animation(s, bot, role).track(&identity, seed, size, activity, follow);
     let mut picture = el().size(size, size);
     if let Some(cache) = &s.images {
         let key = format!("bot-meme:{id}");
@@ -814,7 +829,7 @@ fn robot<S: 'static>(
         "{}:{shape}:{size}:{role}",
         bot["id"].as_str().unwrap_or("preview")
     );
-    let track = s.characters.track(&identity, seed, size, activity, follow);
+    let track = animation(s, bot, role).track(&identity, seed, size, activity, follow);
     let unit = size / 56.0;
     // One layer on its own plate. `room` is how far the plate reaches past the canvas: gear gets
     // ROOM so no hat is cut at the canvas edge, the head and face need none.
@@ -1093,6 +1108,50 @@ pub(crate) fn cat_arrival(s: &State, width: f32, height: f32) -> Option<El> {
                     })
                     .pixels(&pixels),
             ),
+    )
+}
+
+// A detached face has its own pointer, visibility and clock. Its coordinates
+// are unrelated to the workbench, which can be closed while the face is live.
+fn animation<'a>(s: &'a State, bot: &Value, role: &str) -> &'a behavior::Characters {
+    if role == "desktop"
+        && let Some(id) = bot["id"].as_str()
+        && let Some(scene) = s.island_dock.companions.animation(id)
+    {
+        return scene;
+    }
+    &s.characters
+}
+
+pub(crate) fn desktop_avatar(
+    s: &State,
+    bot: &Value,
+    size: f32,
+    dark: bool,
+    waiting: bool,
+    working: bool,
+    glad: bool,
+) -> El {
+    let motion = frames::Activity {
+        waiting,
+        busy: working,
+        thinking: working,
+        mood: if glad {
+            frames::Mood::Glad
+        } else {
+            frames::Mood::None
+        },
+        ..activity(s, bot)
+    };
+    avatar_with::<State>(
+        s,
+        bot,
+        size,
+        dark,
+        motion,
+        true,
+        "desktop",
+        PortraitSource::Current,
     )
 }
 

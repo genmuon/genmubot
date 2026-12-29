@@ -407,7 +407,7 @@ impl Characters {
         self.poll_with_focus(wall, visible, true, tx)
     }
 
-    pub(super) fn poll_with_focus(
+    pub(crate) fn poll_with_focus(
         &self,
         wall: f64,
         visible: bool,

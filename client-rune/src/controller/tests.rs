@@ -1133,6 +1133,7 @@ fn two_successful_identical_messages_are_two_distinct_requests() {
     let (op, _, content, request) = sent(receive.recv().unwrap());
     events
         .send(Event::Sent {
+            task_id: None,
             key: "alpha".into(),
             snapshot: Box::new(
                 crate::composition::SendSnapshot::capture(
@@ -2854,6 +2855,7 @@ fn late_previous_scope_preferences_and_send_receipts_cannot_change_the_new_scope
         .unwrap();
     events
         .send(Event::Sent {
+            task_id: None,
             key: "alpha".into(),
             sent: "shared prefix".into(),
             attachment_ids: vec![],

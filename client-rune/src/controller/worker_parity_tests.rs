@@ -2672,6 +2672,7 @@ fn model_switch_gates_send_on_the_real_http_path(
                     if reply.is_ok() {
                         events
                             .send(Event::Sent {
+                                task_id: None,
                                 key,
                                 sent,
                                 attachment_ids,

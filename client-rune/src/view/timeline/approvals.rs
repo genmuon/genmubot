@@ -70,6 +70,20 @@ fn computer(action: &Value) -> Option<&Value> {
 }
 
 pub(crate) fn approve_ready(s: &State, action: &Value) -> bool {
+    if is_mail_letter(action) && s.mail.session.is_some() {
+        let island = mail_island(&action["request"]);
+        if s.mail.session != s.backend_session
+            || !s.mail.boxes.get(island).is_some_and(|b| {
+                !b.relogin
+                    && !b.needs_refresh
+                    && b.status
+                        .as_ref()
+                        .is_some_and(|status| status.address.is_some())
+            })
+        {
+            return false;
+        }
+    }
     if action["request"]["method"] == "RESOURCE_CHANGE" {
         let p = &action["request"]["body"];
         let has = |key| !value(p, key).trim().is_empty();
@@ -2000,7 +2014,25 @@ fn buttons(s: &State, action: &Value, id: &str, hash: &str, standing: bool, k: &
     let letter = is_mail_letter(action)
         && request["body"]["forward"].is_null()
         && request["body"]["files"].is_null();
-    if letter {
+    if is_mail_letter(action) && sender_failed(s, request) {
+        let island = mail_island(request).to_owned();
+        choices.push(card_button(
+            format!("retry-letter-{id}"),
+            tr("重试"),
+            ButtonVariant::Neutral,
+            disabled,
+            move |s| {
+                if let Some(scope) = mail_scope(s, &island, "INBOX", s.mail.boxes.get(&island)) {
+                    if let Some(b) = s.mail.boxes.get_mut(&island) {
+                        b.approval_reads
+                            .retain(|_, (asked, _)| asked.address.is_some());
+                    }
+                    s.mail.read_approval(scope, None);
+                }
+            },
+            k,
+        ));
+    } else if letter {
         let (request, approval, payload_hash) = (request.clone(), id.to_owned(), hash.to_owned());
         choices.push(card_button(
             format!("edit-letter-{id}"),
@@ -2008,10 +2040,13 @@ fn buttons(s: &State, action: &Value, id: &str, hash: &str, standing: bool, k: &
             ButtonVariant::Neutral,
             disabled,
             move |s| {
-                if s.ready
-                    && !s.busy
-                    && let Some((island, draft)) =
-                        super::super::mail::prepare_take_letter(s, &request)
+                if !s.ready || s.busy {
+                    return;
+                }
+                if !s.fixture && s.island_dock.companions.reviewing(&approval, &payload_hash) {
+                    crate::desktop::return_to_window();
+                }
+                if let Some((island, draft)) = super::super::mail::prepare_take_letter(s, &request)
                 {
                     s.dispatch(Action::TakeMailApproval {
                         id: approval.clone(),
@@ -2547,13 +2582,28 @@ fn people(value: &Value) -> String {
     }
 }
 
-fn letter(s: &State, request: &Value, pending: bool, k: &Kit) -> El {
-    let body = &request["body"];
-    let island = value(request, "path")
+fn mail_island(request: &Value) -> &str {
+    value(request, "path")
         .trim_matches('/')
         .split('/')
         .next()
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn sender_failed(s: &State, request: &Value) -> bool {
+    s.mail.boxes.get(mail_island(request)).is_some_and(|b| {
+        b.approval_reads.values().any(|(scope, cached)| {
+            scope.address.is_none()
+                && Some(scope.session) == s.backend_session
+                && scope.revision == b.revision
+                && cached.is_some()
+        })
+    })
+}
+
+fn letter(s: &State, request: &Value, pending: bool, k: &Kit) -> El {
+    let body = &request["body"];
+    let island = mail_island(request);
     let mailbox = s.mail.boxes.get(island);
     let live = mailbox.filter(|b| !b.needs_refresh && !b.relogin);
     let status = live.and_then(|b| b.status.as_ref());
@@ -2567,7 +2617,9 @@ fn letter(s: &State, request: &Value, pending: bool, k: &Kit) -> El {
         .and_then(|status| status.address.as_deref())
         .map(str::to_owned)
         .unwrap_or_else(|| {
-            tr(if read.is_some() {
+            tr(if sender_failed(s, request) {
+                "未连接"
+            } else if read.is_some() {
                 "正在读取"
             } else if status.is_some() {
                 "未登录"

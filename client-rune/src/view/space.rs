@@ -3436,7 +3436,7 @@ fn carry(line: El, item: &Value, session: Option<u32>) -> El {
                 rune::Phase::Move => {
                     if d.dx.hypot(d.dy) >= 6.0 || s.space.carried.is_some() {
                         if session == s.space.session {
-                            super::chat_drop::track_cross(s, loc.workbench, d, |_| {
+                            super::chat_drop::track_cross(s, loc.workbench, d, tx, |_| {
                                 Some(super::chat_drop::Item::File {
                                     path: path.clone(),
                                     name: if folder { shown.clone() } else { name.clone() },
@@ -3458,8 +3458,7 @@ fn carry(line: El, item: &Value, session: Option<u32>) -> El {
                         return;
                     }
                     let cancelled = d.cancelled() || session != s.space.session;
-                    let target = (!cancelled).then_some(loc.workbench).flatten();
-                    if super::chat_drop::finish(s, target, tx) || cancelled {
+                    if super::chat_drop::finish(s, loc.workbench, d, cancelled, tx) || cancelled {
                         return;
                     }
                     let Some(at) = loc.workbench else {

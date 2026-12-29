@@ -38,7 +38,7 @@ pub(super) fn dismiss(s: &mut State) {
     s.island_dock.edge_peek = None;
 }
 
-fn place(src: WindowPlacement, side: Side, (w, h): (f32, f32)) -> WindowPlacement {
+pub(super) fn place(src: WindowPlacement, side: Side, (w, h): (f32, f32)) -> WindowPlacement {
     let scale = src.scale.max(1.);
     let px = |len: f32| (f64::from(len) * scale).round() as i32;
     let ((x, y), (iw, ih)) = (

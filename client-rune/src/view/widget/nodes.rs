@@ -2445,7 +2445,7 @@ fn carry(cx: &Cx, body: El, source: CarrySource, press: Option<u64>, inert: bool
                 Phase::Move if d.dx.hypot(d.dy) >= 6.0 || s.card_carried.is_some() => {
                     let (name, quote, face, card, _) =
                         payload.get_or_init(|| build_carry(&source, s, &id));
-                    chat_drop::track_cross(s, loc.workbench, d, |_| {
+                    chat_drop::track_cross(s, loc.workbench, d, tx, |_| {
                         Some(chat_drop::Item::Card {
                             island: id.clone(),
                             name: name.clone(),
@@ -2478,7 +2478,7 @@ fn carry(cx: &Cx, body: El, source: CarrySource, press: Option<u64>, inert: bool
                     {
                         cancelled = island_dock::glance::drop_repository(s, &id, repo, at);
                     }
-                    chat_drop::finish(s, (!cancelled).then_some(loc.workbench).flatten(), tx);
+                    chat_drop::finish(s, loc.workbench, d, cancelled, tx);
                 }
                 _ => {}
             }

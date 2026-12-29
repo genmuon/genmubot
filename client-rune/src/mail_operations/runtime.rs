@@ -193,6 +193,8 @@ fn put_status(b: &mut Mailbox, status: MailStatus) {
     if b.status.as_ref().and_then(|s| s.address.as_ref()) != status.address.as_ref() {
         b.approval_reads.clear();
     }
+    b.approval_reads
+        .retain(|_, (scope, _)| scope.address.is_some());
     b.needs_refresh = false;
     b.name = TextEdit::new(&status.name);
     b.signature = TextEdit::new(&status.signature);
@@ -734,8 +736,20 @@ fn complete(state: &mut MailState, reply: Reply) {
             }
             apply(state, reply.scope.as_ref(), kind, outcome);
         }
-        // The card asked, not the mailbox on screen: nothing there changes.
-        Err(_) if matches!(kind, Kind::Approval) => {}
+        // A failed status read belongs to the requesting card. End its
+        // loading state without disturbing the mailbox the user is reading.
+        Err(_) if matches!(kind, Kind::Approval) => {
+            if let Some(scope) = reply.scope.as_ref().filter(|q| q.address.is_none())
+                && state.session == Some(scope.session)
+                && let Some(b) = state.boxes.get_mut(&scope.island)
+                && b.revision == scope.revision
+                && let Ok(path) = scope.approval_path(None)
+                && let Some((asked, cached)) = b.approval_reads.get_mut(&path)
+                && *asked == *scope
+            {
+                *cached = Some(serde_json::Value::Null);
+            }
+        }
         Err(error) => {
             let apply_error = |state: &mut MailState| {
                 if matches!(reply.kind, Kind::Transfer) {

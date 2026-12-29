@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+pub(crate) mod companions;
 mod snap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,9 +228,11 @@ impl DockState {
 
     #[cfg(any(target_os = "linux", feature = "fixtures"))]
     pub(crate) fn has_live_window(&self) -> bool {
-        self.windows
-            .values()
-            .any(|w| w.handle.as_ref().is_some_and(|h| !h.is_closed()))
+        self.companions.live()
+            || self
+                .windows
+                .values()
+                .any(|w| w.handle.as_ref().is_some_and(|h| !h.is_closed()))
     }
 
     pub(crate) fn has_mail_window(&self, islands: &[Value]) -> bool {
@@ -394,7 +397,8 @@ fn refresh_islands(s: &mut State, tx: &mut Tx) -> bool {
 }
 
 pub(crate) fn poll_windows(s: &mut State, tx: &mut Tx) -> bool {
-    let peek_changed = super::edge_peek::poll(s, tx) | super::forget_seen(s);
+    let peek_changed =
+        super::edge_peek::poll(s, tx) | super::forget_seen(s) | companions::poll(s, tx);
     if let Some(at) = s.island_dock.placement_due {
         if let Some(left) = at.checked_duration_since(Instant::now()) {
             tx.wake_after(left);
@@ -1353,6 +1357,9 @@ mod tests {
     use super::*;
     use rune::{App, AppSpec, Env};
     use serde_json::json;
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    mod desktop_bots;
 
     fn state() -> State {
         let mut s = State {

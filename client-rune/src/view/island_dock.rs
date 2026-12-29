@@ -17,6 +17,7 @@ mod layout;
 mod prompts;
 mod resize;
 mod windows;
+pub(crate) use windows::companions;
 pub(crate) use windows::poll_windows;
 pub(super) use windows::show_related;
 pub use windows::workbench_point;
@@ -121,6 +122,7 @@ pub(crate) struct DockState {
     gave_way: Option<(Vec<String>, std::time::Instant)>,
     pub(crate) fresh: HashSet<String>,
     pub(crate) windows: BTreeMap<String, windows::WidgetWindow>,
+    pub(crate) companions: companions::Desktop,
     restore_pending: bool,
     expand_pending: Option<String>,
     placement_due: Option<std::time::Instant>,
@@ -252,7 +254,10 @@ impl DockState {
     }
 
     pub(crate) fn has_pending_window_work(&self) -> bool {
-        self.edge_peek.is_some() || self.placement_due.is_some() || self.expand_pending.is_some()
+        self.edge_peek.is_some()
+            || self.placement_due.is_some()
+            || self.expand_pending.is_some()
+            || self.companions.pending()
     }
 }
 
@@ -1343,6 +1348,7 @@ pub(crate) fn reset(s: &mut State) {
         s.island_dock.usage_wheel = 0.;
     }
     s.island_dock.close_windows();
+    s.island_dock.companions = Default::default();
     let d = &mut s.island_dock;
     (d.pulling, d.carry, d.flyout, d.collapsed) = (None, None, None, false);
     d.feedback.clear();

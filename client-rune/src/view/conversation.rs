@@ -24,7 +24,9 @@ pub(super) mod find;
 mod thread_menus;
 
 pub(crate) use composer::{can_start_thread, close_queue_editor, goes_on_typing, typing};
-pub(super) use composer::{close_over_chat, type_next};
+pub(super) use composer::{
+    chat_text_input, close_over_chat, composer_send_enabled, submits_on_enter, type_next,
+};
 pub(super) use composer::{cycle_thread, send_menu, start_new_thread_shortcut, switch_visible_bot};
 pub(super) use dev_context::{
     ContextCategoryKey, ContextTone, DevContextMeter, context_eligible, context_meter,

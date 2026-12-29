@@ -674,7 +674,7 @@ const TRAY_PAD: f32 = 8.0;
 const WAITING_TRAY_GROUP: &str = "waiting-approvals-tray";
 const ROOMS_WAITING_TRAY_GROUP: &str = "rooms-waiting-approvals-tray";
 
-fn waiting_home(action: &Value) -> &str {
+pub(super) fn waiting_home(action: &Value) -> &str {
     action
         .str_nonempty("home")
         .or_else(|| action["bot_id"].as_str())
@@ -710,7 +710,7 @@ pub(super) fn guard_decisions(s: &State, cx: &mut Cx<State>, window: El) -> El {
     window
 }
 
-fn action_pending(action: &Value) -> bool {
+pub(super) fn action_pending(action: &Value) -> bool {
     needs_decision(action)
         && action["id"].as_str().is_some_and(|id| !id.is_empty())
         && !waiting_home(action).is_empty()
@@ -1172,7 +1172,14 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
                     .scroll(ScrollSpec {
                         stick_bottom: false,
                     })
-                    .children(pinned_grid(s, k, width, &pinned, crate::theme::radius::MD))
+                    .children(pinned_grid(
+                        s,
+                        k,
+                        width,
+                        &pinned,
+                        !narrow,
+                        crate::theme::radius::MD,
+                    ))
                     .child(list),
             ));
     let header_switcher = (narrow && !cfg!(any(target_os = "macos", windows)))
@@ -1514,7 +1521,7 @@ fn contact_row(
             if !folded {
                 card = card
                     .children(
-                        pinned_grid(s, k, width - 4.0, pinned, crate::theme::radius::SM)
+                        pinned_grid(s, k, width - 4.0, pinned, !narrow, crate::theme::radius::SM)
                             .map(|grid| grid.key("team-pinned-bots")),
                     )
                     .children((rows.len() > 1).then(|| {
@@ -2022,7 +2029,14 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
     col().w_full().pb(4.0).child(card)
 }
 
-fn pinned_grid(s: &State, k: &Kit, width: f32, pinned: &[usize], corner: f32) -> Option<El> {
+fn pinned_grid(
+    s: &State,
+    k: &Kit,
+    width: f32,
+    pinned: &[usize],
+    draggable: bool,
+    corner: f32,
+) -> Option<El> {
     (!pinned.is_empty()).then(|| {
         let mut grid = row()
             .key("pinned-bots")
@@ -2090,6 +2104,14 @@ fn pinned_grid(s: &State, k: &Kit, width: f32, pinned: &[usize], corner: f32) ->
                 )
                 .on_press(move |s: &mut State, tx: &mut rune::Tx| press_row(s, tx, &id))
                 .on_secondary_press(move |s: &mut State, p, _| row_menu(s, &menu_id, p));
+            let tile = if draggable
+                && cfg!(any(target_os = "macos", target_os = "windows"))
+                && island_dock::companions::eligible(bot)
+            {
+                carry(tile, bot)
+            } else {
+                tile
+            };
             // A chosen tile stands on `theme::chosen` like a chosen list row, which also marks
             // it in solid mode, where the accent ink is the text ink.
             grid = grid.child(if chosen {
@@ -2376,6 +2398,7 @@ fn carry(line: El, bot: &Value) -> El {
     let id = bot["id"].as_str().unwrap_or("").to_owned();
     let name = bot["name"].as_str().unwrap_or("Bot").to_owned();
     let now = bot.str_nonempty("group_id").unwrap_or("none").to_owned();
+    let groupable = !bot["team"].is_object();
     line.on_drag(
         move |s: &mut State, d: &mut rune::Drag, tx: &mut rune::Tx| match d.phase {
             rune::Phase::Down => {}
@@ -2394,6 +2417,9 @@ fn carry(line: El, bot: &Value) -> El {
                 let Some((at, ..)) = carried.filter(|_| !d.cancelled()) else {
                     return;
                 };
+                if island_dock::companions::detach(s, &id, d, tx) || !groupable {
+                    return;
+                }
                 let Some(group) = landing(s, at).filter(|g| *g != now) else {
                     return;
                 };
@@ -2616,7 +2642,11 @@ fn bot_row(s: &State, bot: &Value, k: &Kit, draggable: bool, corner: f32) -> El 
         line
     };
     // A phone's finger scrolls the list; it moves a Bot from the Bot's menu.
-    if draggable && !bot["team"].is_object() {
+    if draggable
+        && (!bot["team"].is_object()
+            || (cfg!(any(target_os = "macos", target_os = "windows"))
+                && island_dock::companions::eligible(bot)))
+    {
         carry(line, bot)
     } else {
         line

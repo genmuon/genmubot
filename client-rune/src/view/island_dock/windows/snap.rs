@@ -11,7 +11,11 @@ pub(super) fn display_at(displays: &[rune::Display], (x, y): (f32, f32)) -> Opti
     })
 }
 
-fn outer_sides(displays: &[rune::Display], d: &rune::Display, (px, py): (f32, f32)) -> [bool; 4] {
+pub(super) fn outer_sides(
+    displays: &[rune::Display],
+    d: &rune::Display,
+    (px, py): (f32, f32),
+) -> [bool; 4] {
     let b @ [l, t, w, h] = d.native_bounds();
     let exposed = |probe| {
         !displays
@@ -26,16 +30,16 @@ fn outer_sides(displays: &[rune::Display], d: &rune::Display, (px, py): (f32, f3
     ]
 }
 
-fn work(d: &rune::Display) -> [f32; 4] {
+pub(super) fn work(d: &rune::Display) -> [f32; 4] {
     let (pos, sz) = d.work_area();
     desktop_rect(pos, sz, d.scale)
 }
 
-fn rect(f: Frame) -> [f32; 4] {
+pub(super) fn rect(f: Frame) -> [f32; 4] {
     desktop_rect(f.position, f.size, f.scale)
 }
 
-fn center_of(f: Frame) -> (f32, f32) {
+pub(super) fn center_of(f: Frame) -> (f32, f32) {
     let [x, y, w, h] = rect(f);
     (x + w * 0.5, y + h * 0.5)
 }
@@ -45,7 +49,7 @@ fn closest(area: [f32; 4], point: (f32, f32), scale: f64, previous: Option<Side>
     closest_outer(area, point, scale, previous, [true; 4])
 }
 
-fn closest_outer(
+pub(super) fn closest_outer(
     [x, y, w, h]: [f32; 4],
     (px, py): (f32, f32),
     scale: f64,
@@ -71,7 +75,7 @@ fn closest_outer(
     .map(|(side, _, _)| side)
 }
 
-fn occupied(s: &State, except: &str) -> Vec<[f32; 4]> {
+pub(super) fn occupied(s: &State, except: &str) -> Vec<[f32; 4]> {
     let mut slots = Vec::new();
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     slots.extend(crate::desktop::edge::occupied());
@@ -86,15 +90,29 @@ fn occupied(s: &State, except: &str) -> Vec<[f32; 4]> {
 }
 
 fn slot(
-    [x, y, w, h]: [f32; 4],
+    area: [f32; 4],
     scale: f64,
     side: Side,
     point: (f32, f32),
     occupied: &[[f32; 4]],
 ) -> Option<Frame> {
-    let size = (f64::from(ISLAND) * scale).round() as u32;
+    slot_for(area, scale, side, point, occupied, ISLAND)
+}
+
+pub(super) fn slot_for(
+    [x, y, w, h]: [f32; 4],
+    scale: f64,
+    side: Side,
+    point: (f32, f32),
+    occupied: &[[f32; 4]],
+    diameter: f32,
+) -> Option<Frame> {
+    let size = (f64::from(diameter) * scale).round() as u32;
     let (u, s) = (unit(scale), scale as f32);
     let (icon, gap) = (size as f32 * u / s, GAP * u);
+    // Round spacing between neighbours once. The monitor inset is rounded
+    // with its origin, which can land on a half pixel at 125% scaling.
+    let spacing = (GAP * s).round() * u / s;
     let vert = matches!(side, Side::Left | Side::Right);
     let (a, b, len, depth, center) = if vert {
         (y, x, h, w, point.1)
@@ -116,7 +134,7 @@ fn slot(
         .filter_map(|&[l, t, ow, oh]| {
             let (st, ot, ln, sp) = if vert { (t, l, oh, ow) } else { (l, t, ow, oh) };
             (ot < across + icon + gap && ot + sp + gap > across)
-                .then_some((st - icon - gap, st + ln + gap))
+                .then_some((st - icon - spacing, st + ln + spacing))
         })
         .collect();
     let along = std::iter::once(desired)
@@ -166,7 +184,9 @@ pub(super) fn park_on(
     ) else {
         return false;
     };
-    let Some(frame) = slot(area, d.scale, side, point, &occupied(s, id)) else {
+    let mut taken = occupied(s, id);
+    taken.extend(s.island_dock.companions.occupied(""));
+    let Some(frame) = slot(area, d.scale, side, point, &taken) else {
         return false;
     };
     let Some(entry) = s.island_dock.windows.get_mut(id) else {
@@ -226,6 +246,7 @@ fn repack_parked(
     if restoring {
         slots.extend(crate::desktop::edge::occupied());
     }
+    slots.extend(s.island_dock.companions.occupied(""));
     for id in ids {
         let ok = !restoring || allowed(s, &id);
         let (side, frame, host) = {
