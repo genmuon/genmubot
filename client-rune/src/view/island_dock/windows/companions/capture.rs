@@ -61,6 +61,39 @@ impl Screen {
         ])
     }
 
+    fn target(
+        self,
+        windows: &[Rect],
+        start: (f32, f32),
+        end: (f32, f32),
+        data: &mut f32,
+        source: Option<Rect>,
+    ) -> Option<Rect> {
+        // Keep the gesture's intent even when a drag shrinks or a second press is held.
+        if (end.0 - start.0).abs().max((end.1 - start.1).abs()) >= MIN {
+            *data = 1.;
+        }
+        if *data > 0. {
+            return self.rect(start, end);
+        }
+        if source.is_some_and(|r| {
+            gesture::contains_open(
+                r,
+                [
+                    self.bounds[0] + start.0 * self.unit,
+                    self.bounds[1] + start.1 * self.unit,
+                ],
+            )
+        }) {
+            *data = -1.;
+        }
+        if *data < 0. {
+            return None;
+        }
+        let initial = self.hover(windows, start.0, start.1)?;
+        self.hover(windows, end.0, end.1).filter(|r| *r == initial)
+    }
+
     fn marker(self, x: f32, y: f32) -> [f32; 2] {
         let axis = |p: f32, span: f32| {
             let end = (span / self.unit - 36.).max(0.);
@@ -120,17 +153,20 @@ pub(in super::super) fn begin(s: &mut State, id: &str, tx: &mut Tx, displays: &[
     // conversation or disturb the current draft before a selection succeeds.
     let origin = s.attachment_scope();
     let desk = &mut s.island_dock.companions;
+    let source = desk
+        .panel
+        .as_ref()
+        .filter(|p| Some(p.window.0.key()) == tx.window_key())
+        .map(|p| &p.window)
+        .or_else(|| desk.faces.get(id).map(|f| &f.window))
+        .and_then(|w| w.0.placement())
+        .map(|p| desktop_rect(p.content_position, p.content_size, p.scale));
     if let Some(p) = &desk.panel {
         p.window.0.hide_now();
         if !p.composing() {
             desk.panel = None;
         }
     }
-    let source = desk
-        .faces
-        .get(id)
-        .and_then(|f| f.window.0.placement())
-        .map(|p| desktop_rect(p.content_position, p.content_size, p.scale));
     for face in desk.faces.values_mut() {
         face.hovered = false;
         face.animation.pointer(None, false);
@@ -305,33 +341,23 @@ fn select(s: &mut State, d: &mut rune::Drag, tx: &mut Tx) {
     let Some(pick) = &mut s.island_dock.companions.capture else {
         return;
     };
-    let click = d.dx.abs().max(d.dy.abs()) < MIN;
-    let area = if click {
-        screen.hover(&pick.candidates, d.x, d.y)
-    } else {
-        screen.rect((d.start_x, d.start_y), (d.x, d.y))
-    };
+    let source = (pick.started.elapsed() < Duration::from_millis(320))
+        .then_some(pick.source.unwrap_or(screen.bounds));
+    let area = screen.target(
+        &pick.candidates,
+        (d.start_x, d.start_y),
+        (d.x, d.y),
+        &mut d.data,
+        source,
+    );
     if d.phase != Phase::Up {
         pick.point(index, screen.marker(d.x, d.y), area, tx);
         return;
     }
-    let Some(area) = area else { return };
-    // A second click on a disappearing face must not grab the window
-    // underneath. A deliberate drag remains available immediately.
-    if click
-        && pick.started.elapsed() < Duration::from_millis(320)
-        && pick.source.is_some_and(|r| {
-            gesture::contains_open(
-                r,
-                [
-                    screen.bounds[0] + d.x * screen.unit,
-                    screen.bounds[1] + d.y * screen.unit,
-                ],
-            )
-        })
-    {
+    let Some(area) = area else {
+        pick.point(index, screen.marker(d.x, d.y), None, tx);
         return;
-    }
+    };
     let target = screen.native(area);
     // Rune's synchronous hide waits for the desktop compositor, avoiding both
     // a captured overlay and an arbitrary, racy delay before reading pixels.
@@ -446,6 +472,55 @@ mod tests {
         let lower = screen.hover(&windows, 10., 20.).unwrap();
         assert_eq!(screen.native(lower), [-1920, 30, 1920, 1050]);
         assert_eq!(screen.hover(&windows, 1536., 90.), None);
+    }
+
+    #[test]
+    fn a_collapsed_drag_or_cross_window_click_never_captures_a_window() {
+        let screen = Screen {
+            bounds: [0., 0., 900., 600.],
+            unit: 1.,
+        };
+        let windows = [[0., 0., 400., 600.], [400., 0., 500., 600.]];
+        let start = (120., 120.);
+        let mut data = 0.;
+        assert_eq!(
+            screen.target(&windows, start, (500., 450.), &mut data, None),
+            Some([120., 120., 380., 330.])
+        );
+        assert_eq!(
+            screen.target(&windows, start, (122., 121.), &mut data, None),
+            None
+        );
+        let mut next = 0.;
+        assert_eq!(
+            screen.target(&windows, (399., 50.), (401., 50.), &mut next, None),
+            None
+        );
+        assert_eq!(
+            screen.target(&windows, start, (122., 121.), &mut next, None),
+            Some(windows[0])
+        );
+    }
+
+    #[test]
+    fn a_second_press_on_the_hidden_editor_only_allows_a_deliberate_drag() {
+        let screen = Screen {
+            bounds: [-900., 0., 900., 600.],
+            unit: 1.5,
+        };
+        let windows = [screen.bounds];
+        let editor = [-750., 150., 300., 150.];
+        let start = (120., 120.);
+        let mut data = 0.;
+        assert_eq!(
+            screen.target(&windows, start, start, &mut data, Some(editor)),
+            None
+        );
+        assert_eq!(screen.target(&windows, start, start, &mut data, None), None);
+        assert_eq!(
+            screen.target(&windows, start, (180., 170.), &mut data, Some(editor)),
+            Some([120., 120., 60., 50.])
+        );
     }
 
     #[test]
