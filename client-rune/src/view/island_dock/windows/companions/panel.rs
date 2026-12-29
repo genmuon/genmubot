@@ -11,8 +11,9 @@ use std::path::PathBuf;
 
 pub(super) struct Open {
     pub(super) window: Window,
-    id: String,
+    pub(super) id: String,
     page: Page,
+    bubble: Bubble,
     pub(super) pending: Vec<Input>,
     pub(super) error: Option<String>,
     voice_on_mount: bool,
@@ -111,23 +112,115 @@ pub(super) fn full(s: &mut State, id: &str) {
     crate::desktop::return_to_window();
 }
 
-fn anchor(p: WindowPlacement, size: (f32, f32)) -> WindowPlacement {
-    // Use whichever side has room. Clamping along the other axis keeps every
-    // control accessible beside the menu bar, dock and taskbar.
-    let ((x, y), (w, h)) = p.work_area.or(p.display).unwrap_or_default();
-    let (l, t) = p.content_position;
-    let (cw, ch) = p.content_size;
-    let pw = px_i32(size.0, p.scale);
-    let side = if l - x >= pw + 8 {
-        Side::Right
-    } else if x + w as i32 - l - cw as i32 >= pw + 8 {
-        Side::Left
-    } else if t - y >= y + h as i32 - t - ch as i32 {
-        Side::Bottom
+const TAIL: f32 = 13.;
+const MIN_HEIGHT: f32 = 134.;
+const MAX_HEIGHT: f32 = 364.;
+
+struct Bubble {
+    above: bool,
+    tip: f32,
+    left: bool,
+    max_height: f32,
+}
+
+// Measure in the avatar's display coordinates. Reserve space for the tail
+// first, then grow away from the face without crossing a menu bar or taskbar.
+fn anchor(p: WindowPlacement, size: (f32, f32)) -> (WindowPlacement, Bubble) {
+    let scale = p.scale.max(1.);
+    let px = |n| px_i32(n, scale);
+    let (cx, cy) = (
+        p.content_position.0 + p.content_size.0 as i32 / 2,
+        p.content_position.1 + p.content_size.1 as i32 / 2,
+    );
+    let bounds = p.work_area.or(p.display);
+    let gap = px(20.);
+    let (left, above, width, max_height) = if let Some(((x, y), (w, h))) = bounds {
+        let up = cy - y - gap;
+        let down = h as i32 - (cy - y) - gap;
+        let above = up >= px(size.1.max(252.) + TAIL) || up >= down;
+        let room = (if above { up } else { down }) as f64 / scale;
+        (
+            cx - x < w as i32 / 2,
+            above,
+            px(size.0).min(w as i32),
+            (room as f32)
+                .floor()
+                .clamp(MIN_HEIGHT + TAIL, MAX_HEIGHT + TAIL),
+        )
     } else {
-        Side::Top
+        (false, true, px(size.0), MAX_HEIGHT + TAIL)
     };
-    edge_peek::place(p, side, size)
+    let height = px((size.1 + TAIL).min(max_height));
+    let pos = (
+        if left {
+            cx + px(22.)
+        } else {
+            cx - px(22.) - width
+        },
+        if above { cy - gap - height } else { cy + gap },
+    );
+    let content_size = (width as u32, height as u32);
+    let position = bounds.map_or(pos, |(o, a)| fit(pos, content_size, o, a));
+    let at = WindowPlacement {
+        position,
+        content_position: position,
+        content_size,
+        scale,
+        display: p.display,
+        work_area: p.work_area,
+        ..Default::default()
+    };
+    let tip = ((cx - position.0) as f64 / scale) as f32;
+    let width = at.logical_content_size().0;
+    let tip = if left {
+        tip.clamp(6., (width - 46.).max(6.))
+    } else {
+        tip.clamp(46., (width - 6.).max(46.))
+    };
+    (
+        at,
+        Bubble {
+            above,
+            tip,
+            left,
+            max_height,
+        },
+    )
+}
+
+impl Bubble {
+    fn wrap(&self, card: El, color: rune::Color) -> El {
+        let point = |x: f32, y: f32| {
+            [
+                if self.left { x } else { 38. - x },
+                if self.above { y } else { TAIL - y },
+            ]
+        };
+        let path = rune::Path::new()
+            .move_to(point(12., 0.))
+            .cubic_to(point(11., 5.), point(7., 10.), point(1., 11.))
+            .cubic_to(point(0., 11.), point(0., TAIL), point(2., TAIL))
+            .cubic_to(point(16., TAIL), point(24., 8.), point(32., 0.))
+            .close();
+        let tail = el()
+            .w_full()
+            .h(TAIL)
+            .min_h(TAIL)
+            .inert()
+            .a11y_hidden()
+            .child(
+                rune::canvas(rune::Shape::new().fill_path(&path, color))
+                    .size(38., TAIL)
+                    .absolute(if self.left { self.tip } else { self.tip - 38. }, 0.),
+            );
+        let card = card.w_full().min_h(0.).grow(1.);
+        let bubble = col().w_full().h_full();
+        if self.above {
+            bubble.child(card).child(tail)
+        } else {
+            bubble.child(tail).child(card)
+        }
+    }
 }
 
 fn open(s: &mut State, id: &str, page: Page, tx: &mut Tx) {
@@ -143,7 +236,7 @@ fn open(s: &mut State, id: &str, page: Page, tx: &mut Tx) {
         return;
     };
     let size = match page {
-        Page::Ask(_) => (356., 134.),
+        Page::Ask(_) => (356., MIN_HEIGHT),
         Page::Review { .. } => (382., 236.),
         Page::Menu => (222., if can_switch(s) { 228. } else { 195. }),
         Page::Switch => (
@@ -151,19 +244,15 @@ fn open(s: &mut State, id: &str, page: Page, tx: &mut Tx) {
             64. + 38. * (s.bots.iter().filter(|b| eligible(b)).count().clamp(1, 6) as f32),
         ),
     };
-    let at = anchor(p, size);
+    let (at, bubble) = anchor(p, size);
     let size = at.logical_content_size();
     let spec = rune::SharedWindowSpec::new(key(), tr("桌面 Bot"), size, view)
         .window_placement(at)
         .options(
             options(size)
-                .min_size((size.0, 122.))
-                .max_size((size.0, 364.))
-                .macos(|m| {
-                    m.shadow(true)
-                        .corner_radius(theme::glass_radius(s))
-                        .corner_curve_circular()
-                }),
+                .min_size((size.0, MIN_HEIGHT + TAIL))
+                .max_size((size.0, bubble.max_height))
+                .macos(|m| m.shadow(true)),
         )
         .on_focus(|s: &mut State, focus, tx| {
             if !focus && current(s, tx).is_some_and(|p| !matches!(p.page, Page::Ask(_))) {
@@ -183,6 +272,7 @@ fn open(s: &mut State, id: &str, page: Page, tx: &mut Tx) {
         window: Window(tx.open_shared_window(spec)),
         id: id.to_owned(),
         page,
+        bubble,
         pending: vec![],
         error: None,
         voice_on_mount: false,
@@ -354,7 +444,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let Some(b) = bot(s, &p.id) else { return el() };
     let k = &theme::with_system_unscaled(s, cx.system_dark());
     let card = content(s, b, &p.page, k);
-    sidebar::guard_decisions(s, cx, card)
+    sidebar::guard_decisions(s, cx, p.bubble.wrap(card, theme::sheet(s, k)))
 }
 
 fn content(s: &State, b: &Value, page: &Page, k: &Kit) -> El {
@@ -415,7 +505,15 @@ fn content(s: &State, b: &Value, page: &Page, k: &Kit) -> El {
         .gap(6.)
         .child(head)
         .child(body);
-    theme::compact_surface(card, s, k, theme::glass_radius(s))
+    let radius = theme::glass_radius(s);
+    let card = theme::compact_surface(card, s, k, radius).radius(radius);
+    // The raised glass material casts a second rectangular rim across the
+    // tail. Let the transparent window shadow the whole silhouette instead.
+    if theme::native_glass(s) {
+        card.system_material(rune::SystemMaterial::Popover)
+    } else {
+        card
+    }
 }
 
 fn scroll() -> El {
@@ -607,8 +705,13 @@ fn fit_content(body: El, chrome: f32) -> El {
             return;
         };
         let (w, h) = frame.logical_content_size();
-        let height = (height + chrome).ceil().clamp(134., 364.);
+        let height = (height + chrome + TAIL)
+            .ceil()
+            .clamp(MIN_HEIGHT + TAIL, p.bubble.max_height);
         if (height - h).abs() > 1.0 {
+            if p.bubble.above {
+                tx.set_resize_anchor(rune::ResizeAnchor::BottomLeft);
+            }
             tx.resize_window_instant((w, height));
         }
         tx.live_only();
@@ -743,4 +846,55 @@ fn editor(s: &State, scope: &AttachmentScope, name: &str, k: &Kit) -> El {
         .child(scroll().child(fit_content(top.child(rune::auto_grow(input, 1, 5)), 104.)))
         .child(controls);
     face::drops(form, &scope.bot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speech_tails_point_to_the_face_and_leave_room_to_grow() {
+        for scale in [1., 1.25, 2.] {
+            let px = |n| px_i32(n, scale);
+            let (x, y) = (px(-1380.), px(-450.));
+            let (w, h) = (px(1360.), px(740.));
+            for (dx, dy) in [
+                (0., 0.),
+                (1280., 0.),
+                (0., 660.),
+                (1280., 660.),
+                (460., 260.),
+            ] {
+                let p = WindowPlacement {
+                    content_position: (x + px(dx), y + px(dy)),
+                    content_size: (px(SIZE) as u32, px(SIZE) as u32),
+                    scale,
+                    work_area: Some(((x, y), (w as u32, h as u32))),
+                    ..Default::default()
+                };
+                let (at, bubble) = anchor(p, (356., MIN_HEIGHT));
+                let (left, top) = at.position;
+                let (width, height) = at.content_size;
+                assert_eq!(bubble.above, dy > 0.);
+                assert!(left >= x && left + width as i32 <= x + w);
+                let tip_y = if bubble.above {
+                    top + height as i32
+                } else {
+                    top
+                };
+                let (cx, cy) = (
+                    p.content_position.0 + px(SIZE / 2.),
+                    p.content_position.1 + px(SIZE / 2.),
+                );
+                assert!(((left + px(bubble.tip) - cx).abs() - px(28.)).abs() <= 1);
+                assert_eq!(tip_y, cy + if bubble.above { -px(20.) } else { px(20.) });
+                let grown = px(bubble.max_height);
+                if bubble.above {
+                    assert!(tip_y - grown >= y);
+                } else {
+                    assert!(tip_y + grown <= y + h);
+                }
+            }
+        }
+    }
 }

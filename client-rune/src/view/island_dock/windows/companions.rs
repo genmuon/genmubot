@@ -32,6 +32,7 @@ struct Place {
 pub(crate) struct Desktop {
     pub(crate) settings: Settings,
     faces: BTreeMap<String, Face>,
+    drag: Option<DragFace>,
     panel: Option<panel::Open>,
     capture: Option<capture::Selection>,
     pub(in crate::view) over: Option<String>,
@@ -47,6 +48,12 @@ impl Drop for Window {
             self.0.close();
         }
     }
+}
+
+struct DragFace {
+    window: Window,
+    id: String,
+    shown: bool,
 }
 
 struct Face {
@@ -105,6 +112,7 @@ impl Desktop {
 
     fn clear(&mut self) {
         self.faces.clear();
+        self.drag = None;
         self.panel = None;
         self.capture = None;
         self.over = None;
@@ -293,6 +301,15 @@ fn place(s: &mut State, id: &str, at: Option<(f32, f32)>, displays: &[rune::Disp
     let desk = &mut s.island_dock.companions;
     if let Some(w) = desk.faces.get(id) {
         let [x, y, ..] = snap::rect(place.frame);
+        if desk.panel.as_ref().is_some_and(|p| p.id == id)
+            && desk
+                .settings
+                .places
+                .get(id)
+                .is_none_or(|v| v.frame.position != place.frame.position)
+        {
+            desk.panel = None;
+        }
         move_window(&w.window.0, x, y);
     }
     desk.settings.places.insert(id.to_owned(), place);
@@ -303,7 +320,70 @@ pub(in crate::view) fn drop_item(s: &mut State, id: &str, item: chat_drop::Item,
     panel::receive(s, id, tx, panel::Input::Source(item));
 }
 
+// The preview is not a selected Bot. It must not change visibility, parking
+// slots or the active chat until a drop on the desktop is accepted.
+pub(in crate::view) fn follow(s: &mut State, id: &str, drag: &rune::Drag, tx: &mut Tx) -> bool {
+    let Some(screen) = drag
+        .screen_point()
+        .filter(|_| supports(s) && !drag.cancelled() && bot(s, id).is_some())
+    else {
+        cancel_drag(s);
+        return false;
+    };
+    let scale = tx.scale();
+    let point = desktop_point(screen, scale);
+    let grab = [SIZE / 2.; 2];
+    let desk = &mut s.island_dock.companions;
+    if let Some(d) = &desk.drag
+        && d.id == id
+        && !d.window.0.is_closed()
+    {
+        follow_pointer(&d.window.0, point, grab, scale);
+        return d.shown;
+    }
+    let scale = f64::from(scale);
+    let size = px_u32(SIZE, scale);
+    let position = grabbed_origin(point, grab, scale);
+    let frame = WindowPlacement {
+        position,
+        content_position: position,
+        content_size: (size, size),
+        scale,
+        ..Default::default()
+    };
+    desk.drag = Some(DragFace {
+        window: open_face(frame, true, tx),
+        id: id.to_owned(),
+        shown: false,
+    });
+    false
+}
+
+pub(in crate::view) fn cancel_drag(s: &mut State) {
+    s.island_dock.companions.drag = None;
+}
+
+pub(in crate::view) fn dragging(s: &State) -> bool {
+    s.island_dock.companions.drag.is_some()
+}
+
+pub(in crate::view) fn carried(s: &State, k: &Kit) -> Option<El> {
+    let d = s.island_dock.companions.drag.as_ref()?;
+    let ([x, y], id, _) = s.bot_carried.as_ref()?;
+    if d.shown || d.id != *id {
+        return None;
+    }
+    let scale = 1. / theme::zoom(s);
+    Some(
+        face::preview(s, bot(s, id)?, k.dark)
+            .absolute(x - SIZE / 2., y - SIZE / 2.)
+            .scale(scale)
+            .raise(),
+    )
+}
+
 pub(in crate::view) fn detach(s: &mut State, id: &str, drag: &rune::Drag, tx: &mut Tx) -> bool {
+    let preview = s.island_dock.companions.drag.take();
     if !supports(s) || drag.cancelled() || bot(s, id).is_none() {
         return false;
     }
@@ -339,6 +419,16 @@ pub(in crate::view) fn detach(s: &mut State, id: &str, drag: &rune::Drag, tx: &m
         ids.push(id.to_owned());
     }
     choose(s, ids);
+    if let Some(d) = preview
+        && d.id == id
+        && !s.island_dock.companions.faces.contains_key(id)
+        && !d.window.0.is_closed()
+        && d.window.0.set_click_through(false).is_ok()
+    {
+        let [x, y, ..] = snap::rect(s.island_dock.companions.settings.places[id].frame);
+        move_window(&d.window.0, x, y);
+        attach(s, id, d.window);
+    }
     tx.instant();
     true
 }
@@ -368,10 +458,12 @@ fn spawn(s: &mut State, id: &str, tx: &mut Tx) {
     else {
         return;
     };
-    let Some(b) = bot(s, id) else { return };
-    let last = face::status(s, b);
+    attach(s, id, open_face(frame, false, tx));
+}
+
+fn open_face(frame: WindowPlacement, preview: bool, tx: &mut Tx) -> Window {
     let spec = rune::SharedWindowSpec::new(key(), tr("桌面 Bot"), SIDE, face::view)
-        .options(options(SIDE))
+        .options(options(SIDE).click_through(preview))
         .window_placement(frame)
         .open_inactive()
         .poll(face::tick)
@@ -387,7 +479,12 @@ fn spawn(s: &mut State, id: &str, tx: &mut Tx) {
             }
             rune::CloseResponse::Close
         });
-    let window = Window(tx.open_shared_window(spec));
+    Window(tx.open_shared_window(spec))
+}
+
+fn attach(s: &mut State, id: &str, window: Window) {
+    let Some(b) = bot(s, id) else { return };
+    let last = face::status(s, b);
     s.island_dock.companions.faces.insert(
         id.to_owned(),
         Face {
@@ -419,6 +516,14 @@ pub(super) fn poll_on(
     if desk.session != session {
         desk.clear();
         desk.session = session;
+    }
+    if let Some(d) = &s.island_dock.companions.drag
+        && (!supports(s)
+            || d.window.0.is_closed()
+            || !s.bot_carried.as_ref().is_some_and(|(_, id, _)| *id == d.id)
+            || bot(s, &d.id).is_none())
+    {
+        cancel_drag(s);
     }
     if !supports(s) || !s.island_dock.companions.enabled() {
         let live = !s.island_dock.companions.faces.is_empty();

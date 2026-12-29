@@ -83,6 +83,54 @@ fn defaults_to_main_and_keeps_the_choice_after_hiding() {
 }
 
 #[test]
+fn a_carried_bot_follows_before_release_and_disposes_only_the_preview() {
+    let mut rt = setup();
+    rt.set_window_pixels(Some((680, 120)));
+    rt.state.bots.push(json!({"id":"guest","name":"Guest"}));
+    rt.frame(0.);
+    rt.settle_all();
+    let saved = |rt: &Runtime<State>| {
+        serde_json::to_value(&rt.state.island_dock.companions.settings).unwrap()
+    };
+    let before = saved(&rt);
+    let original = first(&rt);
+    for cancel in [true, false] {
+        let (x, y) = rt.find("bot-guest").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_move(x - 2., y);
+        rt.frame(0.);
+        assert_eq!(rt.shared_window_keys(), [original.as_str()]);
+        rt.pointer_move(x - 15., y);
+        rt.frame(0.);
+        let preview = popup(&rt, &original);
+        for at in [-8., 7., -144.] {
+            rt.pointer_move(at, y);
+            rt.frame(0.);
+            assert_eq!(rt.shared_window_keys().len(), 2);
+            assert_eq!(popup(&rt, &original), preview);
+            assert_eq!(saved(&rt), before);
+        }
+        rt.with_window(&preview, |w| {
+            w.frame(0.);
+            assert!(w.find("desktop-drag").is_some());
+            assert!(w.find("desktop-face").is_none());
+        })
+        .unwrap();
+        if cancel {
+            rt.cancel_pointer();
+        } else {
+            rt.pointer_move(x, y);
+            rt.pointer_up(x, y);
+        }
+        rt.frame(0.);
+        assert!(rt.state.bot_carried.is_none());
+        assert_eq!(rt.shared_window_keys(), [original.as_str()]);
+        assert_eq!(saved(&rt), before);
+        assert_eq!(rt.state.selected.as_deref(), Some("home"));
+    }
+}
+
+#[test]
 fn dropped_links_text_and_files_go_to_the_face_and_wait_for_send() {
     let mut rt = setup();
     let face = first(&rt);

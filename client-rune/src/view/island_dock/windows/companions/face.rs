@@ -106,8 +106,38 @@ fn indicator(s: &State, k: &Kit, id: &str, status: Status, drop: bool, done: boo
     }
 }
 
+pub(super) fn preview(s: &State, b: &Value, dark: bool) -> El {
+    el().size(SIZE, SIZE)
+        .center()
+        .child(crate::art::desktop_avatar(
+            s, b, 54., dark, false, false, false,
+        ))
+        .inert()
+        .a11y_hidden()
+}
+
 pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let desk = &s.island_dock.companions;
+    if let Some(d) = &desk.drag
+        && Some(d.window.0.key()) == cx.window_key()
+        && let Some(b) = bot(s, &d.id)
+    {
+        let dark = theme::with_system_unscaled(s, cx.system_dark()).dark;
+        return preview(s, b, dark)
+            .key("desktop-drag")
+            .on_mount(|_: &mut State, tx| {
+                present_preview(tx, |s, key| {
+                    let Some(d) = &mut s.island_dock.companions.drag else {
+                        return false;
+                    };
+                    if d.window.0.key() != key || d.window.0.is_closed() {
+                        return false;
+                    }
+                    d.shown = true;
+                    true
+                });
+            });
+    }
     let Some(id) = desk.key(cx.window_key()) else {
         return el();
     };

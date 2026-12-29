@@ -2406,8 +2406,15 @@ fn carry(line: El, bot: &Value) -> El {
                 if d.dx.hypot(d.dy) >= 6.0 || s.bot_carried.is_some() {
                     super::bot_intro::put_away(s);
                     let at = super::chat_drop::pointer(s, d);
-                    s.bot_carried = Some((at, id.clone(), name.clone()));
-                    tx.instant();
+                    let shown = island_dock::companions::follow(s, &id, d, tx);
+                    let prev = s.bot_carried.replace((at, id.clone(), name.clone()));
+                    // The native face follows independently. Only redraw the
+                    // roster as the pointer enters or leaves a group heading.
+                    if shown && prev.is_some_and(|(last, ..)| landing(s, last) == landing(s, at)) {
+                        tx.live_only();
+                    } else {
+                        tx.instant();
+                    }
                 } else {
                     tx.live_only();
                 }
@@ -2415,6 +2422,7 @@ fn carry(line: El, bot: &Value) -> El {
             rune::Phase::Up => {
                 let carried = s.bot_carried.take();
                 let Some((at, ..)) = carried.filter(|_| !d.cancelled()) else {
+                    island_dock::companions::cancel_drag(s);
                     return;
                 };
                 if island_dock::companions::detach(s, &id, d, tx) || !groupable {

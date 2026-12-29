@@ -2379,7 +2379,7 @@ fn bookmark_button_in(
     let key = key.children(gave_way(s, k, id, snap));
     let frame = || row().key(format!("bookmark-slot-{id}")).self_start();
     let tab = gesture::bind(s, key, id, true);
-    if !gesture::carried(s, id) {
+    if !gesture::carried_bookmark(s, id) {
         let slot = frame().child(tab);
         if id == BOT {
             return slot;
