@@ -547,11 +547,12 @@ fn picker(s: &State, b: &Value, k: &Kit) -> El {
 }
 
 fn voice(s: &mut State, tx: &mut Tx) {
+    if s.fixture || !current(s, tx).is_some_and(|p| matches!(p.page, Page::Ask(_))) {
+        return;
+    }
     tx.focus("desktop-input", false);
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    if !s.fixture {
-        crate::desktop::speech::listen();
-    }
+    crate::desktop::speech::listen();
 }
 
 fn send(s: &mut State, tx: &mut Tx) {
