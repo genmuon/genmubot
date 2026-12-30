@@ -254,7 +254,8 @@ fn keys(event: &rune::KeyEvent, application: bool, ctrl: bool) -> Option<String>
         // except for pasting.
         Key::Command(c) if !cfg!(target_os = "macos") && *c != 'v' => control_char(*c)?,
         Key::Command(_) => return None,
-        Key::Text(typed) if (m.ctrl && !m.cmd) || ctrl => {
+        // Only one ASCII key can be a control code. Keep composed text intact.
+        Key::Text(typed) if typed.len() == 1 && ((m.ctrl && !m.cmd) || ctrl) => {
             control_char(typed.chars().next()?).unwrap_or_else(|| typed.clone())
         }
         Key::Text(typed) => alt(typed.clone()),
@@ -405,9 +406,10 @@ fn shell_lines(s: &State, k: &Kit, p: &Palette, style: rune::TextStyle, lead: f3
     let term = &s.screen.term;
     let mut lines = col().w_full();
     let Some(parser) = &term.parser else {
-        let note = if term.failed.is_some() {
-            tr("终端连接失败")
-        } else if term.ended {
+        if term.failed.is_some() {
+            return lines;
+        }
+        let note = if term.ended {
             tr("终端会话已结束")
         } else if !s.ready {
             tr("后台尚未连接")
@@ -562,12 +564,17 @@ pub(super) fn page(s: &State, k: &Kit, docked: bool) -> El {
     );
     let mut page = col().w_full().min_h(0.0).grow(1.0).gap(10.0);
     if let Some(failed) = &term.failed {
+        let reason = if failed.trim().is_empty() {
+            tr("终端连接失败")
+        } else {
+            failed.clone()
+        };
         page = page.child(
             row()
                 .w_full()
                 .gap(8.0)
                 .center_y()
-                .child(crate::view::notice::danger(k, failed.clone()).grow(1.0))
+                .child(crate::view::notice::danger(k, reason).grow(1.0))
                 .child(super::super::line_action(
                     k,
                     "terminal-retry",
@@ -674,6 +681,45 @@ mod tests {
         let slow = (0..30).map(|_| wheel(3.0)).last().unwrap();
         assert!(slow >= 2 * up - 1, "{up} {slow}");
         assert_eq!(wheel(-4000.0), 0);
+    }
+
+    #[test]
+    fn terminal_failure_is_shown_once() {
+        let message = tr("终端连接失败");
+        for reason in [message.clone(), String::new()] {
+            let mut s = State {
+                ready: true,
+                fixture: true,
+                ..Default::default()
+            };
+            s.screen.term.failed = Some(reason);
+            let mut rt = rune::Runtime::new(
+                s,
+                |s, _| page(s, &crate::theme::kit(false), false),
+                (448.0, 680.0),
+                rune::Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            assert!(rt.find("terminal-retry").is_some());
+            assert_eq!(
+                rt.elements()
+                    .iter()
+                    .filter(|e| e.text.as_deref() == Some(message.as_str()))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn ctrl_preserves_text_batches() {
+        use rune::{Key, Mods};
+        let text = || Key::Text("café".into());
+        let none = Mods::default();
+        let ctrl = Mods { ctrl: true, ..none };
+        for (mods, sticky) in [(ctrl, false), (none, true)] {
+            assert_eq!(keys(&event(text(), mods), false, sticky).unwrap(), "café");
+        }
     }
 
     #[test]

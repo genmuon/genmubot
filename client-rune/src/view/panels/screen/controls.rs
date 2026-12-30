@@ -406,10 +406,12 @@ pub(super) fn toolbar(s: &State, k: &Kit, mobile: bool) -> El {
 pub(super) fn transfer_banner(s: &State, k: &Kit) -> Option<El> {
     if let Some(upload) = &s.screen.upload {
         let (name, pct) = upload.snapshot();
-        let label = format!("{}\u{2003}{pct}%", t("正在发送 {0}", &[&name]));
+        let label = t("正在发送 {0}", &[&name]);
         return Some(
             row()
                 .key("screen-upload-progress")
+                .role("status")
+                .label(format!("{label}, {pct}%"))
                 .w_full()
                 .h(28.0)
                 .px(10.0)
@@ -423,11 +425,19 @@ pub(super) fn transfer_banner(s: &State, k: &Kit) -> Option<El> {
                         .a11y_hidden(),
                 )
                 .child(
-                    text(label)
+                    text(&label)
                         .font(crate::theme::font(k, 12.0, 500.0))
                         .color(k.c.text_base)
-                        .truncate()
+                        .truncate_middle()
+                        .help_when_truncated(label)
+                        .min_w(0.0)
+                        .shrink()
                         .grow(1.0),
+                )
+                .child(
+                    text(format!("{pct}%"))
+                        .font(crate::theme::font(k, 12.0, 500.0))
+                        .color(k.c.text_muted),
                 ),
         );
     }
@@ -435,6 +445,7 @@ pub(super) fn transfer_banner(s: &State, k: &Kit) -> Option<El> {
     Some(
         row()
             .key("screen-toast")
+            .role("status")
             .w_full()
             .h(28.0)
             .px(10.0)
@@ -451,7 +462,10 @@ pub(super) fn transfer_banner(s: &State, k: &Kit) -> Option<El> {
                 text(message.clone())
                     .font(crate::theme::font(k, 12.0, 500.0))
                     .color(k.c.text_base)
-                    .truncate()
+                    .truncate_middle()
+                    .help_when_truncated(message.clone())
+                    .min_w(0.0)
+                    .shrink()
                     .grow(1.0),
             ),
     )
@@ -731,7 +745,7 @@ pub(crate) fn overlays(s: &State, k: &Kit, _view: [f32; 2]) -> Vec<El> {
             .icon(&icons::UPLOAD)
             .disabled(!held || clip_busy);
         if !held {
-            menu = menu.help(tr("接管操作后可用"));
+            menu = menu.detail(tr("接管操作后可用"));
         }
         menu = menu
             .item(
@@ -758,7 +772,7 @@ pub(crate) fn overlays(s: &State, k: &Kit, _view: [f32; 2]) -> Vec<El> {
             .checked(s.screen.auto_clipboard)
             .disabled(!held);
         if !held {
-            menu = menu.help(tr("接管操作后可用"));
+            menu = menu.detail(tr("接管操作后可用"));
         }
         layer.extend(hung_menu(s, k, CLIPBOARD_MENU, &tr("剪贴板"), menu, 200.0));
     } else if select_open(s, ACTIONS_MENU) {
@@ -772,7 +786,7 @@ pub(crate) fn overlays(s: &State, k: &Kit, _view: [f32; 2]) -> Vec<El> {
         let takeover_help = (!held).then(|| tr("接管操作后可用"));
         let with_help = |mut menu: Menu<State>| {
             if let Some(help) = takeover_help.as_ref() {
-                menu = menu.help(help.clone());
+                menu = menu.detail(help.clone());
             }
             menu
         };

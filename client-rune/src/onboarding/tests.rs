@@ -724,6 +724,37 @@ fn login_without_a_recoverable_email_waits_for_manual_input() {
 }
 
 #[test]
+fn bot_save_locks_form() {
+    let mut o = Onboarding::fixture("bot");
+    o.session = Some(7);
+    o.requires_full = true;
+    let name = o.bot_name.text.clone();
+    let mut rt = team_runtime(o);
+    press(&mut rt, "onboarding-full");
+    press(&mut rt, "onboarding-open");
+    assert!(matches!(
+        rt.state.onboarding.take_request(),
+        Some(Request::Call { call: Call::SaveBot { fields, .. }, .. })
+            if fields["name"] == name && fields["confirm_full"] == true
+    ));
+    press(&mut rt, "onboarding-full");
+    press(&mut rt, "onboarding-bot-name");
+    rt.paste("x");
+    redraw(&mut rt);
+    assert!(rt.state.onboarding.allow_full);
+    assert_eq!(rt.state.onboarding.bot_name.text, name);
+
+    rt.update(|s, _| s.onboarding.reply(Kind::SaveBot, Err("offline".into())));
+    redraw(&mut rt);
+    press(&mut rt, "onboarding-full");
+    press(&mut rt, "onboarding-bot-name");
+    rt.paste("x");
+    redraw(&mut rt);
+    assert!(!rt.state.onboarding.allow_full);
+    assert_ne!(rt.state.onboarding.bot_name.text, name);
+}
+
+#[test]
 fn main_bot_step_saves_name_and_role_and_grants_full_access_only_when_checked() {
     use rune::{Env, Runtime};
     let state = State {
@@ -1438,6 +1469,56 @@ fn first_login_reuses_a_verified_cli_and_never_queues_install_or_login() {
     flow.main["vendor"] = json!("configured-api");
     flow.reply(Kind::Providers, Ok(ready));
     assert!(flow.take_request().is_none());
+}
+
+#[test]
+fn subscription_status_and_account() {
+    let account = "long-account-for-setup@example.test";
+    for width in [320.0, 480.0, 1180.0] {
+        let mut onboarding = Onboarding::fixture("models");
+        onboarding.providers = vec![
+            json!({"id":"one","name":"First","installed":true,"signed_in":true,"account":account}),
+            json!({"id":"two","name":"Next","installed":true,"signed_in":false,"account":"old"}),
+        ];
+        onboarding.picked = Some("one".into());
+        let mut rt = state_runtime(
+            State {
+                fixture: true,
+                onboarding,
+                ..State::default()
+            },
+            (width, 800.0),
+        );
+        let status_x = |rt: &rune::Runtime<State>| {
+            rt.elements()
+                .iter()
+                .find(|e| e.text.as_deref() == Some(&tr("需要登录")))
+                .unwrap()
+                .rect[0]
+        };
+        let before = status_x(&rt);
+        press(&mut rt, "onboarding-provider-two");
+        assert_eq!(rt.state.onboarding.picked.as_deref(), Some("two"));
+        assert!((status_x(&rt) - before).abs() < 0.5);
+        assert!(shown(&rt, account));
+        assert!(!shown(&rt, "old"));
+        let elements = rt.elements();
+        let row = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("onboarding-provider-one"))
+            .unwrap();
+        let label = row.label.as_deref().unwrap();
+        assert!(
+            label.contains("First") && label.contains(account) && label.contains(&tr("已连接"))
+        );
+        let [x, y, w, h] = elements
+            .iter()
+            .find(|e| e.text.as_deref() == Some(account))
+            .unwrap()
+            .rect;
+        let [left, top, width, height] = row.rect;
+        assert!(x >= left && x + w <= left + width && y >= top && y + h <= top + height);
+    }
 }
 
 #[test]
@@ -2528,6 +2609,39 @@ fn onboarding_vendor_menu_is_anchored_and_only_a_different_pick_clears_the_draft
         assert!(rt.state.onboarding.vendor_error.is_none());
         assert!(rt.state.onboarding.take_request().is_none());
     }
+}
+
+#[test]
+fn vendor_enter_asks_for_key() {
+    let mut o = Onboarding::fixture("models-choice");
+    o.session = Some(7);
+    o.open_model_page(ModelPage::Api);
+    o.pick_vendor_preset(None);
+    o.vendor_url = TextEdit::new("https://example.test/v1");
+    let mut rt = team_runtime(o);
+    let enter = |rt: &mut rune::Runtime<State>| {
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        redraw(rt);
+    };
+    press(&mut rt, "onboarding-vendor-url");
+    enter(&mut rt);
+    assert!(rt.state.onboarding.take_request().is_none());
+    assert!(crate::view::field::marked(
+        &rt.state,
+        "onboarding-vendor-key",
+        &rt.state.onboarding.vendor_key,
+    ));
+    rt.paste("synthetic-key");
+    redraw(&mut rt);
+    enter(&mut rt);
+    assert!(matches!(
+        rt.state.onboarding.take_request(),
+        Some(Request::Call { call: Call::SaveVendor { id: None, body }, .. })
+            if body == json!({"base_url":"https://example.test/v1","api_key":"synthetic-key"})
+    ));
 }
 
 #[test]

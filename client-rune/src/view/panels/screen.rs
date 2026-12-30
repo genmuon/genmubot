@@ -2339,6 +2339,7 @@ pub(crate) fn apply(s: &mut State, request: Request, reply: Result<Answer, Strin
             let first = first(s);
             if computer(s).is_none() && first != s.screen.chosen {
                 s.screen.chosen = first;
+                s.screen.failed = None;
                 s.screen.virtual_dock = None;
                 s.screen.frame = None;
                 s.screen.frame_width = 0;
