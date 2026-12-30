@@ -357,10 +357,7 @@ fn zoom_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     };
     if cfg!(any(target_os = "ios", target_os = "android"))
         || !s.ready
-        || s.startup_update
-        || s.fatal.is_some()
-        || s.onboarding.active()
-        || s.snapshot_preview
+        || !crate::controller::workbench_visible(s)
         || s.ui_size_held.is_some()
         || s.chat_side_drag.is_some()
         || s.composer_drag_height.is_some()
@@ -467,7 +464,7 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
     if has_active_preedit(s) {
         return false;
     }
-    if !s.startup_update && s.fatal.is_none() && !s.onboarding.active() && !s.snapshot_preview {
+    if crate::controller::workbench_visible(s) {
         let command_char = primary_command_char(event);
         match command_char {
             Some(',') => {

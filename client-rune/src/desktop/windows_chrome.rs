@@ -191,7 +191,7 @@ pub(crate) fn buttons(s: &State, k: &Kit) -> El {
     } else {
         ("最大化", &MAXIMIZE)
     };
-    let switcher = (!s.onboarding.active() && !s.startup_update && s.fatal.is_none())
+    let switcher = crate::controller::workbench_visible(s)
         .then(|| s.hooks.navigation().team_switcher_trigger(s, k, false))
         .flatten()
         .map(|trigger| row().h(HEIGHT).center_y().mr(4.0).child(trigger));

@@ -642,7 +642,7 @@ pub(crate) fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     {
         return false;
     }
-    if s.startup_update || s.fatal.is_some() || s.onboarding.active() || s.snapshot_preview {
+    if !crate::controller::workbench_visible(s) {
         let had = s.popouts.top().is_some();
         s.popouts = Cards::default();
         return had;
