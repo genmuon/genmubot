@@ -331,27 +331,45 @@ pub(in crate::view) fn copied_picture(
     content.image().filter(|_| words.is_empty() || address)
 }
 
-/// Plain text stays with Rune's native editor, including its Chinese IME state.
-pub(super) fn paste(s: &mut State, content: &rune::ClipboardContent) -> bool {
-    if !s.ready || s.busy || !super::conversation::accepts_attachments(s) {
+pub(in crate::view) fn paste_for(
+    s: &mut State,
+    scope: &crate::model::AttachmentScope,
+    content: &rune::ClipboardContent,
+) -> bool {
+    if !s.ready || s.busy || !super::conversation::bot_accepts_attachments(s, &scope.bot) {
         return false;
     }
     if !content.files().is_empty() {
-        s.queue_files(content.files().to_vec());
+        s.queue_files_for(scope.clone(), content.files().to_vec());
         true
     } else if let Some(image) = copied_picture(content) {
-        s.queue_bytes("image.png".into(), image.png().to_vec());
+        s.queue_bytes_for(scope.clone(), "image.png".into(), image.png().to_vec());
         true
     } else {
         false
     }
 }
 
-pub(super) fn shows_reading(s: &State) -> bool {
+/// Plain text stays with Rune's native editor, including its Chinese IME state.
+pub(super) fn paste(s: &mut State, content: &rune::ClipboardContent) -> bool {
+    let Some(scope) = s.attachment_scope() else {
+        return false;
+    };
+    if !super::conversation::accepts_attachments(s) {
+        return false;
+    }
+    paste_for(s, &scope, content)
+}
+
+fn shows_reading_for(s: &State, key: &str, draft_text: &str, active_loading: bool) -> bool {
     s.ready
-        && !s.chat_loading
-        && !s.attachments_ready()
-        && (!s.composer.text.trim().is_empty() || !s.selected_attachments().is_empty())
+        && !active_loading
+        && !s.attachments_ready_for(key)
+        && (!draft_text.trim().is_empty() || !s.attachments_for(key).is_empty())
+}
+
+pub(super) fn shows_reading(s: &State) -> bool {
+    shows_reading_for(s, &s.draft_key(), &s.composer.text, s.chat_loading)
 }
 
 /// True whenever [`chips`] renders a visible row inside the composer (chips, error banner, or
@@ -364,8 +382,21 @@ pub(super) fn has_content(s: &State) -> bool {
         || shows_reading(s)
 }
 
-pub(super) fn chips(s: &State, k: &Kit, sources: Option<&crate::composition::MessageReply>) -> El {
-    let key = s.draft_key();
+pub(in crate::view) fn chips_for(
+    s: &State,
+    scope: &crate::model::AttachmentScope,
+    draft_text: &str,
+    workbench: bool,
+    k: &Kit,
+    sources: Option<&crate::composition::MessageReply>,
+) -> El {
+    let key = scope.key.clone();
+    let conv = (!workbench)
+        .then(|| crate::composition::Conversation::new(&scope.bot, scope.thread.as_deref()));
+    let attachments = s.attachments_for(&key);
+    let uploads = s.pending_uploads_for(&key);
+    let repositories = s.repositories_for(&key);
+    let ready = s.attachments_ready_for(&key);
     let error = s.attachment_errors.get(&key);
     let mut section = col().key("composer-attachments").w_full().min_w(0.0);
     let mut list = row()
@@ -377,12 +408,9 @@ pub(super) fn chips(s: &State, k: &Kit, sources: Option<&crate::composition::Mes
     // Let two source cards share a phone row. Give both the same basis so a
     // long subject cannot compress its neighbour to just a remove button.
     let count = sources.map_or(0, |q| 1 + q.sources.len())
-        + s.selected_attachments()
-            .iter()
-            .filter(|f| f["mail"].is_object())
-            .count();
+        + attachments.iter().filter(|f| f["mail"].is_object()).count();
     let room = super::island_dock::window_width(s) - 40.0;
-    let paired = super::island_dock::narrow(s) && count > 1 && room >= 276.0;
+    let paired = workbench && super::island_dock::narrow(s) && count > 1 && room >= 276.0;
     let card_width = if paired {
         ((room - 6.) / 2.).floor().min(300.)
     } else {
@@ -391,19 +419,30 @@ pub(super) fn chips(s: &State, k: &Kit, sources: Option<&crate::composition::Mes
     if let Some(quote) = sources {
         if let Some(card) = &quote.card {
             list = list.child(
-                source_card::widget_card(s, quote, card, true, paired, 0, k).max_w(card_width),
+                source_card::widget_card_in(s, quote, card, true, paired, 0, conv.clone(), k)
+                    .max_w(card_width),
             );
         }
         for (i, source) in quote.sources.iter().enumerate() {
             list = list.child(
-                source_card::widget_card(s, quote, &source.card, true, paired, i + 1, k)
-                    .max_w(card_width),
+                source_card::widget_card_in(
+                    s,
+                    quote,
+                    &source.card,
+                    true,
+                    paired,
+                    i + 1,
+                    conv.clone(),
+                    k,
+                )
+                .max_w(card_width),
             );
         }
     }
-    for repo in s.selected_repositories() {
+    for repo in repositories {
         let name = repo.rsplit('/').next().unwrap_or(repo);
         let gone = repo.clone();
+        let repo_key = key.clone();
         let remove = super::icon_key::icon_key_corner(
             format!("composer-repository-remove-{repo}"),
             format!("{} {repo}", tr("移除")),
@@ -413,8 +452,7 @@ pub(super) fn chips(s: &State, k: &Kit, sources: Option<&crate::composition::Mes
             k,
             super::icon_key::Look::default().disabled(s.busy),
             move |s| {
-                let key = s.draft_key();
-                if let Some(repos) = s.draft_repositories.get_mut(&key) {
+                if let Some(repos) = s.draft_repositories.get_mut(&repo_key) {
                     repos.retain(|repo| *repo != gone);
                 }
             },
@@ -444,13 +482,14 @@ pub(super) fn chips(s: &State, k: &Kit, sources: Option<&crate::composition::Mes
                 .child(remove),
         );
     }
-    for file in s.selected_attachments() {
+    for file in attachments {
         let Some(id) = file.str_nonempty("id") else {
             continue;
         };
         let fallback = tr("附件");
         let name = file["filename"].as_str().unwrap_or(&fallback);
         let remove_id = id.to_owned();
+        let remove_scope = scope.clone();
         let mail = (crate::attachments::attachment_kind(name) == Some("mail"))
             .then(|| source_card::mail_title(file));
         let remove_disabled = !s.ready
@@ -471,7 +510,7 @@ pub(super) fn chips(s: &State, k: &Kit, sources: Option<&crate::composition::Mes
             remove_corner,
             k,
             super::icon_key::Look::default().disabled(remove_disabled),
-            move |s| s.queue_remove_attachment(remove_id.clone()),
+            move |s| s.queue_remove_attachment_for(remove_scope.clone(), remove_id.clone()),
         );
         if mail.is_some() {
             list = list.child(
@@ -488,8 +527,7 @@ pub(super) fn chips(s: &State, k: &Kit, sources: Option<&crate::composition::Mes
                 Some((
                     file["bot_id"]
                         .as_str()
-                        .or(s.selected.as_deref())
-                        .unwrap_or("")
+                        .unwrap_or(scope.bot.as_str())
                         .to_owned(),
                     id.to_owned(),
                     name.to_owned(),
@@ -499,7 +537,7 @@ pub(super) fn chips(s: &State, k: &Kit, sources: Option<&crate::composition::Mes
             .key(format!("attachment-{id}")),
         );
     }
-    for upload in s.pending_uploads() {
+    for upload in uploads {
         // AttachmentChip uploading: a Spinner where the cross will be, caught where it was dropped.
         let spinner = rune_kit::Spinner::new()
             .size(12.0)
@@ -515,9 +553,9 @@ pub(super) fn chips(s: &State, k: &Kit, sources: Option<&crate::composition::Mes
         );
     }
     if sources.is_some()
-        || !s.selected_attachments().is_empty()
-        || !s.pending_uploads().is_empty()
-        || !s.selected_repositories().is_empty()
+        || !attachments.is_empty()
+        || !uploads.is_empty()
+        || !repositories.is_empty()
     {
         section = section.child(
             col()
@@ -548,13 +586,16 @@ pub(super) fn chips(s: &State, k: &Kit, sources: Option<&crate::composition::Mes
                     .min_w(0.0)
                     .wrap_anywhere(),
             );
-        if !s.attachments_ready() {
-            banner = banner.child(super::conversation::goes_on_typing(
-                s,
-                compact_off("attachment-reload", tr("重试"), k, !s.ready, |s| {
-                    s.queue_reload_attachments()
-                }),
-            ));
+        if !ready {
+            let reload_scope = scope.clone();
+            let reload = compact_off("attachment-reload", tr("重试"), k, !s.ready, move |s| {
+                s.reload_attachments_for(reload_scope.clone())
+            });
+            banner = banner.child(if workbench {
+                super::conversation::goes_on_typing(s, reload)
+            } else {
+                reload
+            });
         } else {
             let dismiss_key = key.clone();
             let dismiss_error = error.clone();
@@ -575,7 +616,7 @@ pub(super) fn chips(s: &State, k: &Kit, sources: Option<&crate::composition::Mes
             ));
         }
         section = section.child(banner);
-    } else if shows_reading(s) {
+    } else if shows_reading_for(s, &key, draft_text, workbench && s.chat_loading) {
         section = section.child(
             text(tr("正在读取"))
                 .key("attachment-reading")
@@ -588,6 +629,13 @@ pub(super) fn chips(s: &State, k: &Kit, sources: Option<&crate::composition::Mes
         );
     }
     section
+}
+
+pub(super) fn chips(s: &State, k: &Kit, sources: Option<&crate::composition::MessageReply>) -> El {
+    let Some(scope) = s.attachment_scope() else {
+        return col().key("composer-attachments").w_full().min_w(0.0);
+    };
+    chips_for(s, &scope, &s.composer.text, true, k, sources)
 }
 
 fn chip(

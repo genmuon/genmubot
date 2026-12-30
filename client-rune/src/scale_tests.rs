@@ -64,7 +64,7 @@ fn arguments(text: &str, open: usize) -> Vec<&str> {
 /// The numbers written out in `argument` as a size: alone, or as a branch of an `if`. A number
 /// that scales something else (`size * 0.79`) or bounds it (`height.max(30.0)`) is not a size.
 fn written(argument: &str) -> Vec<f32> {
-    let number = regex::Regex::new(r"\d+\.\d+").unwrap();
+    let number = regex::Regex::new(r"\d+\.\d*").unwrap();
     number
         .find_iter(argument)
         .filter(|n| {

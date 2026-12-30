@@ -189,16 +189,20 @@ pub(in crate::view) fn confirm_layer(
     layers
 }
 
+pub(super) fn chat_target_for(s: &State, scope: &crate::model::AttachmentScope) -> ChatTarget {
+    let used = s.attachments_for(&scope.key).len() + s.pending_uploads_for(&scope.key).len();
+    ChatTarget {
+        session: scope.session,
+        bot: scope.bot.clone(),
+        thread: scope.thread.clone(),
+        key: scope.key.clone(),
+        room: 10usize.saturating_sub(used),
+    }
+}
+
 pub(super) fn chat_target(s: &State) -> Option<ChatTarget> {
     let scope = s.attachment_scope()?;
-    let used = s.selected_attachments().len() + s.pending_uploads().len();
-    Some(ChatTarget {
-        session: scope.session,
-        bot: scope.bot,
-        thread: scope.thread,
-        key: scope.key,
-        room: 10usize.saturating_sub(used),
-    })
+    Some(chat_target_for(s, &scope))
 }
 
 pub(super) fn can_reconcile_transfer(s: &State) -> bool {
@@ -267,14 +271,23 @@ pub(super) fn reconcile_transfer(s: &View<'_>, k: &Kit, blocked: bool) -> El {
         )
 }
 
-pub(in crate::view) fn to_chat(s: &mut State, reference: MailRef) {
-    let Some(target) = chat_target(s) else {
-        s.mail.error = Some(tr("请先选择聊天。"));
-        return;
-    };
-    if !s.attachments_ready() {
+pub(in crate::view) fn to_scope(
+    s: &mut State,
+    scope: &crate::model::AttachmentScope,
+    reference: MailRef,
+) {
+    if !s.attachments_ready_for(&scope.key) {
         s.mail.error = Some(tr("请先恢复当前聊天的附件草稿。"));
         return;
     }
+    let target = chat_target_for(s, scope);
     s.mail.transfer(reference, target);
+}
+
+pub(in crate::view) fn to_chat(s: &mut State, reference: MailRef) {
+    let Some(scope) = s.attachment_scope() else {
+        s.mail.error = Some(tr("请先选择聊天。"));
+        return;
+    };
+    to_scope(s, &scope, reference);
 }

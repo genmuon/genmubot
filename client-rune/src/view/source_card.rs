@@ -359,13 +359,14 @@ pub(super) fn describe(kind: &str, node: &Value, name: &str) -> WidgetCard {
 
 /// `brief` leaves the title alone on the card, where two of them share a phone's row.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn widget_card(
+pub(in crate::view) fn widget_card_in(
     s: &State,
     quote: &MessageReply,
     card: &WidgetCard,
     draft: bool,
     brief: bool,
     index: usize,
+    conv: Option<crate::composition::Conversation>,
     k: &Kit,
 ) -> El {
     let extra = index.checked_sub(1).and_then(|i| quote.sources.get(i));
@@ -426,7 +427,11 @@ pub(super) fn widget_card(
             crate::theme::radius::XS,
             k,
             move |s| {
-                if s.chat_view == view && s.backend_session == session {
+                if let Some(conv) = &conv {
+                    if s.backend_session == session {
+                        s.remove_source_for(conv.clone(), index);
+                    }
+                } else if s.chat_view == view && s.backend_session == session {
                     s.remove_source(index);
                 }
             },

@@ -2999,29 +2999,48 @@ pub(super) fn message_quote(
     draft: bool,
     k: &Kit,
 ) -> El {
-    let first = single_quote(s, quote, bot_name, draft, k);
+    message_quote_in(s, quote, bot_name, draft, None, k)
+}
+
+pub(in crate::view) fn message_quote_in(
+    s: &State,
+    quote: &MessageReply,
+    bot_name: &str,
+    draft: bool,
+    conv: Option<crate::composition::Conversation>,
+    k: &Kit,
+) -> El {
+    let first = single_quote(s, quote, bot_name, draft, conv.clone(), k);
     if quote.sources.is_empty() {
         return first;
     }
     let mut list = if draft { row().flex_wrap() } else { col() };
     list = list.w_full().min_w(0.0).gap(6.0).child(first);
     for (i, source) in quote.sources.iter().enumerate() {
-        list = list.child(source_card::widget_card(
+        list = list.child(source_card::widget_card_in(
             s,
             quote,
             &source.card,
             draft,
             false,
             i + 1,
+            conv.clone(),
             k,
         ));
     }
     list
 }
 
-fn single_quote(s: &State, quote: &MessageReply, bot_name: &str, draft: bool, k: &Kit) -> El {
+fn single_quote(
+    s: &State,
+    quote: &MessageReply,
+    bot_name: &str,
+    draft: bool,
+    conv: Option<crate::composition::Conversation>,
+    k: &Kit,
+) -> El {
     if let Some(card) = &quote.card {
-        return source_card::widget_card(s, quote, card, draft, false, 0, k);
+        return source_card::widget_card_in(s, quote, card, draft, false, 0, conv, k);
     }
     let name = quote.name.clone().unwrap_or_else(|| match quote.from {
         ReplyFrom::Bot => bot_name.to_owned(),
@@ -3069,7 +3088,13 @@ fn single_quote(s: &State, quote: &MessageReply, bot_name: &str, draft: bool, k:
             if super::quota::PHONE { 28.0 } else { 24.0 },
             crate::theme::radius::XS,
             k,
-            |s| s.remove_source(0),
+            move |s| {
+                if let Some(conv) = &conv {
+                    s.remove_source_for(conv.clone(), 0);
+                } else {
+                    s.remove_source(0);
+                }
+            },
         ));
     }
     line

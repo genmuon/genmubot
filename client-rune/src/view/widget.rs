@@ -1454,8 +1454,9 @@ pub fn stage_quote(s: &mut State, name: &str, text: &str) {
     stage_card(s, name, text, None);
 }
 
-pub(super) fn stage_card(
+pub(super) fn stage_card_for(
     s: &mut State,
+    conversation: crate::composition::Conversation,
     name: &str,
     text: &str,
     mut card: Option<crate::composition::WidgetCard>,
@@ -1463,26 +1464,14 @@ pub(super) fn stage_card(
     if trim_js(text).is_empty() || s.backend_session.is_none() && !s.fixture {
         return;
     }
-    if s.selected.is_none()
-        && let Some(main) = s
-            .bots
-            .iter()
-            .find(|b| b["main"] == true)
-            .and_then(|b| b["id"].as_str())
-    {
-        s.select_bot(main.to_owned());
-    }
     if let Some(card) = &mut card
         && !card.matches_row(text)
     {
         card.target.clear();
     }
-    let Some(scope) = s.composition_scope() else {
-        return;
-    };
     let result = if let Some(card) = card {
         s.composition.append_source(
-            scope.conversation,
+            conversation,
             crate::composition::WidgetSource {
                 card,
                 name: name.to_owned(),
@@ -1491,7 +1480,7 @@ pub(super) fn stage_card(
         )
     } else {
         s.composition.reply_with_sources(
-            scope.conversation,
+            conversation,
             MessageReply {
                 sources: vec![],
                 card: None,
@@ -1505,6 +1494,30 @@ pub(super) fn stage_card(
     if let Err(error) = result {
         s.error = Some(error);
     }
+}
+
+pub(super) fn stage_card(
+    s: &mut State,
+    name: &str,
+    text: &str,
+    card: Option<crate::composition::WidgetCard>,
+) {
+    if trim_js(text).is_empty() || s.backend_session.is_none() && !s.fixture {
+        return;
+    }
+    if s.selected.is_none()
+        && let Some(main) = s
+            .bots
+            .iter()
+            .find(|b| b["main"] == true)
+            .and_then(|b| b["id"].as_str())
+    {
+        s.select_bot(main.to_owned());
+    }
+    let Some(scope) = s.composition_scope() else {
+        return;
+    };
+    stage_card_for(s, scope.conversation, name, text, card);
 }
 
 /// After the server clears a widget's stored data, reset an open runtime's `kept` cleanly.

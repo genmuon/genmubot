@@ -4,6 +4,19 @@ use super::*;
 const REACH: f32 = 24.;
 const GAP: f32 = 6.;
 
+pub(super) fn displays_signature(displays: &[rune::Display]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for d in displays {
+        d.primary.hash(&mut h);
+        d.position.hash(&mut h);
+        d.size.hash(&mut h);
+        d.work_area().hash(&mut h);
+        d.scale.to_bits().hash(&mut h);
+    }
+    h.finish()
+}
+
 pub(super) fn display_at(displays: &[rune::Display], (x, y): (f32, f32)) -> Option<&rune::Display> {
     displays.iter().find(|d| {
         let [l, t, w, h] = d.native_bounds();
@@ -160,8 +173,7 @@ pub(super) fn slot_for(
 }
 
 pub(super) fn park(s: &mut State, id: &str, point: (f32, f32), tx: &mut Tx) -> bool {
-    (id == USAGE && super::super::park_usage_edge(s, point, tx))
-        || park_on(s, id, point, &rune::displays(), tx)
+    park_on(s, id, point, &rune::displays(), tx)
 }
 
 pub(super) fn park_on(
@@ -339,16 +351,41 @@ pub(super) fn revalidate_compact(s: &mut State, id: &str) {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(super) fn strip_moved(s: &mut State) -> bool {
     let next = crate::desktop::edge::occupied();
-    if s.island_dock.strip_rect == next {
+    let displays = rune::displays();
+    let sig = (!displays.is_empty()).then(|| displays_signature(&displays));
+    let strip_changed = s.island_dock.strip_rect != next;
+    let displays_changed = sig.is_some() && s.island_dock.displays_sig != sig;
+    if !strip_changed && !displays_changed {
         return false;
     }
     s.island_dock.strip_rect = next;
-    let Some(strip) = next.filter(|_| s.island_dock.windows.values().any(|w| w.side.is_some()))
-    else {
+    s.island_dock.displays_sig = sig;
+    if !s.island_dock.windows.values().any(|w| w.side.is_some()) {
         return false;
+    }
+    let moved = if displays_changed {
+        let primary = displays
+            .iter()
+            .find(|d| d.primary)
+            .or_else(|| displays.first());
+        repack_parked(s, &displays, primary, None, None, false, false)
+    } else if let Some(strip) = next {
+        repack_parked(s, &displays, None, None, Some(strip), false, false)
+    } else {
+        false
     };
-    let moved = repack_parked(s, &rune::displays(), None, None, Some(strip), false, false);
     if moved {
+        if displays_changed {
+            for w in s.island_dock.windows.values() {
+                if w.mode == Mode::Icon
+                    && w.side.is_some()
+                    && let (Some(frame), Some(h)) = (w.compact, w.handle.as_ref())
+                {
+                    let [dx, dy, ..] = rect(frame);
+                    move_window(h, dx, dy);
+                }
+            }
+        }
         super::super::edge_peek::dismiss(s);
     }
     moved
@@ -366,23 +403,6 @@ pub(super) fn restore(s: &mut State) {
     {
         repack_parked(s, &displays, Some(primary), None, None, false, true);
     }
-}
-
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-pub(super) fn fit_new(frame: &mut Frame, point: (f32, f32)) {
-    let displays = rune::displays();
-    let Some(d) = display_at(&displays, point) else {
-        return;
-    };
-    let u = unit(d.scale);
-    *frame = full_at(
-        (
-            px_i32(point.0 / u - 24., d.scale),
-            px_i32(point.1 / u - 24., d.scale),
-        ),
-        d.scale,
-        d.work_area(),
-    );
 }
 
 fn full_at(at: (i32, i32), scale: f64, (origin, area): ((i32, i32), (u32, u32))) -> Frame {

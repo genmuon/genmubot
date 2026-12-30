@@ -544,8 +544,6 @@ fn collaboration_waiting_approvals_belong_to_collaboration_list_and_island_only(
         "request": {"method": "POST", "path": "/send"}
     })];
     let mut rt = runtime(s, (1180., 800.));
-    assert!(!super::sidebar::live_attention(&rt.state));
-    assert!(super::sidebar::collaboration_live_attention(&rt.state));
     rt.hidden(&["waiting-tray-toggle", "group-waiting"]);
     rt.tap_key("island-bookmark-collaboration");
     rt.shown(&[

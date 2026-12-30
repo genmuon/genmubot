@@ -3485,12 +3485,14 @@ fn carry(line: El, item: &Value, session: Option<u32>) -> El {
         })
 }
 
-/// A file in the space added to the chat's draft as `name`; a folder as `name`.zip.
-pub(crate) fn to_chat(s: &mut State, path: &str, name: &str, folder: bool) {
-    let Some(scope) = s.attachment_scope() else {
-        s.error = Some(tr("请先选择聊天。"));
-        return;
-    };
+/// A file in the space added to `scope`'s draft as `name`; a folder as `name`.zip.
+pub(crate) fn to_scope(
+    s: &mut State,
+    scope: crate::model::AttachmentScope,
+    path: &str,
+    name: &str,
+    folder: bool,
+) {
     let name = if folder {
         format!("{name}.zip")
     } else {
@@ -3510,6 +3512,15 @@ pub(crate) fn to_chat(s: &mut State, path: &str, name: &str, folder: bool) {
         Some(action) => s.dispatch(action),
         None => s.release_attachment(&scope, &key),
     }
+}
+
+/// A file in the space added to the chat's draft as `name`; a folder as `name`.zip.
+pub(crate) fn to_chat(s: &mut State, path: &str, name: &str, folder: bool) {
+    let Some(scope) = s.attachment_scope() else {
+        s.error = Some(tr("请先选择聊天。"));
+        return;
+    };
+    to_scope(s, scope, path, name, folder);
 }
 
 /// What @ shows of the space in `folder`: its items once read, asking for them until then.

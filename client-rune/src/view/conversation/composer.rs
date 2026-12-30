@@ -18,7 +18,7 @@ fn has_draft_content(s: &State) -> bool {
         || !s.selected_repositories().is_empty()
 }
 
-pub(in crate::view) fn composer_send_enabled(s: &State) -> bool {
+fn composer_send_enabled(s: &State) -> bool {
     conversation_send_ready(s)
         && !s.long_send_active()
         && s.attachments_ready()

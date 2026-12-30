@@ -304,6 +304,7 @@ pub(crate) fn ask_cat(s: &mut State, question: String) {
 pub(crate) fn outcome(s: &mut State, key: &str, result: Result<(), String>) {
     if let Err(error) = &result {
         super::quick_action::failed(s, key, error);
+        super::island_dock::companions::failed(s, key, error);
     }
     outcome_with_task(s, key, result, None);
 }

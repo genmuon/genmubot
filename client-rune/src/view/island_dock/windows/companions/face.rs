@@ -26,6 +26,10 @@ pub(super) fn status(s: &State, b: &Value) -> Status {
 }
 
 const COMPLETE: Duration = Duration::from_millis(1600);
+// Companion avatar diameter inside the 80pt floating desktop tile.
+const FACE_AVATAR: f32 = 54.0;
+// Corner status badge diameter on the 80pt floating desktop tile.
+const STATUS_BADGE: f32 = 22.0;
 
 pub(super) fn poll(s: &mut State, tx: &mut Tx) -> bool {
     let now = Instant::now();
@@ -73,13 +77,15 @@ pub(super) fn poll(s: &mut State, tx: &mut Tx) -> bool {
     changed
 }
 
-pub(super) fn tick(s: &mut State, time: f64, tx: &mut Tx) -> bool {
+pub(in super::super) fn tick(s: &mut State, time: f64, tx: &mut Tx) -> bool {
     let desk = &s.island_dock.companions;
     let Some(face) = desk.key(tx.window_key()).and_then(|id| desk.faces.get(id)) else {
         return false;
     };
     let visible = !face.window.0.is_concealed() && face.window.0.is_minimized() != Some(true);
-    face.animation.poll_with_focus(time, visible, true, tx)
+    let active =
+        crate::desktop::focused() || face.hovered || face.dropping || face.arrived.is_some();
+    face.animation.poll_with_focus(time, visible, active, tx)
 }
 
 fn mark(k: &Kit, icon: &'static rune::Icon, alert: bool) -> El {
@@ -89,14 +95,14 @@ fn mark(k: &Kit, icon: &'static rune::Icon, alert: bool) -> El {
         k.c.text_accent
     };
     el().key("desktop-status")
-        .size(22., 22.)
+        .size(STATUS_BADGE, STATUS_BADGE)
         .center()
         .radius(radius::PILL)
-        .fill(theme::face_fill(k).alpha(1.))
-        .border(1., ink.alpha(0.18))
-        .child(rune::icon(icon, 14.).color(ink))
+        .fill(theme::face_fill(k).alpha(1.0))
+        .border(1.0, ink.alpha(0.18))
+        .child(rune::icon(icon, 14.0).color(ink))
         .transition(crate::view::motion::mark_enter())
-        .absolute(SIZE - 25., 3.)
+        .absolute(SIZE - 25.0, 3.0)
 }
 
 fn indicator(s: &State, k: &Kit, id: &str, status: Status, drop: bool, done: bool) -> Option<El> {
@@ -135,13 +141,20 @@ pub(super) fn preview(s: &State, b: &Value, dark: bool) -> El {
     el().size(SIZE, SIZE)
         .center()
         .child(crate::art::desktop_avatar(
-            s, b, 54., dark, false, false, false,
+            s,
+            b,
+            FACE_AVATAR,
+            dark,
+            false,
+            false,
+            false,
         ))
         .inert()
         .a11y_hidden()
 }
 
 pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
+    theme::observe(s, cx);
     let desk = &s.island_dock.companions;
     if let Some(d) = &desk.drag
         && Some(d.window.0.key()) == cx.window_key()
@@ -175,7 +188,7 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let avatar = crate::art::desktop_avatar(
         s,
         b,
-        54.,
+        FACE_AVATAR,
         k.dark,
         face.last == Status::Waiting,
         face.last == Status::Working,
@@ -240,8 +253,12 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
             if let Some(id) = current(s, tx)
                 && (!s.island_dock.companions.faces[&id].moved || tx.press_point().is_none())
             {
-                if tx.press_point().is_some() {
-                    capture::start(s, &id, tx);
+                if panel::decision(s, &id).is_some() {
+                    panel::review(s, &id, tx);
+                } else if bot(s, &id)
+                    .is_some_and(|b| matches!(status(s, b), Status::Waiting | Status::Failed))
+                {
+                    panel::full(s, &id);
                 } else {
                     panel::ask(s, &id, tx);
                 }
@@ -327,6 +344,11 @@ fn drag(s: &mut State, d: &mut rune::Drag, tx: &mut Tx) {
     face.moved = true;
     desk.panel = None;
     if d.phase == Phase::Up {
+        if dock_to_workbench((x, y), screen) {
+            hide(s, &id);
+            tx.instant();
+            return;
+        }
         let half = SIZE * 0.5 * unit(scale);
         let center = (ox + dx + half, oy + dy + half);
         let screens = rune::displays();

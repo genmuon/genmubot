@@ -283,6 +283,25 @@ pub fn menu(s: &State, k: &Kit) -> Option<Menu> {
             },
         )
         .disabled(disabled);
+    if cfg!(any(target_os = "macos", target_os = "windows"))
+        && super::island_dock::companions::eligible(bot)
+    {
+        let target = id.to_owned();
+        let on_desktop =
+            s.island_dock.companions.enabled() && s.island_dock.companions.selected(bot);
+        menu = menu.item(
+            "bot-menu-desktop",
+            tr(if on_desktop {
+                "从桌面收起"
+            } else {
+                "放到桌面"
+            }),
+            move |s| {
+                super::island_dock::companions::toggle(s, &target);
+                s.panel = None;
+            },
+        );
+    }
     let is_room = bot["members"].is_array();
     if !shared && !is_room {
         menu = aside_item(

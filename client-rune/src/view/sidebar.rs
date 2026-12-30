@@ -2803,14 +2803,6 @@ struct News {
     working: bool,
 }
 
-fn waiting_belongs_to_room(s: &State, action: &Value) -> bool {
-    let home = waiting_home(action);
-    !home.is_empty()
-        && s.bots
-            .iter()
-            .any(|b| b["id"] == home && b["members"].is_array())
-}
-
 // The workbench may report a shared Bot as busy for somebody else's thread.
 pub(super) fn live_work(s: &State) -> bool {
     (s.running
@@ -2827,35 +2819,11 @@ pub(super) fn live_work(s: &State) -> bool {
         })
 }
 
-pub(super) fn live_attention(s: &State) -> bool {
-    live_work(s)
-        || s.waiting
-            .iter()
-            .any(|w| w["can_decide"] != false && !waiting_belongs_to_room(s, w))
-        || s.work_bots().any(|b| {
-            b["team"].is_null()
-                && !b["members"].is_array()
-                && b["deleted"] != true
-                && b["hidden"] != true
-                && pending_count(b) > 0
-        })
-}
-
 pub(super) fn collaboration_live_work(s: &State) -> bool {
     (s.running && s.is_room_selected())
         || s.bots
             .iter()
             .any(|b| listed_room(b) && b["working"] == true)
-}
-
-pub(super) fn collaboration_live_attention(s: &State) -> bool {
-    collaboration_live_work(s)
-        || s.waiting
-            .iter()
-            .any(|w| w["can_decide"] != false && waiting_belongs_to_room(s, w))
-        || s.bots.iter().any(|b| {
-            listed_room(b) && matches!(bot_status(b), Some(BotStatus::Working | BotStatus::Waiting))
-        })
 }
 
 fn news(s: &State) -> News {

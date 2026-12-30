@@ -2105,42 +2105,6 @@ pub(crate) fn occupied() -> Option<[f32; 4]> {
     ])
 }
 
-pub(crate) fn near_right((x, y): (f32, f32)) -> bool {
-    placement().is_some_and(|(right, top, bottom, scale)| {
-        let displays = rune::displays();
-        let has_right_display = displays.iter().any(|d| {
-            let [left, dtop, width, height] = d.native_bounds();
-            left >= f64::from(right) - 2.0
-                && (left..left + width).contains(&f64::from(right + 2.0))
-                && (dtop..dtop + height).contains(&f64::from(y))
-        });
-        !has_right_display
-            && (right - DETACH * scale..=right + DETACH * scale).contains(&x)
-            && (top..bottom).contains(&y)
-    })
-}
-
-/// Return a floating widget to the edge, with its top at the desktop drop point.
-pub(crate) fn set_at(y: f32) {
-    let Some((_, top, _, scale)) = placement() else {
-        return;
-    };
-    super::EDGE.with_borrow(|slot| {
-        if let Some(bar) = slot {
-            bar.handle.update(move |edge, _| {
-                edge.at = fit_with_limit(
-                    ((y - top) / scale).max(TOP),
-                    bottom_margin(height(&edge.rings)),
-                );
-                if edge.visible {
-                    edge.place(bottom_margin);
-                }
-                edge.save_position();
-            });
-        }
-    });
-}
-
 /// The main display in points (on Windows its work area): what a new window should fit in.
 pub(crate) fn screen() -> Option<(f32, f32)> {
     #[cfg(target_os = "macos")]

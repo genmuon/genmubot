@@ -23,13 +23,14 @@ impl Hint {
         !matches!(self.reason, Reason::Compose)
     }
 
-    pub(super) fn size(&self, b: &Value) -> (f32, f32) {
+    pub(super) fn size(&self, s: &State, b: &Value) -> (f32, f32) {
         let (label, _) = self.details(b);
-        let width = rune::text::measure(&label, &[], theme::ui(13., 500.), None)
+        let kit = theme::with_system_unscaled(s, s.dark);
+        let width = rune::text::measure(&label, &[], font(&kit, 13.0, 500.0), None)
             .0
             .ceil();
         // Padding, leading icon and trailing action stay fixed at either end.
-        ((width + 88.).clamp(138., 292.), 48.)
+        ((width + 86.0).clamp(138.0, 292.0), 48.0)
     }
 
     fn details(&self, b: &Value) -> (String, &'static rune::Icon) {
@@ -172,27 +173,27 @@ pub(super) fn body(b: &Value, h: &Hint, k: &Kit) -> El {
     let button = list_row::pressable(k, false)
         .key("desktop-hint-action")
         .label(label.clone())
-        .min_w(0.)
-        .grow(1.)
-        .min_h(36.)
-        .child(rune::icon(icon, 16.).color(ink))
+        .min_w(0.0)
+        .grow(1.0)
+        .min_h(36.0)
+        .child(rune::icon(icon, 16.0).color(ink))
         .child(
             text(label)
-                .min_w(0.)
-                .grow(1.)
+                .min_w(0.0)
+                .grow(1.0)
                 .truncate()
-                .font(font(k, 13., 500.))
+                .font(font(k, 13.0, 500.0))
                 .color(k.c.text_base),
         )
         .on_press(respond);
-    let mut body = row().w_full().h_full().px(6.).center_y().child(button);
+    let mut body = row().w_full().h_full().px(6.0).center_y().child(button);
     if !h.reminder() {
         let id = b["id"].as_str().unwrap_or_default().to_owned();
         body = body.child(icon_key_tx(
             "desktop-hint-open",
             tr("打开对话"),
             &icons::MAXIMIZE2,
-            30.,
+            28.0,
             k,
             Look::inline(),
             move |s, _| full(s, &id),
@@ -202,7 +203,7 @@ pub(super) fn body(b: &Value, h: &Hint, k: &Kit) -> El {
             "desktop-hint-close",
             tr("关闭"),
             &icons::X,
-            30.,
+            28.0,
             k,
             Look::inline(),
             close,

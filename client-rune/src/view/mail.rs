@@ -27,7 +27,7 @@ pub(super) use compose::drop_into_draft;
 use compose::{FootTool, address_label_width, compose, compose_tools, foot_row};
 pub(crate) use compose::{prepare_take_letter, take_rejected_letter};
 use confirm::reconcile_transfer;
-pub(super) use confirm::{confirm_layer, dismiss_confirm, to_chat, widget_question};
+pub(super) use confirm::{confirm_layer, dismiss_confirm, to_chat, to_scope, widget_question};
 pub(super) use list::{FOLDERS_MENU, folder_menu_items, folders_anchor, folders_menu, menu_items};
 use list::{TAB_ROLES, list, list_tools, quote_mails_to_chat, star_button};
 #[cfg(test)]

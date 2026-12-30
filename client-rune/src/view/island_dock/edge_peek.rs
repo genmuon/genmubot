@@ -307,10 +307,16 @@ fn card(s: &State, k: &Kit, id: &str, expanded: bool) -> El {
         }
         body = body.child(list);
     }
-    theme::compact_surface(body.w_full().h_full(), s, k, corner)
-        .key("edge-preview")
-        .w_full()
-        .h_full()
+    theme::compact_surface(
+        body.w_full().h_full(),
+        s,
+        k,
+        corner,
+        rune::SystemMaterial::Glass,
+    )
+    .key("edge-preview")
+    .w_full()
+    .h_full()
 }
 
 #[cfg(test)]

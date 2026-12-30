@@ -24,9 +24,7 @@ pub(super) mod find;
 mod thread_menus;
 
 pub(crate) use composer::{can_start_thread, close_queue_editor, goes_on_typing, typing};
-pub(super) use composer::{
-    chat_text_input, close_over_chat, composer_send_enabled, submits_on_enter, type_next,
-};
+pub(super) use composer::{chat_text_input, close_over_chat, submits_on_enter, type_next};
 pub(super) use composer::{cycle_thread, send_menu, start_new_thread_shortcut, switch_visible_bot};
 pub(super) use dev_context::{
     ContextCategoryKey, ContextTone, DevContextMeter, context_eligible, context_meter,
@@ -44,6 +42,14 @@ use thread_menus::*;
 
 pub(in crate::view) fn is_legacy_room(bot: &Value) -> bool {
     bot["members"].is_array() && bot["room_mode"] != super::room::COMMANDER
+}
+
+pub(in crate::view) fn bot_accepts_attachments(s: &State, id: &str) -> bool {
+    s.bots
+        .iter()
+        .find(|b| b["id"].as_str() == Some(id))
+        .is_some_and(|b| !is_legacy_room(b))
+        && (s.selected.as_deref() != Some(id) || (!archived(s) && !s.editing_current_turn()))
 }
 
 pub(in crate::view) fn accepts_attachments(s: &State) -> bool {
