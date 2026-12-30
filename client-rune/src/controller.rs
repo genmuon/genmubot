@@ -2740,6 +2740,9 @@ pub(crate) fn workbench_visible(state: &State) -> bool {
             || state.bridge.as_ref().is_none_or(|bridge| {
                 bridge.preferences_loaded
                     && state.bots_loaded
+                    && (!state.chat_side_restore
+                        || !state.chat_side_saved.open
+                        || crate::view::island_dock::narrow(state))
                     && !crate::view::bot_details::background::pending(state)
             }))
 }

@@ -2757,7 +2757,7 @@ fn the_chat_side_comes_back_only_where_it_fits_beside_the_widgets() {
     value["selected"] = json!("alpha");
     value["dockColumns"] = json!([["bots"], ["cal"]]);
     value["chatSide"] = json!({"open": true, "tab": "Overview", "size": [0.0, 0.0, 0.0]});
-    // What the last session left is shown until then, without the widgets.
+    // A cached layout can arrive before the live widgets.
     for (width, fits, left) in [
         (1180.0, false, false),
         (1600.0, true, false),
@@ -2768,19 +2768,29 @@ fn the_chat_side_comes_back_only_where_it_fits_beside_the_widgets() {
         state.snapshot_preview = left;
         let mut rt = runtime(state, (width, 860.0));
         send_reconnect(&events, 1, "account-a", "primary-a", value.clone());
-        let polls = |rt: &mut rune::Runtime<State>| {
-            for _ in 0..3 {
-                rt_poll(rt);
-                rt.frame(0.0);
-            }
-        };
-        polls(&mut rt);
+        for _ in 0..3 {
+            rt_poll(&mut rt);
+            rt.frame(0.0);
+            assert!(rt.presented("startup-bots").is_some());
+        }
         assert!(!rt.state.chat_side && rt.state.chat_side_saved.open);
         send_ready(&events, "connected");
         let bots = vec![json!({"id": "alpha", "name": "Alpha"})];
         let cal = json!({"id": "cal", "name": "Calendar", "kind": "calendar"});
         events.send(snap_ev(json!({}), bots, vec![cal])).unwrap();
-        polls(&mut rt);
+        for _ in 0..3 {
+            rt_poll(&mut rt);
+            rt.frame(0.0);
+            if rt.presented("workbench-canvas").is_some() {
+                assert_eq!(
+                    rt.presented("chat-side").is_some(),
+                    fits,
+                    "first frame at {width}"
+                );
+                break;
+            }
+            assert!(rt.presented("startup-bots").is_some());
+        }
         settle(&mut rt);
         assert!(rt.presented("island-pane-cal").is_some());
         assert_eq!(rt.state.chat_side, fits, "{width}");
@@ -2788,7 +2798,7 @@ fn the_chat_side_comes_back_only_where_it_fits_beside_the_widgets() {
     }
 }
 
-/// Opening the panel while the app is still reading its settings does not lose its pulled size.
+/// A restored panel takes the saved widths without losing its already restored height.
 #[test]
 fn a_chat_side_opened_during_the_start_takes_its_saved_size() {
     use crate::model::ChatSideTab;
@@ -2805,14 +2815,17 @@ fn a_chat_side_opened_during_the_start_takes_its_saved_size() {
     state.snapshot_preview = true;
     state.snapshot_scope = Some(scope);
     state.bots = vec![json!({"id": "alpha", "name": "Alpha"})];
+    state.chat_side_saved.open = true;
+    state.chat_side_saved.size[2] = 250.0;
+    state.chat_side_restore = true;
     let mut rt = runtime(state, (1280.0, 860.0));
     settle(&mut rt);
-    let (x, y) = rt.find("chat-side-toggle").unwrap();
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    // Pulled lower before the settings came: this one stays.
-    rt.update(|s, _| s.chat_side_height = 250.0);
+    rt_poll(&mut rt);
+    assert!(rt.find("startup-bots").is_some());
+    assert!(rt.find("chat-side-toggle").is_none());
+    assert!(rt.state.chat_side);
     sign_in(&mut rt, &events, 1, "a", &value);
+    assert!(rt.presented("chat-side").is_some());
     let s = &rt.state;
     assert!(s.chat_side && s.chat_side_tab == ChatSideTab::Overview);
     let sizes = [
@@ -6413,7 +6426,7 @@ fn connecting_keeps_the_layout_loaded_from_disk() {
     let mut layout = settings.clone();
     layout["drafts"] = json!({});
     assert_eq!(saved(&state), layout);
-    // The panel beside the chat is there from the first measured frame, not after the Bots.
+    // Prepare the sidebar while the startup Bots still cover the window.
     state.popouts.width.set(Some(1600.0));
     crate::view::remember_chat_side(&mut state);
     assert!(state.chat_side);

@@ -797,6 +797,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let [canvas_left, canvas_top] = [0.0, 0.0];
     crate::art::observe(s, cx.is_reduced_motion(), physical);
     crate::art::sharpness(s, cx.env().scale * zoom);
+    // The saved sidebar needs the actual room beside the widgets before the first chat frame.
+    let narrow = physical[0] <= 760.0;
+    if !s.settled && s.chat_side_restore && s.chat_side_saved.open && !s.startup_update {
+        island_dock::measure(s, physical[0] / zoom, physical[1] / zoom, 10.0, narrow);
+    }
     // The mandatory check owns the window. Never mount setup or a saved workspace behind it.
     let entry = if s.startup_update {
         Some(startup(s, &k, cx.is_reduced_motion(), size))
@@ -877,8 +882,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let width = physical[0] / zoom;
     let height = physical[1] / zoom;
     motion::observe(s, width, cx.is_reduced_motion());
-    // CSS media queries use the viewport, independently of Appearance's page zoom.
-    let narrow = physical[0] <= 760.0;
     let titlebar_inset = if cfg!(target_os = "macos") {
         cx.titlebar_inset()
     } else {
