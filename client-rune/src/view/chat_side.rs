@@ -617,6 +617,7 @@ fn document(k: &Kit, path: String) -> El {
         k,
         key,
         &super::panels::icons::FILE_TEXT,
+        tr("打开"),
         name,
         move |s: &mut State| super::space::go_to(s, &path),
     )
@@ -654,7 +655,8 @@ pub(super) fn attachment(s: &State, k: &Kit, file: &Value, key: &str) -> El {
     } else {
         (&super::panels::icons::FILE_TEXT, name.clone())
     };
-    named(k, key, glyph, title, move |s: &mut State| {
+    let action = if open { tr("打开") } else { tr("下载") };
+    named(k, key, glyph, action, title, move |s: &mut State| {
         if !s.ready || id.is_empty() || bot.is_empty() {
             return;
         }
@@ -690,13 +692,14 @@ fn named(
     k: &Kit,
     key: String,
     glyph: &'static rune::Icon,
+    action: String,
     name: String,
     press: impl Fn(&mut State) + 'static,
 ) -> El {
     let e = super::icon_key::keeps_typing(row(), super::quota::PHONE)
         .key(key)
         .role("button")
-        .label(format!("{} {name}", tr("打开")))
+        .label(format!("{action} {name}"))
         .help(name.clone())
         .focusable(true)
         .h(28.0)
@@ -784,7 +787,7 @@ pub(super) fn ask(s: &State, k: &Kit, i: usize, index: usize, what: String) -> E
                     .then(|| {
                         s.messages
                             .iter()
-                            .position(|m| m["action"]["id"].as_str() == Some(action_id.as_str()))
+                            .rposition(|m| m["action"]["id"].as_str() == Some(action_id.as_str()))
                     })
                     .flatten();
                 let (target_idx, key, entry_id) = match resolved {

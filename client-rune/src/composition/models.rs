@@ -121,6 +121,21 @@ fn hidden(source: &Value, model: &Value) -> bool {
     })
 }
 
+pub(super) fn visible_id<'a>(
+    source: &Value,
+    item: &'a Value,
+    mine: Option<&str>,
+) -> Option<&'a str> {
+    let id = item["id"].as_str().filter(|id| choice(id))?;
+    (mine.is_some_and(|selected| matches_model_id(is_gemini_source(source), id, selected))
+        || !hidden(source, &item["id"]))
+    .then_some(id)
+}
+
+pub(super) fn model_name(item: &Value) -> Option<&str> {
+    text(&item["name"]).filter(|name| !name.trim().is_empty())
+}
+
 fn fallback() -> Value {
     json!({"id":null,"name":t("默认", &[]),"description":"","efforts":[],"speeds":[]})
 }
@@ -131,7 +146,7 @@ fn row(value: &Value) -> Option<Value> {
         Value::String(id) if choice(id) => json!(id),
         _ => return None,
     };
-    let name = text(&value["name"])
+    let name = model_name(value)
         .or_else(|| id.as_str())
         .map(str::to_owned)
         .unwrap_or_else(|| t("默认", &[]));
@@ -253,12 +268,7 @@ fn vendor_group(vendor: &Value, mine: Option<&str>) -> Value {
     let gemini = is_gemini_source(vendor);
     let mut rows: Vec<Value> = models(vendor)
         .into_iter()
-        .filter(|item| {
-            item["id"].as_str().is_some_and(|id| {
-                mine.is_some_and(|selected| matches_model_id(gemini, id, selected))
-                    || !hidden(vendor, &item["id"])
-            })
-        })
+        .filter(|item| visible_id(vendor, item, mine).is_some())
         .collect();
     // Rust's stable sort preserves the API order within preferred/nonpreferred buckets.
     let preferred = nullable(&vendor["preferred"]);
@@ -286,6 +296,12 @@ pub fn is_key_optional_vendor(vendor: &Value) -> bool {
 /// Whether a saved vendor satisfies credential readiness (has a saved key or is key-optional).
 pub fn vendor_has_credentials(vendor: &Value) -> bool {
     vendor["has_key"] != false || is_key_optional_vendor(vendor)
+}
+
+pub(super) fn vendor_connected(vendor: &Value) -> bool {
+    vendor_has_credentials(vendor)
+        && !(is_key_optional_vendor(vendor)
+            && vendor["error"].as_str().is_some_and(|e| !e.is_empty()))
 }
 
 /// Whether a saved vendor has at least one visible (non-hidden) selectable model.
@@ -420,12 +436,7 @@ fn vendor_groups(
             .iter()
             .any(|item| !item["id"].is_null() && !hidden(vendor, &item["id"]));
         let active = bot.filter(|bot| bot["vendor"] == id);
-        let key_optional_errored = is_key_optional_vendor(vendor)
-            && vendor["error"].as_str().is_some_and(|e| !e.is_empty());
-        let ready = !key_optional_errored
-            && vendor_has_credentials(vendor)
-            && visible
-            && engine_runs(engine);
+        let ready = vendor_connected(vendor) && visible && engine_runs(engine);
         if !all_hidden(vendor) && (active.is_some() || ready) {
             let mut group = vendor_group(vendor, active.and_then(|bot| nullable(&bot["model"])));
             if !ready {

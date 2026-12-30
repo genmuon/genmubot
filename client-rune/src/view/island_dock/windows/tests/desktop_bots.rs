@@ -206,6 +206,81 @@ fn choose_action(rt: &mut Runtime<State>, face: &str, key: &str) {
 }
 
 #[test]
+fn desktop_menu_respects_contrast_and_reduced_transparency() {
+    let mut rt = setup();
+    let face = first(&rt);
+    let menu = right_click(&mut rt, &face);
+    rt.with_window(&menu, |w| {
+        w.state.glass_mode = "flow".into();
+        for (contrast, reduced) in [(false, false), (false, true), (true, false), (false, false)] {
+            w.set_system_increased_contrast(contrast);
+            w.set_system_reduced_transparency(reduced);
+            w.frame(0.03);
+            let opaque = contrast || reduced;
+            assert_eq!(theme::system_opaque(&w.state), opaque);
+            let veil = w
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("widget-compact-veil"));
+            assert_eq!(veil.is_some(), cfg!(target_os = "macos") && !opaque);
+            // During the reveal only the contents may fade.
+            if let Some(surface) = veil {
+                assert_eq!(surface.opacity * surface.layer_opacity, 1.);
+            }
+            assert!(w.find("desktop-panel").is_some());
+        }
+    })
+    .unwrap();
+}
+
+#[test]
+fn an_open_quick_chat_keeps_its_draft_and_repaints_with_the_workbench() {
+    let mut rt = setup();
+    let face = first(&rt);
+    choose_action(&mut rt, &face, "desktop-chat");
+    let editor = popup(&rt, &face);
+    rt.state.composer = rune::TextEdit::new("draft");
+    for (mode, system_dark, dark) in [
+        ("light", true, false),
+        ("dark", false, true),
+        ("system", true, true),
+        ("system", false, false),
+    ] {
+        for (texture, colour) in [("flow", "sakura"), ("solid", "ocean"), ("clay", "#864caa")] {
+            rt.state.theme_mode = mode.into();
+            rt.state.glass_mode = texture.into();
+            rt.state.colour_theme = colour.into();
+            sync(&mut rt);
+            rt.with_window(&editor, |w| {
+                w.set_system_dark(system_dark);
+                w.frame(0.);
+                w.settle_all();
+                w.frame(0.);
+                let k = theme::with_system_unscaled(&w.state, system_dark);
+                assert_eq!(k.dark, dark);
+                let paper = theme::sheet(&w.state, &k);
+                let (key, expected) = if cfg!(target_os = "macos") && texture == "flow" {
+                    let tint = theme::overlay_opacity(w.state.glass_tint / 100.);
+                    ("widget-compact-veil", paper.alpha(tint))
+                } else {
+                    ("widget-compact", paper)
+                };
+                let surface = w
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap();
+                assert_eq!(surface.fill, expected);
+                assert_eq!(surface.radius, theme::glass_radius(&w.state));
+                assert_eq!(w.state.composer.text, "draft");
+                assert!(w.find("desktop-input").is_some());
+            })
+            .unwrap();
+        }
+    }
+}
+
+#[test]
 fn hovering_invites_a_message_without_switching_until_invoked() {
     let mut rt = setup();
     let face = first(&rt);

@@ -46,6 +46,25 @@ pub(super) fn source<'a>(s: &'a State, answer: &Value) -> Option<&'a Value> {
     .then_some(request)
 }
 
+// Keep literal examples out of the name, sources and layout. A blank line
+// in their place also keeps two unrelated lines from forming a table.
+fn report_lines(text: &str) -> impl Iterator<Item = &str> {
+    use genmubot_widget::reply::{fence_closes, fence_opens};
+    let mut fence = None;
+    text.lines().map(move |line| {
+        if let Some(open) = fence {
+            if fence_closes(line, open) {
+                fence = None;
+            }
+        } else if let Some(open) = fence_opens(line) {
+            fence = Some(open);
+        } else {
+            return line;
+        }
+        ""
+    })
+}
+
 fn sources(request: &Value, reply: &str) -> String {
     let mut names = Vec::new();
     let mut add = |name: &str| {
@@ -82,7 +101,10 @@ fn sources(request: &Value, reply: &str) -> String {
         add(name);
     }
     // A signed link can carry private values. Only use the site's name.
-    for link in reply.split("](").skip(1).take(12) {
+    for link in report_lines(reply)
+        .flat_map(|line| line.split("](").skip(1))
+        .take(12)
+    {
         if let Some((raw, _)) = link.split_once(')')
             && let Ok(url) = url::Url::parse(raw)
             && matches!(url.scheme(), "http" | "https")
@@ -95,17 +117,12 @@ fn sources(request: &Value, reply: &str) -> String {
 }
 
 fn layout(text: &str) -> String {
-    let mut lines = text.lines().map(str::trim).peekable();
+    let mut lines = report_lines(text).map(str::trim).peekable();
     let mut keys = Vec::new();
     let mut list = false;
-    let mut code = false;
     let mut table = false;
     while let Some(line) = lines.next() {
-        if line.starts_with("~~~") || line.starts_with("```") {
-            code = !code;
-            continue;
-        }
-        if code || line.is_empty() {
+        if line.is_empty() {
             continue;
         }
         list |= ["- ", "* ", "1. "]
@@ -167,7 +184,7 @@ pub(super) fn open(s: &mut State) {
     let prompt = request["text"].as_str().unwrap().trim();
     let reply = super::message_text(answer);
     let mut form = routines::RoutineForm::new(menu.scope.conversation.bot.clone(), true);
-    let heading = reply.lines().map(str::trim).find_map(|line| {
+    let heading = report_lines(&reply).map(str::trim).find_map(|line| {
         let tail = line
             .strip_prefix('#')?
             .trim_start_matches('#')

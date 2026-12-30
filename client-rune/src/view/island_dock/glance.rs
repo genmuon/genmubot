@@ -17,9 +17,9 @@ pub(in crate::view) use links::{
 pub(super) use links::{
     all, family, group, link, over_rail, remove, saved_name, sort_groups, toggle_stack,
 };
-pub(super) use panel::preview_row;
 pub(in crate::view) use panel::{drag_chip, in_chat, overlay};
-pub(super) use rows::{Row, RowCache, cached as cached_rows, warm};
+pub(super) use panel::{empty_body, preview_row};
+pub(super) use rows::{RowCache, cached as cached_rows, warm};
 
 pub(super) const FLOW: rune::Curve =
     rune::Curve::tween(0.34, rune::Easing::cubic(0.22, 0.74, 0.24, 1.0));

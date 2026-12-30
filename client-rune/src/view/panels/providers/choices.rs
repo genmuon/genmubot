@@ -43,10 +43,21 @@ pub(super) fn listed_models(value: &Value) -> impl Iterator<Item = &Value> {
             model["listed"] != false && model["id"].as_str().is_some_and(|id| !id.is_empty())
         })
 }
-fn rows(value: &Value) -> impl Iterator<Item = (&str, &str)> {
-    listed_models(value).filter_map(|model| {
+fn rows(value: &Value) -> impl Iterator<Item = (&str, Cow<'_, str>)> {
+    // Assign labels before filtering so switches and preferred models use the same names.
+    let mut names = HashSet::new();
+    listed_models(value).filter_map(move |model| {
         let id = model["id"].as_str()?;
-        Some((id, model["name"].as_str().unwrap_or(id)))
+        let name = model["name"]
+            .as_str()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(id);
+        let label = if names.insert(name) {
+            Cow::Borrowed(name)
+        } else {
+            Cow::Owned(format!("{name}\u{2003}{id}"))
+        };
+        Some((id, label))
     })
 }
 
@@ -174,15 +185,9 @@ fn preferred_options(p: &Value) -> Vec<(String, String)> {
     let pref = p["preferred"].as_str().unwrap_or("");
     let grouped = grouped_antigravity_preferred(p, pref).filter(|(_, base, _)| !hidden(base));
     let mut options: Vec<(String, String)> = Vec::new();
-    let mut names = HashSet::new();
-    for (mid, name) in rows(p).filter(|(id, _)| !hidden(id)) {
-        let label = if names.insert(name) {
-            name.to_owned()
-        } else {
-            format!("{name}\u{2003}{mid}")
-        };
+    for (mid, label) in rows(p).filter(|(id, _)| !hidden(id)) {
         let is_grouped_base = grouped.is_some_and(|(_, base, _)| base == mid);
-        options.push((mid.to_owned(), label.clone()));
+        options.push((mid.to_owned(), label.to_string()));
         if is_grouped_base && let Some((_, _, effort)) = grouped {
             let saved = format!("{label}\u{2003}{}", effort_label(effort));
             let saved = if options.iter().any(|(_, existing)| existing == &saved) {
@@ -395,7 +400,7 @@ pub(super) fn model_section(
             .filter(|(id, name)| {
                 needle.is_empty() || format!("{name} {id}").to_lowercase().contains(&needle)
             })
-            .map(|(id, name)| (id.to_owned(), name.to_owned(), hidden(id)))
+            .map(|(id, name)| (id.to_owned(), name.into_owned(), hidden(id)))
             .collect::<Vec<_>>();
         let scroll = format!("provider-model-scroll-{id}");
         let search = total > PAIRED || !needle.is_empty();

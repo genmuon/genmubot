@@ -287,8 +287,7 @@ pub(super) fn live_activity(steps: &[Value]) -> Option<String> {
     let current = steps
         .iter()
         .rev()
-        .find(|step| step["status"] != "done" && step["status"] != "failed")
-        .or_else(|| steps.last())?;
+        .find(|step| step["status"] == "running")?;
     let label = said_for(current, StepView::Plain);
     (!label.is_empty()).then_some(label)
 }
@@ -354,7 +353,7 @@ fn step_row(k: &Kit, key: String, step: &Value, live: bool, view: StepView) -> E
     }
     let label = match &error {
         Some(error) => format!("{line}, {}, {error}", tr("失败")),
-        None if preview && failed => format!("{line}, {}", tr("失败")),
+        None if failed => format!("{line}, {}", tr("失败")),
         None => line,
     };
     let mut item = row()
@@ -861,6 +860,49 @@ mod tests {
     use super::*;
     use rune::{Env, Runtime};
     use serde_json::json;
+
+    #[test]
+    fn only_running_is_live() {
+        let mut steps = [
+            json!({"kind":"read","text":"draft.md","status":"running"}),
+            json!({"kind":"read","text":"notes.md","status":"failed"}),
+        ];
+        assert_eq!(
+            live_activity(&steps),
+            Some(said_for(&steps[0], StepView::Plain))
+        );
+        steps[0]["status"] = json!("done");
+        assert_eq!(live_activity(&steps), None);
+        assert_eq!(live_activity(&steps[..1]), None);
+    }
+
+    #[test]
+    fn failure_label_without_reason() {
+        let mut rt = Runtime::new(
+            State::default(),
+            |s, _| {
+                let steps = [
+                    json!({"kind":"read","text":"draft.md","status":"failed"}),
+                    json!({"kind":"read","text":"draft.md","status":"done"}),
+                ];
+                list_in(s, &crate::theme::kit(false), "t", &steps, false)
+            },
+            (320.0, 240.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let label = |key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap()
+                .label
+                .unwrap()
+        };
+        let name = t("查看 {0}", &["draft.md"]);
+        assert_eq!(label("run-steps-t-0"), format!("{name}, {}", tr("失败")));
+        assert_eq!(label("run-steps-t-1"), name);
+    }
 
     #[test]
     fn developer_steps_expand_and_fetch_details_on_demand() {

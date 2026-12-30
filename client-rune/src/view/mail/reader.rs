@@ -424,7 +424,7 @@ pub(super) fn letter(s: &View<'_>, k: &Kit) -> El {
                     crate::view::icon_key::Look::default().disabled(blocked),
                     |_| {},
                 )
-                .help(tr("下载"));
+                .label(format!("{}, {name}", tr("下载到这台设备")));
                 line = line.child(if blocked {
                     key
                 } else {
@@ -443,7 +443,7 @@ pub(super) fn letter(s: &View<'_>, k: &Kit) -> El {
                     }))
                 });
             }
-            line.child(tool_corner(
+            let save = tool_corner(
                 s,
                 format!("mail-save-part-{index}"),
                 "存到主服务器",
@@ -455,7 +455,8 @@ pub(super) fn letter(s: &View<'_>, k: &Kit) -> El {
                     let id = id.clone();
                     invoke(s, |scope| MailAction::SaveAttachment { scope, id, index });
                 },
-            ))
+            );
+            line.child(save.label(format!("{}, {}", tr("存到主服务器"), part.name)))
         })
         .collect();
     body.children(message_card(k, content, rows, inline_html))

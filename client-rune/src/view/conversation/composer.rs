@@ -1049,7 +1049,7 @@ fn composer_send_controls(
             .focusable(true)
             .focus_halo(k, crate::theme::radius::PILL)
             .size(width, if narrow { key } else { 28.0 })
-            .help(tr(label))
+            .help(tr("发送选项"))
             .gap(3.0)
             .center()
             .radius(crate::theme::radius::PILL)
@@ -1233,7 +1233,7 @@ fn composer_editor_box(
             && !event.mods.cmd
             && !event.mods.ctrl
             && s.running
-            && !s.is_room_selected()
+            && (!s.is_room_selected() || s.collaborating())
             && !s.editing_current_turn()
         {
             if composer_send_enabled(s) && s.queued_messages.is_some() {

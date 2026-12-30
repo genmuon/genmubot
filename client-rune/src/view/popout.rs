@@ -224,15 +224,16 @@ impl Cards {
 }
 
 fn overlaps_main(card: Option<rune::WindowPlacement>, main: Option<rune::WindowPlacement>) -> bool {
+    if card.is_some_and(|w| w.minimized) || main.is_some_and(|w| w.minimized) {
+        return false;
+    }
     // Some compositors do not expose positions.
     let (Some(card), Some(main)) = (card, main) else {
         return true;
     };
     let (x, y) = card.content_position;
     let (l, t) = main.content_position;
-    !card.minimized
-        && !main.minimized
-        && x < l.saturating_add_unsigned(main.content_size.0)
+    x < l.saturating_add_unsigned(main.content_size.0)
         && l < x.saturating_add_unsigned(card.content_size.0)
         && y < t.saturating_add_unsigned(main.content_size.1)
         && t < y.saturating_add_unsigned(card.content_size.1)
@@ -642,7 +643,7 @@ pub(crate) fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     {
         return false;
     }
-    if s.startup_update || s.fatal.is_some() || s.onboarding.active() || s.snapshot_preview {
+    if !crate::controller::workbench_visible(s) {
         let had = s.popouts.top().is_some();
         s.popouts = Cards::default();
         return had;
@@ -1069,7 +1070,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     canvas = canvas.children(retry_layer(s, &k, key));
     canvas = canvas.children(super::lens::glass(s, &k, [0., 0.], zoom));
     canvas = canvas.children(context_menu::text_layer(s, &k, size, zoom, [0., 0.], key));
-    canvas = canvas.children(super::icon_key::name_layer(s, &k, size, [0., 0.], key));
+    canvas = canvas.children(super::icon_key::name_layer(
+        s,
+        &k,
+        size,
+        zoom,
+        [0., 0.],
+        key,
+    ));
     s.popouts.width.set(None);
     resizable(
         el().key("card-window")
@@ -1437,8 +1445,11 @@ mod tests {
         assert!(!overlaps_main(Some(card), Some(main)));
         card.content_position = (-400, 400);
         assert!(overlaps_main(Some(card), Some(main)));
+        assert!(overlaps_main(Some(card), None));
         card.minimized = true;
         assert!(!overlaps_main(Some(card), Some(main)));
+        assert!(!overlaps_main(Some(card), None));
+        assert!(!overlaps_main(None, Some(card)));
     }
 
     #[test]

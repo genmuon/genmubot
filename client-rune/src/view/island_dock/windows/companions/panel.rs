@@ -16,6 +16,7 @@ pub(super) struct Open {
     pub(super) window: Window,
     pub(super) id: String,
     page: Page,
+    scheme: rune::ColorScheme,
     bubble: Bubble,
     pub(super) pending: Vec<Input>,
     pub(super) error: Option<String>,
@@ -208,7 +209,8 @@ fn anchor(p: WindowPlacement, size: (f32, f32)) -> (WindowPlacement, Bubble) {
 }
 
 impl Bubble {
-    fn wrap(&self, card: El, color: rune::Color) -> El {
+    fn wrap(&self, s: &State, k: &Kit, card: El) -> El {
+        let color = theme::sheet(s, k);
         let point = |x: f32, y: f32| {
             [
                 if self.left { x } else { 38. - x },
@@ -232,7 +234,30 @@ impl Bubble {
                     .size(38., TAIL)
                     .absolute(if self.left { self.tip } else { self.tip - 38. }, 0.),
             );
-        let card = card.w_full().min_h(0.).grow(1.);
+        // Only the rectangle gets native frost. Match the opaque tail just
+        // across its base (x = 12..32), leaving the other edges untouched.
+        let join = theme::native_glass(s).then(|| {
+            let center = self.tip + if self.left { 22. } else { -22. };
+            let reach = 28.;
+            el().absolute(center - reach, 0.)
+                .w(2. * reach)
+                .h_full()
+                .inert()
+                .a11y_hidden()
+                .radial_gradient(
+                    [0.5, if self.above { 1. } else { 0. }],
+                    [reach, TAIL * 1.5],
+                    [(0., color), (0.4, color), (1., color.alpha(0.))],
+                )
+        });
+        let body = col().w_full().h_full().children(join).child(card);
+        let radius = theme::glass_radius(s);
+        // Popover lets the window shadow follow the entire silhouette.
+        let card = theme::compact_surface(body, s, k, radius, rune::SystemMaterial::Popover)
+            .radius(radius)
+            .w_full()
+            .min_h(0.)
+            .grow(1.);
         let bubble = col().w_full().h_full();
         if self.above {
             bubble.child(card).child(tail)
@@ -272,7 +297,9 @@ fn open(s: &mut State, id: &str, page: Page, tx: &mut Tx) {
     };
     let (at, bubble) = anchor(p, size);
     let size = at.logical_content_size();
+    let scheme = theme::color_scheme(s);
     let spec = rune::SharedWindowSpec::new(key(), tr("桌面 Bot"), size, view)
+        .color_scheme(scheme)
         .window_placement(at)
         .options(
             options(size)
@@ -316,6 +343,7 @@ fn open(s: &mut State, id: &str, page: Page, tx: &mut Tx) {
         window: Window(tx.open_shared_window(spec)),
         id: id.to_owned(),
         page,
+        scheme,
         bubble,
         pending: vec![],
         error: None,
@@ -430,15 +458,20 @@ pub(super) fn poll(s: &mut State, tx: &mut Tx) -> bool {
         p.error = Some(tr("发送失败"));
         return true;
     }
-    if p.pending.is_empty() {
+    let scheme = theme::color_scheme(s);
+    if p.pending.is_empty() && p.scheme == scheme {
         return false;
     }
     let ready = s.attachments_ready();
     let Some(p) = &mut s.island_dock.companions.panel else {
         return false;
     };
+    let mut changed = p.scheme != scheme;
+    if changed {
+        p.window.0.set_color_scheme(scheme);
+        p.scheme = scheme;
+    }
     let mut waiting = Vec::new();
-    let mut changed = false;
     for input in std::mem::take(&mut p.pending) {
         match input {
             Input::Words(words) => {
@@ -482,6 +515,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         return el();
     };
     let Some(b) = bot(s, &p.id) else { return el() };
+    theme::observe(s, cx);
     let k = &theme::with_system_unscaled(s, cx.system_dark());
     // The native glass and tail remain anchored. Only the content moves.
     const SETTLE: rune::Beat =
@@ -490,7 +524,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     const DOWN: &[rune::Beat] = &[rune::Beat::new(0.).translate(0., -5.).opacity(0.65), SETTLE];
     let wrap = |card| {
         let card = reveal_seq(s, true, card, if p.bubble.above { UP } else { DOWN });
-        p.bubble.wrap(surface(s, k, card), theme::sheet(s, k))
+        p.bubble.wrap(s, k, card)
     };
     let name = b.str_nonempty("name").unwrap_or("Bot");
     let body = match &p.page {
@@ -583,18 +617,6 @@ fn content(s: &State, b: &Value, switching: bool, body: El, k: &Kit) -> El {
         .gap(6.)
         .child(head)
         .child(body)
-}
-
-fn surface(s: &State, k: &Kit, card: El) -> El {
-    let radius = theme::glass_radius(s);
-    let card = theme::compact_surface(card, s, k, radius).radius(radius);
-    // The raised glass material casts a second rectangular rim across the
-    // tail. Let the transparent window shadow the whole silhouette instead.
-    if theme::native_glass(s) {
-        card.system_material(rune::SystemMaterial::Popover)
-    } else {
-        card
-    }
 }
 
 fn scroll() -> El {

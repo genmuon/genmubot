@@ -357,10 +357,7 @@ fn zoom_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     };
     if cfg!(any(target_os = "ios", target_os = "android"))
         || !s.ready
-        || s.startup_update
-        || s.fatal.is_some()
-        || s.onboarding.active()
-        || s.snapshot_preview
+        || !crate::controller::workbench_visible(s)
         || s.ui_size_held.is_some()
         || s.chat_side_drag.is_some()
         || s.composer_drag_height.is_some()
@@ -467,7 +464,7 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
     if has_active_preedit(s) {
         return false;
     }
-    if !s.startup_update && s.fatal.is_none() && !s.onboarding.active() && !s.snapshot_preview {
+    if crate::controller::workbench_visible(s) {
         let command_char = primary_command_char(event);
         match command_char {
             Some(',') => {
@@ -709,6 +706,13 @@ fn company_link_notice(s: &mut State, words: String) {
         .insert(COMPANY_LINK_NOTICE.into(), rune::TextEdit::new(words));
 }
 
+fn company_link_toast(s: &State, k: &Kit) -> Option<El> {
+    let notice = s.edits.get(COMPANY_LINK_NOTICE)?;
+    Some(parts::toast(k, COMPANY_LINK_NOTICE, &notice.text, |s| {
+        s.edits.remove(COMPANY_LINK_NOTICE);
+    }))
+}
+
 fn open_company_link(s: &mut State, path: &str) {
     s.edits.remove(COMPANY_LINK_NOTICE);
     let Some((team, record)) = path
@@ -800,6 +804,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let [canvas_left, canvas_top] = [0.0, 0.0];
     crate::art::observe(s, cx.is_reduced_motion(), physical);
     crate::art::sharpness(s, cx.env().scale * zoom);
+    // The saved sidebar needs the actual room beside the widgets before the first chat frame.
+    let narrow = physical[0] <= 760.0;
+    if !s.settled && s.chat_side_restore && s.chat_side_saved.open && !s.startup_update {
+        island_dock::measure(s, physical[0] / zoom, physical[1] / zoom, 10.0, narrow);
+    }
     // The mandatory check owns the window. Never mount setup or a saved workspace behind it.
     let entry = if s.startup_update {
         Some(startup(s, &k, cx.is_reduced_motion(), size))
@@ -861,6 +870,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .w_full()
             .h_full()
             .child(view.pt(caption_height))
+            .children(icon_key::name_layer(
+                s,
+                &k,
+                [width, height],
+                1.0,
+                [0., 0.],
+                None,
+            ))
             .children(lens::glass(s, &k, [0., 0.], 1.));
         #[cfg(windows)]
         let window = if caption_height > 0.0 {
@@ -880,8 +897,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let width = physical[0] / zoom;
     let height = physical[1] / zoom;
     motion::observe(s, width, cx.is_reduced_motion());
-    // CSS media queries use the viewport, independently of Appearance's page zoom.
-    let narrow = physical[0] <= 760.0;
     let titlebar_inset = if cfg!(target_os = "macos") {
         cx.titlebar_inset()
     } else {
@@ -1336,18 +1351,17 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             cx.is_reduced_motion(),
         ));
     }
-    if let Some(notice) = s.edits.get(COMPANY_LINK_NOTICE) {
-        window = window.child(
-            parts::toast(&k, COMPANY_LINK_NOTICE, &notice.text, |s| {
-                s.edits.remove(COMPANY_LINK_NOTICE);
-            })
-            .pin(Some(16.0), Some(16.0), None, Some(60.0)),
-        );
+    if (s.selected.is_none() || stage_alone || s.panel.is_some())
+        && let Some(toast) = company_link_toast(s, &k)
+    {
+        let bottom = if narrow { island_dock::TAB_FLOOR } else { 60.0 };
+        window = window.child(toast.pin(Some(16.0), None, Some(16.0), Some(bottom)));
     }
     window = window.children(icon_key::name_layer(
         s,
         &k,
         [width, height],
+        zoom,
         [canvas_left, canvas_top],
         None,
     ));
@@ -1942,7 +1956,7 @@ pub(crate) fn hung_menu(
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
-            .child(list.build(k)),
+            .child(list.rows(k)),
     );
     let anchor = format!("{key}-trigger");
     let surface = crate::theme::surface(
@@ -1953,6 +1967,7 @@ pub(crate) fn hung_menu(
     )
     .key(format!("{key}-content"))
     .role("menu")
+    .focus_group()
     .label(label.to_owned())
     // Menu::size already caps long names. A wider field can still set its own minimum.
     .w(w.max(min_width));
@@ -2815,6 +2830,7 @@ fn menu_layer(
         && (matches!(
             panel,
             bot_details::APPROVAL_MENU
+                | sidebar::OWNER_MENU
                 | conversation::THREAD_MENU
                 | conversation::MORE_MENU
                 | repositories::PICKER
@@ -2842,7 +2858,7 @@ fn menu_layer(
                     stick_bottom: false,
                 })
                 .children(above)
-                .child(list.build(k))
+                .child(list.rows(k))
                 .children(below),
         )
     };
@@ -2875,6 +2891,7 @@ fn menu_layer(
     let mut surface = crate::theme::surface(content, s, k, 10)
         .key("workbench-menu")
         .role("menu")
+        .focus_group()
         .label(tr(label))
         .w(size[0]);
     // Resolve the button in the window and frame that draw it, including a moving or
@@ -2987,6 +3004,7 @@ fn menu_layer(
         .absolute(0.0, 0.0)
         .size(view[0], view[1])
         .on_press(close)
+        .role("presentation")
         .on_key(|s: &mut State, event, _| event.key == rune::Key::Escape && has_active_preedit(s))
         .modal(true, close)
         .child(surface);
@@ -3011,6 +3029,7 @@ fn menu_layer(
         )
         .key("workbench-submenu")
         .role("menu")
+        .focus_group()
         .label(tr(title));
         let submenu = if sheet {
             let [x, y, w, h] = menu::sheet_frame(sub, view);

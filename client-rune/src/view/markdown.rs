@@ -1929,13 +1929,18 @@ fn fallback_table_header(col: usize, col_count: usize, body_rows: &[Vec<&str>]) 
             continue;
         };
         non_empty += 1;
-        if raw.contains(['$', '¥', '€', '£', '₩', '元']) {
+        let value = raw
+            .trim_matches(['*', '_', '`'])
+            .trim_start_matches(['+', '-', '−', ' ', '\\']);
+        let amount = value.trim_matches(['$', '¥', '￥', '€', '£', '₩', '₹', '元']);
+        let number = |s: &str| {
+            s.chars().any(|c| c.is_ascii_digit())
+                && s.chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | ' '))
+        };
+        if amount != value && number(amount.trim_start_matches(['+', '-', '−', ' '])) {
             currency += 1;
-        } else if raw.chars().any(|c| c.is_ascii_digit())
-            && raw.chars().all(|c| {
-                c.is_ascii_digit() || matches!(c, '.' | ',' | '%' | '+' | '-' | '−' | ' ' | '/')
-            })
-        {
+        } else if number(value.trim_end_matches('%')) {
             numeric += 1;
         }
     }
@@ -3238,6 +3243,25 @@ mod tests {
         assert!(needs("Verantwortlichkeiten") <= 15.0 * 4.0 + 28.0);
         assert!(needs("https://github.com/genmuon/genmubot/pull/29/files") <= 15.0 * 4.0 + 28.0);
         assert!(needs(&"x".repeat(80)) > 400.0);
+    }
+
+    #[test]
+    fn blank_headers_match_whole_values() {
+        for (value, header) in [
+            ("单元测试", "说明"),
+            ("第 2 单元", "说明"),
+            ("2026-12-30", "说明"),
+            ("2026/12/30", "说明"),
+            ("12 元", "金额"),
+            (r"\$1,200.50", "金额"),
+            ("−8.5%", "数值"),
+        ] {
+            let table = format!("| A | |\n|---|---|\n| B | {value} |");
+            assert_eq!(
+                normalize_markdown_tables(&table),
+                format!("| A | {} |\n|---|---|\n| B | {value} |", tr(header))
+            );
+        }
     }
 
     #[test]

@@ -764,13 +764,21 @@ fn disconnect_confirmation_names_the_primary_authorization_without_issuing_a_wri
         if id == "gmail" {
             s.boot["connectors"].as_array_mut().unwrap().push(json!({
                 "id": "gmail", "name": "Gmail", "auth": "google", "vault": "google",
-                "status": "connected"
+                "status": "connected", "account": "work@example.test"
             }));
         }
         s.connections.confirm = true;
         let mut runtime = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
         for _ in 0..4 {
             runtime.frame(0.0);
+        }
+        if id == "gmail" {
+            assert!(
+                runtime
+                    .elements()
+                    .iter()
+                    .any(|element| { element.text.as_deref() == Some("work@example.test") })
+            );
         }
         let expected = tr(body);
         assert!(runtime.elements().iter().any(|element| {
@@ -970,6 +978,14 @@ fn an_open_credential_form_holds_the_only_save_button() {
     let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
     settle(&mut rt);
     tap(&mut rt, "connection-advanced");
+    tap(&mut rt, "connection-form-save");
+    assert!(rt.state.connections.pending.is_none());
+    let edit = &rt.state.connections.edits["api_token"];
+    assert!(crate::view::field::marked(
+        &rt.state,
+        "connection-api_token",
+        edit
+    ));
     *editor(&mut rt.state, "api_token") = TextEdit::new(SECRET);
     settle(&mut rt);
     assert!(rt.find("connection-form-save").is_some());
@@ -977,6 +993,29 @@ fn an_open_credential_form_holds_the_only_save_button() {
     tap(&mut rt, "connection-advanced");
     settle(&mut rt);
     assert!(rt.find("connection-primary").is_some());
+}
+
+#[test]
+fn connection_errors_are_shown_once() {
+    for latest in ["Probe failed", "Save failed"] {
+        let mut s = state("apple");
+        s.boot["connectors"][3]["error"] = json!("Probe failed");
+        s.connections.error = Some(latest.into());
+        let mut rt = Runtime::new(s, whole, (480.0, 800.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        for message in ["Probe failed", latest] {
+            assert_eq!(
+                rt.elements()
+                    .iter()
+                    .filter(|element| element.text.as_deref() == Some(message))
+                    .count(),
+                1,
+                "{message}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1724,6 +1763,10 @@ fn json_import_validates_client_side_dispatches_import_and_handles_added_and_ski
     tap(&mut rt, "connection-add-mode-json");
     assert_eq!(rt.state.connections.add_mode, AddMode::Json);
     assert!(rt.find("connection-add-json").is_some());
+    assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+        node.placeholder()
+            .is_some_and(|hint| hint.lines().next() == Some("粘贴包含 mcpServers 的 JSON"))
+    }));
 
     // Invalid JSON is rejected client-side before any request leaves.
     fill(

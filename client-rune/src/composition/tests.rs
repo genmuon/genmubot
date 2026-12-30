@@ -184,6 +184,44 @@ fn direct_candidates_are_ordered_and_confined_to_current_source_and_permissions(
     );
 }
 #[test]
+fn mention_model_availability() {
+    let mut c = Catalog::new();
+    let called = trigger("@models", None, &c.scope).unwrap();
+    let options = |c: &Catalog| {
+        choices(&called, &c.context(None, false), None, None)
+            .into_iter()
+            .map(|row| (row.id, row.title))
+            .collect::<Vec<_>>()
+    };
+    c.bot["vendor"] = json!("local");
+    c.vendors = vec![json!({
+        "id":"local","engine":"codex","key_optional":true,"has_key":false,
+        "models":[{"id":"local-a","name":" "},{"id":"bad id"}],"error":"offline"
+    })];
+    assert!(options(&c).is_empty());
+    c.vendors[0]["error"] = Value::Null;
+    assert_eq!(
+        options(&c),
+        vec![("model:local-a".to_owned(), "local-a".to_owned())]
+    );
+
+    c.bot["vendor"] = json!("google");
+    c.bot["provider"] = json!("gemini");
+    c.bot["model"] = json!("google/current");
+    c.vendors = vec![json!({
+        "id":"google","engine":"gemini","hidden":["current","google/other"],
+        "models":[{"id":"current"},{"id":"other"},{"id":"visible","name":"Visible"}]
+    })];
+    assert_eq!(
+        options(&c),
+        vec![
+            ("model:current".to_owned(), "current".to_owned()),
+            ("model:visible".to_owned(), "Visible".to_owned())
+        ]
+    );
+}
+
+#[test]
 fn room_members_everyone_and_widgets_do_not_enable_models_plugins_or_files() {
     let c = Catalog::new();
     let called = trigger("@", None, &c.scope).unwrap();

@@ -424,6 +424,10 @@ pub(super) fn mailbox_grants(s: &View<'_>, k: &Kit, blocked: bool) -> El {
             el().py(8.0)
                 .child(note(tr("请更新主服务器后查看和修改邮箱的 Bot 授权。"), k))
         }))
+        .children(
+            (allowed.is_some() && !has_rows)
+                .then(|| note(tr("没有可用的 Bot"), k).role("status").py(8.0)),
+        )
         .children(has_rows.then(|| crate::theme::hairline(k)))
         .children(has_rows.then(|| crate::view::divided(k, rows).pl(10.0)))
 }

@@ -534,6 +534,7 @@ fn news_card_height(
     s: &State,
     k: &Kit,
     title: &str,
+    date: Option<&str>,
     sections: &[&[String]],
     width: f32,
     view_height: f32,
@@ -545,7 +546,14 @@ fn news_card_height(
     let inner_w = (width - 2.0 * NEWS_CARD_PAD).max(1.0);
     // Reserve space for the 28pt close button + 8pt gap in the header row.
     let title_w = (inner_w - 36.0).max(1.0);
-    let title_h = measure(title, crate::theme::title_font(s, k), title_w);
+    let face = crate::theme::title_font(s, k);
+    let mut title_h = measure(title, face, title_w);
+    if let Some(day) = date {
+        let (day_w, day_h) = rune::text::measure(day, &[], font(k, 12.0, 400.0), None);
+        if rune::text::measure(title, &[], face, None).0 + 8.0 + day_w > title_w {
+            title_h += day_h;
+        }
+    }
     let header_h = title_h.max(28.0);
     let section_inner_w = (inner_w - 2.0 * NEWS_SECTION_PAD_X).max(1.0);
     let item_w = (section_inner_w - NEWS_BULLET_INSET).max(1.0);
@@ -604,8 +612,11 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
         // The window is dragged by its title.
         .unselectable()
         .wrap_anywhere();
-    let heading = match date {
-        Some(day) => super::titled(k, heading, &day, k.c.text_muted),
+    let heading = match date.as_deref() {
+        Some(day) => super::titled_or_under(
+            heading,
+            text(day).font(font(k, 12.0, 400.0)).color(k.c.text_muted),
+        ),
         None => heading.grow(1.0).min_w(0.0),
     };
     let close = super::round_icon_button(
@@ -694,6 +705,7 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
         s,
         k,
         &title,
+        date.as_deref(),
         &[&grouped.features, &grouped.improvements],
         w,
         view[1],
@@ -874,32 +886,58 @@ mod tests {
     }
 
     #[test]
-    fn startup_opens_a_saved_workspace_directly_but_only_after_the_check() {
-        let mut rt = startup_window(Some(UpdateNotice::Checking), 1180.0);
-        rt.update(|s, _| {
-            s.snapshot_preview = true;
-            s.ready = false;
-            s.panel = None;
-        });
-        rt.frame(0.0);
-        assert!(rt.find("startup-bots").is_some());
-        assert!(rt.find("workbench-canvas").is_none());
-
-        rt.update(|s, _| {
-            s.startup_update = false;
-            s.update_notice = None;
-        });
-        rt.frame(0.0);
-        assert!(rt.find("startup-bots").is_none());
-        let elements = rt.elements();
-        for key in ["workbench-canvas", "aurora", "composer"] {
-            let element = elements
-                .iter()
-                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
-                .unwrap();
-            assert_eq!(element.opacity, 1.0, "{key}");
+    fn saved_workspace_stays_behind_the_startup_bots_until_live() {
+        for (width, checking) in [(480.0, false), (1180.0, true)] {
+            let mut rt = Runtime::new(
+                State {
+                    fixture: true,
+                    startup_update: checking,
+                    update_notice: checking.then_some(UpdateNotice::Checking),
+                    onboarding: crate::onboarding::Onboarding::desktop(),
+                    snapshot_preview: true,
+                    selected: Some("main".into()),
+                    bots: vec![json!({"id":"main","name":"Main Bot","main":true})],
+                    ..State::default()
+                },
+                crate::view::view,
+                (width, 800.0),
+                Env::new(false, 1.0),
+            );
+            let loading = |rt: &mut Runtime<State>| {
+                rt.frame(0.0);
+                assert!(rt.find("startup-bots").is_some());
+                for key in ["workbench-canvas", "composer", "onboarding-card"] {
+                    assert!(rt.find(key).is_none(), "{key}");
+                }
+            };
+            loading(&mut rt);
+            if checking {
+                rt.update(|s, _| {
+                    s.startup_update = false;
+                    s.update_notice = None;
+                });
+                loading(&mut rt);
+            }
+            rt.update(|s, _| {
+                s.onboarding = Default::default();
+                s.ready = true;
+            });
+            loading(&mut rt);
+            rt.update(|s, _| {
+                s.clear_snapshot_preview();
+                s.bots_loaded = true;
+            });
+            rt.frame(0.0);
+            assert!(rt.find("startup-bots").is_none());
+            let elements = rt.elements();
+            for key in ["workbench-canvas", "aurora", "composer"] {
+                let element = elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                    .unwrap();
+                assert_eq!(element.opacity, 1.0, "{key}");
+            }
         }
-        assert!(rt.state.snapshot_preview);
     }
 
     #[test]
@@ -1242,6 +1280,32 @@ mod tests {
                 rt.find("release-notes-section-improvements").is_some(),
                 improvements
             );
+        }
+    }
+
+    #[test]
+    fn release_date_moves_under_a_tight_title() {
+        let (version, date, lines) = release_history()
+            .iter()
+            .find(|(_, day, _)| !day.is_empty())
+            .unwrap();
+        let day = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap();
+        for width in [320.0, 1180.0] {
+            let mut state = window(None, width).state;
+            state.release_notes = Some((version.clone(), lines.clone()));
+            let rt = render(state, width);
+            let title = genmubot_client_core::i18n::t("Genmubot {0} 更新说明", &[version]);
+            let elements = rt.elements();
+            let rect = |words: &str| {
+                elements
+                    .iter()
+                    .find(|e| e.text.as_deref() == Some(words))
+                    .unwrap()
+                    .rect
+            };
+            let [_, y, _, h] = rect(&title);
+            let [_, top, _, _] = rect(&crate::view::day(&rt.state, day));
+            assert_eq!(top >= y + h - 1.0, width == 320.0, "{width}");
         }
     }
 

@@ -48,6 +48,32 @@ fn custom_api_asks_for_a_format_only_after_an_unsuccessful_save() {
 }
 
 #[test]
+fn long_name_does_not_require_a_local_key() {
+    let mut s = provider_state();
+    s.ed("providers-open", "new");
+    s.ed("vendor-url-new", "http://localhost:58351/v1");
+    s.ed("vendor-name-new", &"名".repeat(61));
+    let mut rt = runtime(s, (1180.0, 800.0));
+    assert!(rt.has_text("名称不能超过 60 个字符"));
+    rt.tap_key("vendor-save-new");
+    assert!(rt.state.actions.is_empty());
+    assert!(
+        rt.state
+            .edits
+            .get("vendor-key-new")
+            .is_none_or(|edit| !edit.focused)
+    );
+
+    let name = "名".repeat(60);
+    set_ed(&mut rt, "vendor-name-new", &name);
+    rt.tap_key("vendor-save-new");
+    assert!(
+        matches!(last_act(&rt), Some(Action::SaveVendor { body, .. })
+        if body["name"] == name && body["api_key"] == "")
+    );
+}
+
+#[test]
 fn a_saved_custom_api_keeps_its_format_until_the_address_or_key_changes() {
     let mut s = provider_state();
     s.panel_cache.get_mut("/providers").unwrap()["vendors"] = json!([{
@@ -467,6 +493,39 @@ fn a_computer_still_loading_shows_none_of_another_s_providers() {
     assert!(rt.has("provider-toggle-codex"));
     pick_computer(&mut rt, "mac-0123456789ab");
     assert!(rt.no("provider-toggle-codex"));
+}
+
+#[test]
+fn model_switches_identify_blank_and_duplicate_names() {
+    let mut s = provider_state();
+    let provider = &mut s.panel_cache.get_mut("/providers").unwrap()["providers"][0];
+    provider["models"] = json!([
+        {"id":"first","name":"Twin"},
+        {"id":"second","name":"Twin"},
+        {"id":"third","name":"  "}
+    ]);
+    provider["preferred"] = json!("third");
+    s.ed("providers-open", "codex");
+    let mut rt = runtime(s, (1180.0, 800.0));
+    let elements = rt.elements();
+    for (id, label) in [
+        ("first", "Twin"),
+        ("second", "Twin\u{2003}second"),
+        ("third", "third"),
+    ] {
+        let key = format!("provider-visible-codex-{id}");
+        let switch = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key.as_str()))
+            .unwrap();
+        assert_eq!(switch.label.as_deref(), Some(label));
+        assert!(rt.has_text(label));
+    }
+    assert!(elements.iter().any(|e| {
+        e.path.contains("provider-preferred-codex-trigger") && e.text.as_deref() == Some("third")
+    }));
+    rt.tap_key("provider-visible-codex-second");
+    assert_eq!(last_provider_op(&rt).3["hidden"], json!(["second"]));
 }
 
 #[test]
@@ -2555,6 +2614,30 @@ fn avatar_intros_follow_completed_work_without_fetching_pulls() {
         assert_eq!(rt.state.selected.as_deref(), Some("beta"));
         assert!(rt.no("bot-intro-peek"));
     }
+}
+
+#[test]
+fn intro_wraps_full_work_titles_and_summary() {
+    let mut s = state();
+    s.font_size = 21.;
+    super::bot_intro::preload(&mut s, "beta", "核对数据");
+    let mut rt = runtime(s, (1180., 800.));
+    hover(&mut rt, "bot-avatar-beta");
+    rest_on_avatar(&mut rt);
+    let line = rect(&rt, "bot-intro-text")[3];
+    let words = "核对各渠道的转化数据";
+    rt.upd(|s| {
+        super::bot_intro::preload_profile(
+            s,
+            "beta",
+            &json!({"intro":words.repeat(12), "recent":[words.repeat(4), "核对数据"]}),
+        );
+    });
+    settle_rt(&mut rt);
+    assert!(rect(&rt, "bot-intro-text")[3] > 6. * line + 1.);
+    let [_, top, _, height] = rect(&rt, "bot-intro-work-0");
+    let [_, next, _, short] = rect(&rt, "bot-intro-work-1");
+    assert!(height > short && next >= top + height - 0.5);
 }
 
 #[test]

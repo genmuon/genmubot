@@ -348,7 +348,7 @@ pub(super) fn card(s: &State, k: &Kit) -> El {
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: true })
-        .child(reader::column(body));
+        .child(reader::column(s, body));
     col()
         .key(CARD)
         .w_full()
@@ -426,7 +426,8 @@ fn conversation<'a>(
     // As in the chat: the date on the first of each day, the time alone after an hour's silence.
     let mut stamped: Option<timeline::CachedTimestamp> = None;
     for message in messages {
-        if let Some(now) = timeline::cached_timestamp(message)
+        if message["id"] == message["job"]
+            && let Some(now) = timeline::cached_timestamp(message)
             && let (Some(date), Some(hhmm), Some(minutes)) = (now.date, &now.hhmm, now.minutes)
         {
             let last = stamped.as_ref();
@@ -465,7 +466,7 @@ fn said<'a>(
         .px(12.0)
         .py(8.0)
         .gap(4.0)
-        .radius(radius::LG)
+        .radius(radius::MD)
         .child(
             text(name(bot))
                 .font(font(k, 12.0, 600.0))
@@ -726,6 +727,27 @@ pub(crate) mod fixture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exchange_turns_keep_their_date_and_corners() {
+        let s = State::default();
+        let k = crate::theme::kit(false);
+        let messages = [
+            json!({"id":"a","job":"a","bot":"one","created_at":"2026-11-05T12:00:00Z"}),
+            json!({"id":"a:answer","job":"a","bot":"two","created_at":"2026-11-06T12:00:00Z"}),
+            json!({"id":"b","job":"b","bot":"one","created_at":"2026-11-06T12:01:00Z"}),
+        ];
+        let list = conversation(&s, &k, &messages, false, &|_| None);
+        let rows = &list.children;
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[1].key.as_deref(), Some("exchange-a"));
+        assert_eq!(rows[2].key.as_deref(), Some("exchange-a:answer"));
+        assert_eq!(rows[4].key.as_deref(), Some("exchange-b"));
+        for row in [&rows[1], &rows[2]] {
+            let bubble = row.children.last().unwrap();
+            assert_eq!(bubble.vis.radii(), [radius::MD; 4]);
+        }
+    }
 
     #[test]
     fn a_failed_refresh_keeps_what_the_window_shows_and_a_first_failure_does_not() {

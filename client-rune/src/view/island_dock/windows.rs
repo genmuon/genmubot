@@ -1248,6 +1248,7 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
             s,
             &k,
             size,
+            zoom,
             [0., 0.],
             wk,
         ));
@@ -1321,6 +1322,7 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
         .hover(theme::hover_fill(k))
         .press(k.c.pressed)
         .radius(ISLAND / 2.0)
+        .focus_ring(1.5, -1.5, k.c.border_focus)
         .center_y()
         .h(ISLAND)
         .grow(1.0)
@@ -1358,7 +1360,6 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
     } else {
         face
     };
-    let face = theme::focus_ring(k, face, ISLAND / 2.0);
     if folded {
         let notice = shelf_badge(s, id, k, BadgeStyle::Dot);
         return row()
@@ -1397,7 +1398,7 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
         .radius(ISLAND / 2.0)
         .fill(theme::sheet(s, k))
         .group_opacity(0.0, 1.0)
-        .group_focus_within("widget-island-pill")
+        .group_focus_within("widget-compact")
         .child(act(
             "widget-compact-dock",
             "放回侧边栏",
@@ -3746,6 +3747,39 @@ mod tests {
         rt.with_window(&key, |w| press(w, "sidebar-search"))
             .unwrap();
         assert_eq!(rt.state.panel.as_deref(), Some("search"));
+    }
+
+    #[test]
+    fn compact_focus_stays_visible() {
+        let (mut rt, _) = opened(crate::fixtures::mail_inbox, "fixture-mail");
+        for mode in [Mode::Island, Mode::Icon] {
+            rt.update(|s, tx| change_mode(s, "fixture-mail", mode, tx));
+            rt.frame(0.);
+            let key = rt.shared_window_keys()[0].to_owned();
+            rt.with_window(&key, |w| {
+                w.window_focus(true);
+                w.pointer_leave();
+                w.frame(0.);
+                let face = w.presented("widget-face").unwrap().0;
+                for keyboard in [false, true] {
+                    w.update(move |_, tx| tx.focus("widget-face", keyboard));
+                    w.frame(0.);
+                    w.settle_all();
+                    w.frame(0.);
+                    if mode == Mode::Island && keyboard {
+                        assert!(painted_face(w, "widget-compact-dock").is_some());
+                    }
+                    let inside = w.instances.iter().any(|i| {
+                        i.params[1] == rune::render::KIND_RECT
+                            && i.rect == face
+                            && i.border[3] > 0.
+                            && i.fill == [0.; 4]
+                    });
+                    assert_eq!(inside, keyboard, "{mode:?}");
+                }
+            })
+            .unwrap();
+        }
     }
 
     #[test]

@@ -2096,6 +2096,30 @@ fn the_side_panel_draws_no_empty_row_above_the_bot() {
     rt.shown(&["chat-side-title"]);
 }
 
+#[test]
+fn an_offline_computer_keeps_its_status_beside_a_long_name() {
+    let name = "Studio with a very long computer name and a long room number";
+    let rt = open_rt((1440.0, 900.0), |s| {
+        fixtures::chat_dev_corner(s);
+        let bot = s.selected.as_deref().unwrap();
+        let path = crate::view::dev_context_path(bot, s.thread.as_deref());
+        s.panel_cache.get_mut(&path).unwrap()["node"] = json!({"name":name, "online":false});
+    });
+    let nodes = rt.elements();
+    let chip = nodes
+        .iter()
+        .find(|e| e.key.as_deref() == Some("dev-capsule-node"))
+        .unwrap();
+    assert!(
+        chip.label
+            .as_deref()
+            .is_some_and(|label| label.contains(name))
+    );
+    assert!(nodes.iter().any(
+        |e| e.path.starts_with(&chip.path) && e.text.as_deref() == Some(tr("不在线").as_str())
+    ));
+}
+
 /// Opening the side panel, on any tab and however wide, moves nothing in the toolbar.
 #[test]
 fn the_toolbar_stays_as_it_is_when_the_side_panel_opens() {
@@ -2370,6 +2394,18 @@ fn the_phone_s_drawer_has_what_waits_and_the_files_and_makes_way_for_a_choice() 
     }
     let drawer = rect(&rt, "chat-side");
     assert!(places[10][1] + places[10][3] <= drawer[1] + drawer[3]);
+    for (key, action, name) in [
+        ("chat-side-file-a", tr("打开"), "报价.pdf"),
+        ("chat-side-file-b", tr("下载"), "素材.rar"),
+        ("chat-side-doc-mine/周报.md", tr("打开"), "周报.md"),
+    ] {
+        let label = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.label);
+        assert_eq!(label, Some(format!("{action} {name}")));
+    }
 
     rt.tap_key("chat-side-waiting-1");
     assert!(rt.no("chat-side") && rt.panel().is_none());
@@ -2999,8 +3035,10 @@ fn sidebar_room_names_the_bot_beside_each_task() {
 fn sidebar_questions_open_in_place_and_only_show_the_latest_pending_decision() {
     let mut rt = open_rt((1280., 900.), |s| {
         fixtures::questions(s);
+        s.messages.last_mut().unwrap()["entry"] = json!(41);
         let mut last = s.messages.last().unwrap().clone();
         last["id"] = json!("other-event");
+        last["entry"] = json!(42);
         s.messages.push(last);
     });
     rt.tap_key("chat-side-toggle");
@@ -3013,6 +3051,7 @@ fn sidebar_questions_open_in_place_and_only_show_the_latest_pending_decision() {
     );
     rt.tap_key("chat-side-waiting-0");
     assert!(rt.state.search.location.is_none());
+    assert_eq!(rt.state.search.highlight.unwrap().0, 42);
     rt.tap_key("chat-side-waiting");
     assert!(rt.no("chat-side-waiting-0"));
 }

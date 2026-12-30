@@ -445,6 +445,21 @@ fn submit_create(s: &mut State) {
             edit_form(s, |f| &mut f.title)
         });
     }
+    if form.date.text.trim().is_empty() {
+        return super::super::field::ask_for(s, "calendar-create-date", |s| {
+            edit_form(s, |f| &mut f.date)
+        });
+    }
+    if !form.all_day && form.start.text.trim().is_empty() {
+        return super::super::field::ask_for(s, "calendar-create-start", |s| {
+            edit_form(s, |f| &mut f.start)
+        });
+    }
+    if !form.all_day && form.end.text.trim().is_empty() {
+        return super::super::field::ask_for(s, "calendar-create-end", |s| {
+            edit_form(s, |f| &mut f.end)
+        });
+    }
     match build_create_payload(form, c.calendar_id.as_deref()) {
         Ok(body) => send(s, EVENTS, body, None),
         Err(error) => {
@@ -952,6 +967,42 @@ mod tests {
         }
         assert!(!writes("/connector-widgets/calendar"));
         assert!(!writes("/connector-widgets/calendar?week_offset=1"));
+    }
+
+    #[test]
+    fn calendar_marks_the_first_missing_date_or_time() {
+        for (date, start, key, index) in [
+            (" ", "", "calendar-create-date", 1),
+            ("2026-04-10", " ", "calendar-create-start", 2),
+            ("2026-04-10", "09:00", "calendar-create-end", 3),
+        ] {
+            let mut s = State {
+                ready: true,
+                ..State::default()
+            };
+            create(&mut s, "calendar");
+            let Mode::Create(form) = &mut s.connector_widgets.calendar_card.mode else {
+                panic!()
+            };
+            form.title = TextEdit::new("Review");
+            form.date = TextEdit::new(date);
+            form.start = TextEdit::new(start);
+            form.end = TextEdit::new("");
+            submit_create(&mut s);
+            let Mode::Create(form) = &s.connector_widgets.calendar_card.mode else {
+                panic!()
+            };
+            assert!(crate::view::field::marked(&s, key, form.fields()[index]));
+            assert!(!writing(&s));
+
+            let Mode::Create(form) = &mut s.connector_widgets.calendar_card.mode else {
+                unreachable!()
+            };
+            form.date = TextEdit::new("2026-04-10");
+            form.all_day = true;
+            submit_create(&mut s);
+            assert!(writing(&s));
+        }
     }
 
     #[test]

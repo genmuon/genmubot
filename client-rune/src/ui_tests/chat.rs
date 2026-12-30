@@ -381,6 +381,24 @@ fn a_group_offers_queue_and_supplement_while_its_members_speak() {
         settle_rt(rt);
     };
     assert!(rt.has("queue-edit-pending"));
+    if !cfg!(any(target_os = "ios", target_os = "android")) {
+        rt.tap_key("input");
+        key_mods(
+            &mut rt,
+            Key::Enter,
+            Mods {
+                alt: true,
+                ..Mods::default()
+            },
+        );
+        assert!(matches!(
+            rt.state.actions.pop(),
+            Some(Action::Send {
+                origin: SendOrigin::QueuedComposer,
+                ..
+            })
+        ));
+    }
     open(&mut rt);
     rt.tap_key("composer-queue");
     assert!(matches!(

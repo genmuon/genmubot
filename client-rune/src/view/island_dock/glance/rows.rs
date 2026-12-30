@@ -89,7 +89,6 @@ impl RowQuote {
 
 #[derive(Clone)]
 enum Visit {
-    OpenPane,
     Bot(String),
     Collaboration(String),
     Letter(MailRef, Scope),
@@ -495,12 +494,9 @@ fn collect_reply_rows(ctx: (&str, &str, &Value, bool, usize), node: &Value, out:
             );
         }
         Some("progress" | "ring") => {
-            let (v, m) = (reply_val(&p["value"]), reply_val(&p["max"]));
-            pair(
-                out,
-                reply_val(&p["label"]),
-                if m.is_empty() { v } else { format!("{v}/{m}") },
-            );
+            let share = genmubot_widget::reply::share_values(p)
+                .map_or_else(|| "—".to_owned(), |(v, m)| format!("{v}/{m}"));
+            pair(out, reply_val(&p["label"]), share);
         }
         Some("text") => raw_line(out, &reply_val(&p["value"])),
         _ => {
@@ -697,36 +693,27 @@ pub(super) fn list(s: &State, id: &str, limit: usize) -> Vec<Row> {
 }
 
 impl Row {
-    pub(in crate::view::island_dock) fn open_pane(title: String) -> Self {
-        Self {
-            title,
-            detail: String::new(),
-            end: String::new(),
-            item: None,
-            visit: Visit::OpenPane,
-        }
+    pub(super) fn is_file(&self) -> bool {
+        matches!(&self.visit, Visit::Resource(f) if f["kind"] != "folder")
     }
+
     pub(super) fn opens_chat(&self) -> bool {
         matches!(self.visit, Visit::Collaboration(_))
     }
 
     pub(in crate::view::island_dock) fn visit(&self, s: &mut State, id: &str) {
-        match &self.visit {
-            Visit::OpenPane => return show(s, id),
-            Visit::Bot(bid) => {
-                if s.work_bots()
-                    .any(|b| b["id"].as_str() == Some(bid.as_str()) && work_bot(b))
-                {
-                    s.select_bot(bid.clone());
-                    if !s.fixture {
-                        crate::desktop::return_to_window();
-                    }
-                } else {
-                    show(s, BOT);
+        if let Visit::Bot(bid) = &self.visit {
+            if s.work_bots()
+                .any(|b| b["id"].as_str() == Some(bid.as_str()) && work_bot(b))
+            {
+                s.select_bot(bid.clone());
+                if !s.fixture {
+                    crate::desktop::return_to_window();
                 }
-                return;
+            } else {
+                show(s, BOT);
             }
-            _ => {}
+            return;
         }
         if !allowed(s, id) {
             return;
@@ -741,7 +728,7 @@ impl Row {
         }
         s.island_dock.glance.dismiss();
         match &self.visit {
-            Visit::OpenPane | Visit::Bot(_) => unreachable!(),
+            Visit::Bot(_) => unreachable!(),
             Visit::Collaboration(room) => {
                 if s.bots
                     .iter()

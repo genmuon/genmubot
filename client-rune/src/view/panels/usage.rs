@@ -95,14 +95,18 @@ fn number(data: &Value, name: &str) -> u64 {
     data[name].as_u64().unwrap_or_default()
 }
 
+fn reported(value: &Value, format: impl FnOnce(u64) -> String) -> String {
+    value.as_u64().map_or_else(|| "—".into(), format)
+}
+
 pub(crate) fn scan_status(s: &State, k: &Kit, compact: bool) -> Option<El> {
     let report = &s.usage.report;
     (report["scanning"] == true && s.usage.error.is_none() && !s.usage.storage).then(|| {
         let label = format!(
             "{}\u{2003}{}\u{2003}{}",
             tr("正在统计"),
-            count(number(report, "done")),
-            count(number(report, "total")),
+            reported(&report["done"], count),
+            reported(&report["total"], count),
         );
         row()
             .key("usage-scanning")
@@ -456,7 +460,13 @@ fn report<H: Host>(
                 body = body.child(crate::view::loading(k).key("usage-loading"));
             }
         }
-    } else if number(totals, "requests") == 0 && number(totals, "runs") == 0 {
+    } else if ["requests", "runs", "tokens"]
+        .iter()
+        .all(|key| number(totals, key) == 0)
+        && ["requests", "runs"]
+            .iter()
+            .any(|key| totals[key].as_u64() == Some(0))
+    {
         // This workbench's own report is empty; the team's departments below say what was used,
         // so "none" above them would read as the whole team's.
         if departments.is_none() || report["scanning"] == true {
@@ -672,7 +682,7 @@ fn overview(s: &State, priced: bool, currency: &Currency<'_>, k: &Kit, width: f3
     lines.push(line(
         "usage-total",
         tr("Token 合计"),
-        compact(number(totals, "tokens") as f64),
+        reported(&totals["tokens"], |n| compact(n as f64)),
     ));
     if priced {
         let unpriced = unpriced_tokens(report);
@@ -687,7 +697,11 @@ fn overview(s: &State, priced: bool, currency: &Currency<'_>, k: &Kit, width: f3
     let requests = number(totals, "requests");
     let runs = number(totals, "runs");
     if requests > 0 || runs == 0 {
-        lines.push(line("usage-requests", tr("请求次数"), count(requests)));
+        lines.push(line(
+            "usage-requests",
+            tr("请求次数"),
+            reported(&totals["requests"], count),
+        ));
     }
     if runs > 0 {
         lines.push(line("usage-runs", tr("运行次数"), count(runs)));
@@ -714,8 +728,8 @@ fn bot_usage<H: Host>(s: &State, k: &Kit) -> Option<El> {
                 key: format!("usage-bot-{i}"),
                 cells: vec![
                     name.to_owned(),
-                    count(number(bot, "runs")),
-                    compact(number(bot, "tokens") as f64),
+                    reported(&bot["runs"], count),
+                    reported(&bot["tokens"], |n| compact(n as f64)),
                 ],
                 bar: None,
             }
@@ -912,24 +926,6 @@ fn budget_card<H: Host>(h: &H, k: &Kit) -> El {
         .and_then(|b| b["warn_percent"].as_u64())
         .map(|v| v.clamp(1, 100))
         .unwrap_or(80);
-    let daily_spent = budget
-        .and_then(|b| b["daily_spent_usd"].as_f64())
-        .unwrap_or(0.0)
-        .max(0.0);
-    let monthly_spent = budget
-        .and_then(|b| b["monthly_spent_usd"].as_f64())
-        .unwrap_or(0.0)
-        .max(0.0);
-    let daily_pct = budget
-        .and_then(|b| b["daily_percent"].as_u64())
-        .unwrap_or_else(|| {
-            daily_limit.map_or(0, |limit| ((daily_spent / limit) * 100.0).round() as u64)
-        });
-    let monthly_pct = budget
-        .and_then(|b| b["monthly_percent"].as_u64())
-        .unwrap_or_else(|| {
-            monthly_limit.map_or(0, |limit| ((monthly_spent / limit) * 100.0).round() as u64)
-        });
     let alert = budget.and_then(|b| b["alert"].as_str()).unwrap_or("none");
     let has_budget = daily_limit.is_some() || monthly_limit.is_some();
     let editing = s.usage.budget_editing && h.is_main();
@@ -1014,21 +1010,31 @@ fn budget_card<H: Host>(h: &H, k: &Kit) -> El {
         );
     }
 
-    let progress_row = |key: &str, title: &str, spent: f64, limit: f64, pct: u64| {
-        let color = if pct >= 100 {
-            crate::theme::danger(k)
-        } else if pct >= warn_percent {
-            k.c.warning.fg
-        } else {
-            k.c.bg_accent
+    let progress_row = |key: &str, title: &str, limit: f64, amount: &str, percent: &str| {
+        let spent = budget
+            .and_then(|b| b[amount].as_f64())
+            .filter(|v| *v >= 0.0);
+        let pct = spent.map(|v| {
+            budget
+                .and_then(|b| b[percent].as_u64())
+                .unwrap_or_else(|| ((v / limit) * 100.0).round() as u64)
+        });
+        let color = match pct {
+            Some(p) if p >= 100 => crate::theme::danger(k),
+            Some(p) if p >= warn_percent => k.c.warning.fg,
+            _ => k.c.bg_accent,
         };
         let label = tr(title);
-        let figure = format!(
-            "{}\u{2003}{}\u{2003}{}%",
-            currency.amount(spent, 2),
-            currency.amount(limit, 2),
-            pct
-        );
+        let limit = currency.amount(limit, 2);
+        let figure = match spent.zip(pct) {
+            Some((v, p)) => format!("{}\u{2003}{limit}\u{2003}{p}%", currency.amount(v, 2)),
+            None => format!("—\u{2003}{limit}"),
+        };
+        let figure_text = if spent.is_some() {
+            text(&figure)
+        } else {
+            text(&figure).label(format!("{}, {limit}", tr("未知")))
+        };
         col()
             .key(key)
             .w_full()
@@ -1044,42 +1050,44 @@ fn budget_card<H: Host>(h: &H, k: &Kit) -> El {
                     .center_y()
                     .child(text(&label).font(font(k, 13.0, 500.0)).color(k.c.text_base))
                     .child(
-                        text(&figure)
+                        figure_text
                             .wrap_anywhere()
                             .min_w(0.0)
                             .shrink()
                             .font(tnum(font(k, 13.0, 400.0)))
-                            .color(if pct >= warn_percent {
+                            .color(if pct.is_some_and(|p| p >= warn_percent) {
                                 color
                             } else {
                                 k.c.text_weak
                             }),
                     ),
             )
-            .child(crate::view::parts::progress(
-                k,
-                (pct as f32 / 100.0).clamp(0.0, 1.0),
-                color,
-                format!("{label} {figure}"),
-            ))
+            .children(pct.map(|p| {
+                crate::view::parts::progress(
+                    k,
+                    (p as f32 / 100.0).clamp(0.0, 1.0),
+                    color,
+                    format!("{label} {figure}"),
+                )
+            }))
     };
 
     if let Some(limit) = daily_limit {
         rows.push(progress_row(
             "usage-budget-daily",
             "每日预算",
-            daily_spent,
             limit,
-            daily_pct,
+            "daily_spent_usd",
+            "daily_percent",
         ));
     }
     if let Some(limit) = monthly_limit {
         rows.push(progress_row(
             "usage-budget-monthly",
             "每月预算",
-            monthly_spent,
             limit,
-            monthly_pct,
+            "monthly_spent_usd",
+            "monthly_percent",
         ));
     }
 
@@ -1293,7 +1301,7 @@ fn today<H: Host>(s: &State, k: &Kit) -> Option<El> {
                 cells: vec![
                     bot["name"].as_str().unwrap_or("Bot").to_owned(),
                     doing,
-                    count(number(bot, "runs")),
+                    reported(&bot["runs"], count),
                     tokens,
                 ],
                 bar: None,
@@ -1339,7 +1347,6 @@ fn limit_group(group: &Value, k: &Kit) -> El {
         .children(group.list("rows").iter().enumerate().map(|(i, value)| {
             let (left, low) = left_of(value, k);
             let label = value["label"].as_str().unwrap_or("");
-            let remaining = t("剩 {0}%", &[&left.to_string()]);
             // When it resets rides on the window's own line, not one of its own.
             let label = match value.str_nonempty("reset") {
                 Some(reset) => format!("{label}\u{2003}{reset}"),
@@ -1363,29 +1370,36 @@ fn limit_group(group: &Value, k: &Kit) -> El {
                                 .wrap_anywhere(),
                         )
                         .child(
-                            text(&remaining)
+                            remaining_text(left, |pct| t("剩 {0}%", &[pct]))
                                 .font(tnum(font(k, 12.0, 500.0)))
                                 .color(low.unwrap_or(k.c.text_base)),
                         ),
                 )
-                .child(crate::view::parts::progress(
-                    k,
-                    left as f32 / 100.0,
-                    low.unwrap_or(color),
-                    format!("{name} {label}"),
-                ))
+                .children(left.map(|pct| {
+                    crate::view::parts::progress(
+                        k,
+                        pct as f32 / 100.0,
+                        low.unwrap_or(color),
+                        format!("{name} {label}"),
+                    )
+                }))
         }))
 }
 
+fn remaining_text(left: Option<i64>, remaining: impl FnOnce(&str) -> String) -> El {
+    match left {
+        Some(pct) => text(remaining(&pct.to_string())),
+        None => text("—").label(tr("未知")),
+    }
+}
+
 /// What is left of a window, 0 to 100, and the ink it takes once low.
-fn left_of(window: &Value, k: &Kit) -> (i64, Option<Color>) {
-    let left = window["left"].as_i64().unwrap_or_default().clamp(0, 100);
-    let low = if left <= 10 {
-        Some(crate::theme::danger(k))
-    } else if left <= 25 {
-        Some(k.c.warning.fg)
-    } else {
-        None
+fn left_of(window: &Value, k: &Kit) -> (Option<i64>, Option<Color>) {
+    let left = window["left"].as_i64().map(|pct| pct.clamp(0, 100));
+    let low = match left {
+        Some(0..=10) => Some(crate::theme::danger(k)),
+        Some(11..=25) => Some(k.c.warning.fg),
+        _ => None,
     };
     (left, low)
 }
@@ -1459,13 +1473,14 @@ fn limit_list_with(
             .align(rune::Align::End)
             .max_lines(1);
         let figure = row().min_w(figure_min_w).justify_end().child(
-            text(remaining(&left.to_string()))
+            remaining_text(left, &remaining)
                 .font(figure_font)
                 .color(low.unwrap_or(k.c.text_base))
                 .max_lines(1),
         );
-        let bar =
-            crate::view::parts::progress(k, left as f32 / 100.0, color, format!("{name} {label}"));
+        let bar = left.map(|pct| {
+            crate::view::parts::progress(k, pct as f32 / 100.0, color, format!("{name} {label}"))
+        });
         let line = if stacked {
             col()
                 .gap(10.0)
@@ -1477,13 +1492,13 @@ fn limit_list_with(
                         .child(crate::view::titled_or_under(heading, reset))
                         .child(figure),
                 )
-                .child(bar)
+                .children(bar)
         } else {
             row()
                 .gap(16.0)
                 .center_y()
                 .child(heading.w(170.0))
-                .child(el().grow(1.0).min_w(0.0).child(bar))
+                .child(el().grow(1.0).min_w(0.0).children(bar))
                 .child(reset.w(reset_w))
                 .child(figure)
         };
@@ -1805,9 +1820,6 @@ fn table_row(
             32.0
         })
         .gap(6.0);
-    if !header {
-        line = line.hover(crate::theme::hover_fill(k));
-    }
     for (i, value) in cells.iter().enumerate() {
         let role = if header {
             "columnheader"
@@ -1830,10 +1842,12 @@ fn table_row(
         if i > 0 {
             line = line.child(crate::theme::column_rule(k, 0.0));
             // Only the live status is prose. Preserve every digit in numeric columns.
-            let words = if !header && cells.len() == 4 && i == 1 {
-                words.max_lines(1).help(value.clone())
-            } else {
+            let words = if cells.len() != 4 || i != 1 {
+                words.align(Align::End).wrap_anywhere()
+            } else if header {
                 words.wrap_anywhere()
+            } else {
+                words.max_lines(1).help_when_truncated(value.clone())
             };
             line = line.child(
                 row()
@@ -1848,7 +1862,7 @@ fn table_row(
         let words = if header {
             words.wrap_anywhere()
         } else {
-            words.max_lines(1).help(value.clone())
+            words.max_lines(1).help_when_truncated(value.clone())
         };
         let mut name = row().gap(6.0).center_y().min_w(0.0);
         if let Some(mark) = mark.take() {

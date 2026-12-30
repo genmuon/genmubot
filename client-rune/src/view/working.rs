@@ -3,6 +3,7 @@
 //! words of its own; the caller's status or label is what a reader hears.
 use super::*;
 use crate::theme;
+use genmubot_client_core::i18n::t;
 use rune::{Beat, Curve, Easing, Icon, LineCap, LoopSpec, Sequence, Shape, Transition};
 
 /// A node of any of these marks: a round tile an icon fits in.
@@ -378,66 +379,14 @@ pub(crate) struct Track<'a> {
 pub(crate) const FAN: usize = 4;
 const PITCH: f32 = 16.0;
 const SWEEP: f32 = 22.0;
-const BAR: f32 = 72.0;
 
-/// A subtask does not say how far along it is, so its bar creeps: quickly at first, then ever
-/// slower, and only its end fills it. Three paces, so the bars do not move as one.
-const CREEP: [[Beat; 5]; 3] = [
-    [
-        Beat::new(0.0).translate(-BAR, 0.0),
-        Beat::new(1.4)
-            .translate(-BAR * 0.62, 0.0)
-            .easing(Easing::EASE_OUT),
-        Beat::new(5.0)
-            .translate(-BAR * 0.4, 0.0)
-            .easing(Easing::EASE_OUT),
-        Beat::new(16.0)
-            .translate(-BAR * 0.24, 0.0)
-            .easing(Easing::EASE_OUT),
-        Beat::new(60.0)
-            .translate(-BAR * 0.1, 0.0)
-            .easing(Easing::EASE_OUT),
-    ],
-    [
-        Beat::new(0.0).translate(-BAR, 0.0),
-        Beat::new(1.0)
-            .translate(-BAR * 0.5, 0.0)
-            .easing(Easing::EASE_OUT),
-        Beat::new(4.0)
-            .translate(-BAR * 0.3, 0.0)
-            .easing(Easing::EASE_OUT),
-        Beat::new(14.0)
-            .translate(-BAR * 0.18, 0.0)
-            .easing(Easing::EASE_OUT),
-        Beat::new(60.0)
-            .translate(-BAR * 0.08, 0.0)
-            .easing(Easing::EASE_OUT),
-    ],
-    [
-        Beat::new(0.0).translate(-BAR, 0.0),
-        Beat::new(1.8)
-            .translate(-BAR * 0.72, 0.0)
-            .easing(Easing::EASE_OUT),
-        Beat::new(6.0)
-            .translate(-BAR * 0.5, 0.0)
-            .easing(Easing::EASE_OUT),
-        Beat::new(18.0)
-            .translate(-BAR * 0.3, 0.0)
-            .easing(Easing::EASE_OUT),
-        Beat::new(60.0)
-            .translate(-BAR * 0.14, 0.0)
-            .easing(Easing::EASE_OUT),
-    ],
-];
-
-/// Subtasks at work side by side: the Bot's node fans out to a track each, a bar creeps along
-/// while one runs and fills when it ends, its line then lights through to the count of those
-/// finished, and the count turns to a tick once all are. `key` names the run of subtasks, so a
-/// new one draws afresh.
+/// A subtask reports a state, never a fraction. Only completed tracks connect to the count.
+/// The count includes tracks outside the visible group.
 pub(crate) fn fan(k: &Kit, key: &str, tracks: &[Track], reduced: bool) -> El {
     let total = tracks.len();
     let finished = tracks.iter().filter(|t| t.done).count();
-    let all = finished == total && tracks.iter().all(|t| !t.failed);
+    let failed = tracks.iter().filter(|t| t.failed).count();
+    let all = finished == total && failed == 0;
     let shown = &tracks[total.saturating_sub(FAN)..];
     let height = (shown.len() as f32 * PITCH).max(NODE + 2.0);
     let mid = height / 2.0;
@@ -482,16 +431,15 @@ pub(crate) fn fan(k: &Kit, key: &str, tracks: &[Track], reduced: bool) -> El {
         if track.done && !track.failed {
             home = home.child(drawn(sweep(i, true, ink).key(format!("home-{i}")), 0.3));
         }
-        let mut fill = el()
-            .key(format!("fill-{i}"))
-            .size(BAR, 4.0)
-            .radius(theme::radius::PILL)
-            .fill(ink);
-        if !track.done && !track.failed && !reduced {
-            fill = fill.sequence(Sequence::new(&CREEP[i % CREEP.len()]));
-        } else if !track.done && !track.failed {
-            fill = fill.offset(-BAR * 0.5, 0.0);
-        }
+        let status = if track.failed {
+            rune::icon(&icons::CIRCLE_ALERT, 14.0).color(ink)
+        } else if track.done {
+            rune::icon(&icons::CHECK, 14.0).color(ink)
+        } else if reduced {
+            rune::icon(&icons::CLOCK, 14.0).color(ink)
+        } else {
+            parts::spinner(k, 14.0)
+        };
         lanes = lanes.child(
             row()
                 .h(PITCH)
@@ -505,13 +453,7 @@ pub(crate) fn fan(k: &Kit, key: &str, tracks: &[Track], reduced: bool) -> El {
                         k.c.icon_base
                     },
                 ))
-                .child(
-                    el().size(BAR, 4.0)
-                        .radius(theme::radius::PILL)
-                        .fill(grey)
-                        .clip_rounded(theme::radius::PILL)
-                        .child(fill),
-                ),
+                .child(status.key(format!("status-{i}"))),
         );
     }
     let node = |fill| {
@@ -535,19 +477,31 @@ pub(crate) fn fan(k: &Kit, key: &str, tracks: &[Track], reduced: bool) -> El {
             .key("fan-all")
             .child(rune::icon(&icons::CHECK, 14.0).color(k.c.submit_icon)))
     } else {
-        node(theme::hover_fill(k)).key("fan-count").child(
-            text(finished.to_string())
-                .key(format!("fan-count-{finished}"))
-                .font(theme::tnum(font(k, 12.0, 600.0)))
-                .color(k.c.text_base)
-                .transition(Transition::none()),
-        )
+        row()
+            .h(NODE + 2.0)
+            .px(6.0)
+            .radius(theme::radius::PILL)
+            .center()
+            .fill(theme::hover_fill(k))
+            .key("fan-count")
+            .child(
+                text(format!("{finished}/{total}"))
+                    .key(format!("fan-count-{finished}"))
+                    .font(theme::tnum(font(k, 12.0, 600.0)))
+                    .color(k.c.text_base)
+                    .transition(Transition::none()),
+            )
     };
+    let mut status = format!("{} {finished}/{total}", tr("已完成"));
+    if failed > 0 {
+        let failures = t("{0} 步失败", &[&failed.to_string()]);
+        status.push_str(&format!(", {failures}"));
+    }
     row()
         .key(format!("working-fan-{key}"))
         .center_y()
         .role("status")
-        .label(format!("{} {finished}/{total}", tr("处理子任务")))
+        .label(status)
         .child(
             node(k.c.bg_accent).child(rune::icon(&panels::icons::BOT, 14.0).color(k.c.submit_icon)),
         )
@@ -638,8 +592,15 @@ pub(crate) fn ticks(
 ) -> El {
     let value = value.clamp(0.0, 1.0);
     let count = count.max(1);
-    let filled = (value * count as f32).round() as usize;
-    let whole = filled == count;
+    // Keep the flat endpoints and the completion animation for actual endpoints.
+    let whole = value == 1.0;
+    let filled = if whole {
+        count
+    } else if value > 0.0 && count > 1 {
+        ((value * count as f32).round() as usize).clamp(1, count - 1)
+    } else {
+        0
+    };
     let mut bar = row()
         .role("progressbar")
         .label(label)
@@ -681,6 +642,47 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_running_fan_reports_only_the_number_actually_done() {
+        for reduced in [false, true] {
+            let mut rt = rune::Runtime::new(
+                reduced,
+                |reduced, _| {
+                    let track = |done, failed| Track {
+                        kind: "subtask",
+                        said: "Check".into(),
+                        done,
+                        failed,
+                    };
+                    fan(
+                        &crate::theme::kit(false),
+                        "sample",
+                        &[track(true, false), track(false, false), track(false, true)],
+                        *reduced,
+                    )
+                },
+                (300., 100.),
+                rune::Env::new(false, 1.0),
+            );
+            rt.frame(0.);
+            rt.frame(60.);
+            let words: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+            assert!(words.iter().any(|w| w == "1/3"), "{words:?}");
+            assert!(rt.find("fan-all").is_none());
+            assert!(rt.find("home-0").is_some() && rt.find("home-1").is_none());
+            assert!(rt.find("status-1").is_some());
+            assert!(rt.find("fill-1").is_none());
+            let status = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("working-fan-sample"))
+                .unwrap()
+                .label
+                .unwrap();
+            assert!(status.contains(&t("{0} 步失败", &["1"])), "{status}");
+        }
+    }
+
+    #[test]
     fn subtasks_fan_out_only_while_several_end_the_run() {
         let step = |kind: &str, status: &str| json!({"kind":kind,"text":"x","status":status});
         let one = [step("read", "done"), step("subtask", "running")];
@@ -700,6 +702,30 @@ mod tests {
             step("edit", "running"),
         ];
         assert!(side_by_side(&moved_on).is_none());
+    }
+
+    #[test]
+    fn download_ticks_stay_in_progress_until_the_last_percent() {
+        for (value, head) in [(0.0, None), (0.01, Some(0)), (0.99, Some(38)), (1.0, None)] {
+            let mut rt = rune::Runtime::new(
+                value,
+                |value, _| {
+                    let k = crate::theme::kit(false);
+                    ticks(&k, *value, 40, k.c.bg_accent, "Update".into(), true)
+                },
+                (280., 40.),
+                rune::Env::new(false, 1.0),
+            );
+            rt.frame(0.);
+            let heights: Vec<_> = rt
+                .elements()
+                .into_iter()
+                .filter(|e| e.key.as_deref().is_some_and(|key| key.starts_with("tick-")))
+                .map(|e| e.rect[3])
+                .collect();
+            assert_eq!(heights.len(), 40);
+            assert_eq!(heights.iter().position(|&h| h == TALL), head, "{value}");
+        }
     }
 
     #[test]

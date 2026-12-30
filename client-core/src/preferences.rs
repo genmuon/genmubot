@@ -32,6 +32,8 @@ const NAVIGATION_KEYS: &[&str] = &[
 /// What was typed into pages, tables and spreadsheets and is not on the server yet. Beside the
 /// navigation: an earlier version of the app drops all of that for one key it does not know.
 const UNSENT: &str = "unsent";
+// Keep new device fields beside navigation so older readers can still load the drafts.
+const ROUTINE_FILTER: &str = "routineFilter";
 
 /// The appearance a screen needs before the primary answers, where this device saves
 /// downloads (a path of its own, never the primary's), which owner-bar keys this device pins,
@@ -203,6 +205,7 @@ impl Preferences {
             }),
             "navigation" => valid_navigation(value),
             UNSENT => value.is_object(),
+            ROUTINE_FILTER => value.is_string(),
             "look" => {
                 // The colour settings one theme replaced; they would void the rest.
                 if let Some(look) = value.as_object_mut() {
@@ -228,8 +231,10 @@ impl Preferences {
             .filter(|value| valid_navigation(value))
             .cloned()
             .unwrap_or_else(|| Value::Object(Map::new()));
-        if let Some(unsent) = self.values.get(UNSENT) {
-            navigation[UNSENT] = unsent.clone();
+        for key in [UNSENT, ROUTINE_FILTER] {
+            if let Some(value) = self.values.get(key) {
+                navigation[key] = value.clone();
+            }
         }
         navigation
     }
@@ -259,17 +264,29 @@ impl Preferences {
                 look.as_object_mut().map(|o| o.remove("colourTheme"));
             }
         }
-        let unsent = snapshot.get(UNSENT);
-        self.write(scope, &navigation_preferences(snapshot), look, unsent)
+        self.write(
+            scope,
+            &navigation_preferences(snapshot),
+            look,
+            snapshot.get(UNSENT),
+            snapshot.get(ROUTINE_FILTER),
+        )
     }
 
     /// Save only what was typed: the rest of `snapshot` is no news while the server is away.
     pub fn save_typed(&mut self, scope: &PreferenceScope, snapshot: &Value) -> io::Result<()> {
-        let mut navigation = navigation_preferences(&self.navigation(scope));
+        let previous = self.navigation(scope);
+        let mut navigation = navigation_preferences(&previous);
         for key in ["drafts", "mailDrafts"] {
             navigation[key] = snapshot[key].clone();
         }
-        self.write(scope, &navigation, self.look(), snapshot.get(UNSENT))
+        self.write(
+            scope,
+            &navigation,
+            self.look(),
+            snapshot.get(UNSENT),
+            previous.get(ROUTINE_FILTER),
+        )
     }
 
     fn write(
@@ -278,6 +295,7 @@ impl Preferences {
         navigation: &Value,
         look: Value,
         unsent: Option<&Value>,
+        routine_filter: Option<&Value>,
     ) -> io::Result<()> {
         if !scope.valid() || !valid_navigation(navigation) {
             return Err(io::Error::new(
@@ -293,6 +311,9 @@ impl Preferences {
         ]);
         if let Some(unsent) = unsent {
             next.insert(UNSENT.into(), unsent.clone());
+        }
+        if let Some(filter) = routine_filter.filter(|v| v.is_string()) {
+            next.insert(ROUTINE_FILTER.into(), filter.clone());
         }
         self.persist(next)
     }
@@ -403,6 +424,38 @@ mod tests {
     }
 
     #[test]
+    fn routine_filter_follows_the_local_scope_without_invalidating_older_navigation() {
+        let home = tempfile::tempdir().unwrap();
+        let load = || Preferences::load(Some(home.path())).unwrap();
+        let scope = |owner: &str, primary: &str| PreferenceScope {
+            owner: owner.into(),
+            primary: primary.into(),
+        };
+        let a = scope("a", "first");
+        let snapshot = serde_json::json!({"routineFilter":"paused","drafts":{"bot":"one"}});
+        load().save_snapshot(&a, &snapshot).unwrap();
+        let restored = load();
+        assert_eq!(restored.navigation(&a)["routineFilter"], "paused");
+        // Older clients drop the whole navigation object on an unrecognised key.
+        assert_eq!(
+            restored.values["navigation"],
+            serde_json::json!({"drafts":{"bot":"one"}})
+        );
+        assert!(crate::workbench_preferences(&snapshot)
+            .get("routineFilter")
+            .is_none());
+        for other in [scope("b", "first"), scope("a", "second")] {
+            assert!(restored.navigation(&other).get("routineFilter").is_none());
+        }
+        load()
+            .save_typed(&a, &serde_json::json!({"drafts":{"bot":"two"}}))
+            .unwrap();
+        assert_eq!(load().navigation(&a)["routineFilter"], "paused");
+        load().save_snapshot(&a, &serde_json::json!({})).unwrap();
+        assert!(load().navigation(&a).get("routineFilter").is_none());
+    }
+
+    #[test]
     fn what_was_typed_is_kept_beside_the_navigation_and_for_its_own_workbench() {
         let home = tempfile::tempdir().unwrap();
         let scope = |owner: &str| PreferenceScope {
@@ -460,6 +513,7 @@ mod tests {
                 &scope,
                 &serde_json::json!({"token":"synthetic"}),
                 Value::Null,
+                None,
                 None
             )
             .is_err());
@@ -491,6 +545,7 @@ mod tests {
                 &scope,
                 &serde_json::json!({"composerHeight":240}),
                 Value::Null,
+                None,
                 None
             )
             .is_err());

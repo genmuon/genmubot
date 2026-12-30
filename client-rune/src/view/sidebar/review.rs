@@ -142,6 +142,12 @@ pub(crate) fn land(s: &mut State, tx: &mut rune::Tx) {
 }
 
 pub(crate) fn reconcile(s: &mut State) {
+    if s.review_done_until.is_some() {
+        let rooms = s.is_room_selected();
+        if s.waiting.iter().any(|a| eligible(s, a, rooms)) {
+            s.review_done_until = None;
+        }
+    }
     let Some(mut review) = s.review.take() else {
         return;
     };
@@ -489,6 +495,20 @@ mod tests {
         assert!(bar(&s, &crate::theme::kit(false)).is_none());
         assert!(!s.actions.iter().any(Action::is_mutation));
     }
+    #[test]
+    fn review_done_new_request() {
+        let mut s = state();
+        let k = crate::theme::kit(false);
+        let new_request = s.waiting.remove(0);
+        s.bots[1]["members"] = json!(["a"]);
+        s.review_done_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+        reconcile(&mut s);
+        assert!(bar(&s, &k).is_some());
+        s.waiting.push(new_request);
+        reconcile(&mut s);
+        assert!(bar(&s, &k).is_none());
+    }
+
     #[test]
     fn a_previous_account_cannot_finish_a_review() {
         let mut s = state();

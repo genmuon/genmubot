@@ -1379,6 +1379,24 @@ proptest::proptest! {
 }
 
 #[test]
+fn room_failures_keep_their_speakers() {
+    let failure = |id, task, member| {
+        let mut row = event(id, task, "failed", json!({"message":"执行节点不在线。"}));
+        row["origin"] = json!("room");
+        row["task"] = json!({"bot_id":member,"status":"failed"});
+        row
+    };
+    let failures = [failure(1, "first", "bot-a"), failure(2, "second", "bot-b")];
+    let rows = bubbles(&failures, &[]);
+    for (task, speaker) in [("first", "bot-a"), ("second", "bot-b")] {
+        let reply = rows.iter().find(|row| row["task_id"] == task).unwrap();
+        assert_eq!(reply["failed"], true);
+        assert_eq!(reply["retryable"], true);
+        assert_eq!(reply["speaker"], speaker);
+    }
+}
+
+#[test]
 fn a_group_members_failed_reply_can_be_retried_after_the_owners_message() {
     let mut failed = event(
         3,

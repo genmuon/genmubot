@@ -440,6 +440,61 @@ fn a_late_appearance_reply_cannot_change_a_replacement_run() {
 }
 
 #[test]
+fn stale_widget_decisions_stay_with_their_request() {
+    fn scene(s: &State, _: &mut rune::Cx<State>) -> El {
+        body(s, &crate::theme::kit(false), "w")
+    }
+    let code = r#"request({connector:"genmubot",path:"/tasks/a/stop"});
+        request({connector:"genmubot",path:"/tasks/b/stop"});
+        widget({view: () => text("ready")})"#;
+    for key in ["widget-request-confirm", "widget-request-cancel"] {
+        for reopen in [false, true] {
+            let mut rt = rune::Runtime::new(
+                state(code),
+                scene,
+                (480.0, 640.0),
+                rune::Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            if reopen {
+                rt.state = state(code);
+            } else {
+                decline(&mut rt.state, "w");
+            }
+            let remaining = if reopen { 2 } else { 1 };
+            rt.frame(0.016);
+            assert_eq!(rt.state.widgets.live["w"].asks.len(), remaining, "{key}");
+            assert!(rt.state.widgets.jobs.is_empty());
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.032);
+            assert_eq!(rt.state.widgets.live["w"].asks.len(), remaining - 1);
+            if key == "widget-request-confirm" {
+                let path = if reopen {
+                    "/tasks/a/stop"
+                } else {
+                    "/tasks/b/stop"
+                };
+                assert!(
+                    matches!(take_job(&mut rt.state), Job::Request { body, .. } if body["path"] == path)
+                );
+                if !reopen {
+                    assert!(rt.find("widget-request-confirm").is_none());
+                } else {
+                    assert!(rt.elements().iter().any(|e| e.text == Some(tr("停止任务"))));
+                }
+            } else {
+                assert!(rt.state.widgets.jobs.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
 fn a_request_to_genmubot_is_confirmed_in_the_owners_words() {
     let code = r#"widget({view: () => button("ask", () => request({connector:"genmubot", path:"/bots/b1/messages", body:{content:"synthetic", request_id:"r1"}}))})"#;
     let mut s = state(code);
@@ -460,6 +515,13 @@ fn a_request_to_genmubot_is_confirmed_in_the_owners_words() {
         said.contains(&"bots › Synthetic Bot › messages".to_owned()),
         "{said:?}"
     );
+    assert!(said.contains(&"给 Bot 发消息".to_owned()));
+    let nodes = rt.accessibility_tree().nodes;
+    let (_, approve) = nodes
+        .iter()
+        .find(|(_, node)| node.author_id() == Some("widget-request-confirm"))
+        .unwrap();
+    assert_eq!(approve.label(), Some("给 Bot 发消息, Synthetic Bot"));
 }
 
 #[test]

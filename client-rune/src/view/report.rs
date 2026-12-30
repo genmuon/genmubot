@@ -135,6 +135,12 @@ fn lines(text: &str) -> Option<(Vec<&str>, Vec<&str>)> {
             }
             continue;
         }
+        // Trimming empty cells could subtract an order count from a return count.
+        let cells = line.strip_prefix('|').unwrap_or(line);
+        let cells = cells.strip_suffix('|').unwrap_or(cells);
+        if cells.split('|').any(|cell| cell.trim().is_empty()) {
+            return None;
+        }
         if label(line).is_some_and(|key| !labels.insert(key)) {
             return None;
         }
@@ -528,6 +534,17 @@ mod tests {
         let before = format!("{header}| East | 10 |\n{header}| West | 20 |");
         let after = format!("{header}| West | 20 |\n{header}| East | 10 |");
         assert!(compare(&before, &after).is_none());
+    }
+
+    #[test]
+    fn reports_keep_empty_cells_in_their_columns() {
+        let header = "| Region | Orders | Returns |\n| --- | --- | --- |\n";
+        let old = format!("{header}| East | 10 | |");
+        let new = format!("{header}| East || 12 |");
+        assert!(compare(&old, &new).is_none());
+        let old = format!("{header}| East | 10 | 0 |");
+        let new = format!("{header}| East | 12 | 0 |");
+        assert_eq!(compare(&old, &new).unwrap().0[0].key, "East");
     }
 
     #[test]
