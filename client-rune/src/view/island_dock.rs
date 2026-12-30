@@ -3537,14 +3537,18 @@ fn error_notice(s: &State, k: &Kit) -> Option<El> {
     })
 }
 
+const LAYOUT_NAME: &str = "island-layout-name";
+const WIDGET_NAME: &str = "island-edit-input";
+
 fn text_field_well(
+    s: &State,
     k: &Kit,
-    input: &TextEdit,
     key: &'static str,
     label: String,
     placeholder: Option<String>,
     on_submit: impl Fn(&mut State) + 'static,
 ) -> El {
+    let input = &s.island_dock.input;
     let mut field = TextInput::new(input)
         .label(label)
         .width(None)
@@ -3554,7 +3558,7 @@ fn text_field_well(
     if let Some(p) = placeholder {
         field = field.placeholder(p);
     }
-    theme::well(k, field.build(k), input.focused).key(key)
+    theme::well_state(k, field.build(k), super::field::state(s, key, input)).key(key)
 }
 
 fn valid_name(name: &str) -> bool {
@@ -3603,13 +3607,16 @@ fn can_save_layout(s: &State) -> bool {
     s.ready
         && matches!(d.popup, Some(Popup::Layouts))
         && !d.has_active_preedit()
-        && valid_name(name)
+        && (name.is_empty() || valid_name(name))
         && !d.layouts.contains_key(name)
 }
 
 fn save_layout(s: &mut State) {
     if !can_save_layout(s) {
         return;
+    }
+    if s.island_dock.input.text.trim().is_empty() {
+        return super::field::ask_for(s, LAYOUT_NAME, |s| &mut s.island_dock.input);
     }
     let d = &mut s.island_dock;
     d.layouts
@@ -3646,9 +3653,9 @@ fn layouts_dialog(s: &State, k: &Kit, width: f32, height: f32) -> El {
     let d = &s.island_dock;
     let (count, name, label) = (d.layouts.len(), d.input.text.trim(), tr("布局名称"));
     let mut body = col().w_full().gap(6.0).child(text_field_well(
+        s,
         k,
-        &d.input,
-        "island-layout-name",
+        LAYOUT_NAME,
         label.clone(),
         Some(label),
         save_layout,
@@ -3943,16 +3950,17 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
                     ))
                 }
                 Menu::Rename => {
-                    let empty = s.island_dock.input.text.trim().is_empty();
                     let save = std::rc::Rc::new(move |s: &mut State| {
                         if s.busy || !s.ready || s.island_dock.input.preedit().is_some() {
                             return;
                         }
                         let value = s.island_dock.input.text.trim().to_owned();
-                        if value == title {
-                            return close_popup(s);
+                        if value.is_empty() {
+                            return super::field::ask_for(s, WIDGET_NAME, |s| {
+                                &mut s.island_dock.input
+                            });
                         }
-                        if !value.is_empty() {
+                        if value != title {
                             mutate(
                                 s,
                                 &id,
@@ -3962,14 +3970,14 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
                                     changes: serde_json::json!({"name": value}),
                                 },
                             );
-                            close_popup(s);
                         }
+                        close_popup(s);
                     });
                     let enter = save.clone();
                     body = body.child(text_field_well(
+                        s,
                         k,
-                        &s.island_dock.input,
-                        "island-edit-input",
+                        WIDGET_NAME,
                         tr("挂件名称"),
                         None,
                         move |s| enter(s),
@@ -3977,7 +3985,7 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
                     buttons.push(
                         theme::Button::new(tr("保存"))
                             .variant(rune_kit::ButtonVariant::Submit)
-                            .disabled(blocked || empty)
+                            .disabled(blocked || s.island_dock.has_active_preedit())
                             .on_press(move |s| save(s))
                             .build(k)
                             .key("island-edit-save"),
@@ -4476,6 +4484,47 @@ mod tests {
         assert_eq!(columns(&s), vec![vec!["one"]]);
         measure(&s, 1180.0, 800.0, 10.0, false);
         assert!(columns(&s).is_empty());
+    }
+
+    #[test]
+    fn dock_save_marks_blank_names() {
+        for (key, save) in [
+            ("island-layout-name", "island-layout-save"),
+            ("island-edit-input", "island-edit-save"),
+        ] {
+            let mut s = workbench();
+            if key == "island-layout-name" {
+                open_layouts(&mut s);
+            } else {
+                manage(&mut s, "one");
+                edit(&mut s, "one", Menu::Rename);
+                s.island_dock.input = TextEdit::new("   ");
+            }
+            let mut rt = Runtime::new(
+                s,
+                |s, cx| {
+                    let (w, h) = cx.window_size();
+                    popup(s, &crate::theme::kit(false), w, h).unwrap()
+                },
+                (480.0, 800.0),
+                Env::new(false, 1.0),
+            );
+            tap_quote(&mut rt, save);
+            assert!(crate::view::field::marked(
+                &rt.state,
+                key,
+                &rt.state.island_dock.input
+            ));
+            assert!(rt.state.island_dock.layouts.is_empty());
+            assert!(rt.state.actions.is_empty());
+            rt.update(|s, _| s.ready = false);
+            rt.frame(0.0);
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some(save) && e.disabled)
+            );
+        }
     }
 
     #[test]
