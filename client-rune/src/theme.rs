@@ -2035,8 +2035,9 @@ pub(crate) fn compact_surface(
                 .fill(face)
                 .box_shadows_slice(&clay_layers(k, 1.3)[..2])
         } else if uses_flow(s) {
+            // A gradient splits a border into a second outline over the focus ring.
             flow_sheen(
-                solid_face(outer, s, k),
+                outer.box_shadow(rim(0.5, k.c.border_base)),
                 s,
                 k.c.bg_base,
                 if k.dark { 0.18 } else { 0.26 },

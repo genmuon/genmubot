@@ -3277,34 +3277,42 @@ mod tests {
 
     #[test]
     fn compact_focus_stays_visible() {
-        let (mut rt, _) = opened(crate::fixtures::mail_inbox, "fixture-mail");
-        for mode in [Mode::Island, Mode::Icon] {
-            rt.update(|s, tx| change_mode(s, "fixture-mail", mode, tx));
-            rt.frame(0.);
-            let key = rt.shared_window_keys()[0].to_owned();
-            rt.with_window(&key, |w| {
-                w.window_focus(true);
-                w.pointer_leave();
-                w.frame(0.);
-                let face = w.presented("widget-face").unwrap().0;
-                for keyboard in [false, true] {
-                    w.update(move |_, tx| tx.focus("widget-face", keyboard));
+        for texture in ["flow", "solid", "clay"] {
+            let (mut rt, _) = opened(
+                |s| {
+                    crate::fixtures::mail_inbox(s);
+                    s.glass_mode = texture.into();
+                },
+                "fixture-mail",
+            );
+            for mode in [Mode::Island, Mode::Icon] {
+                rt.update(|s, tx| change_mode(s, "fixture-mail", mode, tx));
+                rt.frame(0.);
+                let key = rt.shared_window_keys()[0].to_owned();
+                rt.with_window(&key, |w| {
+                    w.window_focus(true);
+                    w.pointer_leave();
                     w.frame(0.);
-                    w.settle_all();
-                    w.frame(0.);
-                    if mode == Mode::Island && keyboard {
-                        assert!(painted_face(w, "widget-compact-dock").is_some());
+                    let face = w.presented("widget-face").unwrap().0;
+                    for keyboard in [false, true, false] {
+                        w.update(move |_, tx| tx.focus("widget-face", keyboard));
+                        w.frame(0.);
+                        w.settle_all();
+                        w.frame(0.);
+                        if mode == Mode::Island && keyboard {
+                            assert!(painted_face(w, "widget-compact-dock").is_some());
+                        }
+                        let inside = w.instances.iter().any(|i| {
+                            i.params[1] == rune::render::KIND_RECT
+                                && i.rect == face
+                                && i.border[3] > 0.
+                                && i.fill == [0.; 4]
+                        });
+                        assert_eq!(inside, keyboard, "{texture} {mode:?}");
                     }
-                    let inside = w.instances.iter().any(|i| {
-                        i.params[1] == rune::render::KIND_RECT
-                            && i.rect == face
-                            && i.border[3] > 0.
-                            && i.fill == [0.; 4]
-                    });
-                    assert_eq!(inside, keyboard, "{mode:?}");
-                }
-            })
-            .unwrap();
+                })
+                .unwrap();
+            }
         }
     }
 
