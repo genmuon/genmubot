@@ -142,6 +142,7 @@ pub(super) fn preview(s: &State, b: &Value, dark: bool) -> El {
 }
 
 pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
+    theme::observe(s, cx);
     let desk = &s.island_dock.companions;
     if let Some(d) = &desk.drag
         && Some(d.window.0.key()) == cx.window_key()

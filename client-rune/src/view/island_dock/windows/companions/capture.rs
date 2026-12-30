@@ -387,6 +387,7 @@ fn select(s: &mut State, d: &mut rune::Drag, tx: &mut Tx) {
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
+    theme::observe(s, cx);
     let Some(pick) = &s.island_dock.companions.capture else {
         return el();
     };
