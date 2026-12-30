@@ -366,33 +366,34 @@ pub(super) fn ask(s: &State, k: &Kit, label: &str) -> El {
         s.island_dock.pending_prompt.is_some(),
     );
     let ready = available(s) && !trim_js(&input.text).is_empty() && input.preedit().is_none();
-    let send_label = tr("发送");
+    let send_label = tr(if busy { "正在发送" } else { "发送" });
+    let corner = theme::radius::XS;
     let send_key = row()
         .key("island-ask-send")
         .role("button")
         .label(send_label.clone())
         .help(send_label)
         .focusable(ready)
-        .focus_halo(k, crate::theme::radius::XS)
+        .focus_halo(k, corner)
         .size(28.0, 28.0)
-        .center()
-        .radius(crate::theme::radius::XS)
-        .fill(if ready {
-            k.c.bg_accent
-        } else {
-            k.c.text_base.alpha(0.07)
-        })
-        .child(rune::icon(&icons::ARROW_UP, 15.0).color(if ready {
-            k.c.submit_fg
-        } else {
-            k.c.icon_base
-        }));
+        .center();
     let send_key = if ready {
-        send_key
-            .hover(theme::mix_oklab(k.c.bg_accent, rune::Color::WHITE, 0.08))
+        let fill = theme::primary_fill(k);
+        theme::key_relief(send_key.fill(fill))
+            .hover(theme::mix_oklab(fill, rune::Color::WHITE, 0.08))
+            .press_group()
+            .child(theme::key_sunk(fill, corner))
+            .child(rune::icon(&icons::ARROW_UP, 15.0).color(k.c.submit_icon))
             .on_press(|s: &mut State| send(s, None))
     } else {
-        send_key.disabled(true)
+        send_key
+            .disabled(true)
+            .fill(k.c.text_base.alpha(0.07))
+            .child(if busy {
+                crate::view::parts::spinner(k, 16.0)
+            } else {
+                rune::icon(&icons::ARROW_UP, 15.0).color(k.c.icon_base)
+            })
     };
     let field = row()
         .w_full()
@@ -567,6 +568,52 @@ mod tests {
         assert!(!display.contains(&ghp), "{display}");
         // Clean error inside display is bounded by FIX_ERROR_LIMIT.
         assert!(sanitize_fix_error(&noisy).chars().count() <= FIX_ERROR_LIMIT);
+    }
+
+    #[test]
+    fn widget_send_status() {
+        let mut s = State {
+            fixture: true,
+            ready: true,
+            bots: bots(),
+            ..State::default()
+        };
+        s.island_dock.popup = Some(Popup::Add);
+        s.island_dock.input = rune::TextEdit::new("calendar");
+        let mut rt = rune::Runtime::new(
+            s,
+            |s, _| ask(s, &theme::kit(false), "想要什么挂件？"),
+            (320., 64.),
+            rune::Env::default(),
+        );
+        let check = |rt: &mut rune::Runtime<State>, busy: bool| {
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            let key = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("island-ask-send"))
+                .unwrap();
+            let label = tr(if busy { "正在发送" } else { "发送" });
+            assert_eq!(key.label.as_deref(), Some(label.as_str()));
+            assert_eq!(key.disabled, busy);
+            assert_eq!(key.visible[2], 28.);
+            if !busy {
+                assert_eq!(key.fill, theme::primary_fill(&theme::kit(false)));
+            }
+        };
+        check(&mut rt, false);
+        rt.update(|s, _| send(s, None));
+        check(&mut rt, true);
+        rt.update(|s, _| {
+            let Some(Action::Send { key, .. }) = s.actions.pop() else {
+                panic!("missing widget send");
+            };
+            super::super::prompt_failed(s, &key, "发送失败");
+        });
+        check(&mut rt, false);
+        assert_eq!(rt.state.island_dock.input.text, "calendar");
     }
 
     #[test]

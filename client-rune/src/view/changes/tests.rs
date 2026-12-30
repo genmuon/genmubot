@@ -532,6 +532,39 @@ fn preview_poll_stops_permanently_after_max_pending_polls() {
 }
 
 #[test]
+fn diff_note_by_keyboard() {
+    let mut rt = Runtime::new(
+        State {
+            developer: true,
+            ..State::default()
+        },
+        |s, _| {
+            let k = crate::theme::kit(false);
+            diff_interactive(s, &k, "diff", "t1", "lib.rs", "@@ -0,0 +1 @@\n+new")
+        },
+        (480.0, 320.0),
+        Env::new(false, 1.0),
+    );
+    rt.set_full_keyboard_access(true);
+    rt.window_focus(true);
+    rt.frame(0.0);
+    let line = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("diff-line-1"))
+        .unwrap();
+    assert_eq!(line.role, "button");
+    assert!(line.focusable);
+    assert!(line.label.as_deref().is_some_and(|v| v.contains("lib.rs")));
+    assert_eq!(line.expanded, Some(false));
+    rt.key(rune::KeyEvent::from(rune::Key::Tab));
+    rt.frame(0.0);
+    rt.key(rune::KeyEvent::from(rune::Key::Text(" ".into())));
+    rt.frame(0.0);
+    assert!(rt.find("diff-note-diff-1-bar").is_some());
+}
+
+#[test]
 fn diff_interactive_line_click_stages_reply_and_sends_and_the_summary_opens_changes_tab() {
     let state = State {
         developer: true,
@@ -779,6 +812,15 @@ fn selective_revert_cumulative_preview_and_reapply_ui_flow() {
             .iter()
             .any(|e| e.text.as_deref() == Some(expected_selected_label.as_str()))
     );
+    click_key(&mut rt, "changes-t1-revert");
+    assert!(rt.find("changes-t1-revert-go").is_some());
+    // Clearing the last choice would turn a single-file revert into a whole-turn revert.
+    click_key(&mut rt, "changes-t1-src/a.rs-select");
+    assert!(rt.find("changes-t1-revert-go").is_none());
+    assert!(rt.find("changes-t1-revert").is_some());
+    assert!(rt.state.actions.is_empty());
+
+    click_key(&mut rt, "changes-t1-src/a.rs-select");
     click_key(&mut rt, "changes-t1-revert");
     click_key(&mut rt, "changes-t1-revert-go");
     assert!(

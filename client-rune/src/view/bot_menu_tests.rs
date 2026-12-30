@@ -69,6 +69,12 @@ fn main_menu_never_offers_hide_or_delete_and_busy_delete_does_not_fire() {
     s.bots[1]["can_change_provider"] = json!(false);
     let mut rt = Runtime::new(s, view, (300.0, 650.0), Env::new(false, 1.0));
     tap(&mut rt, "bot-menu-delete");
+    let reason = tr("任务运行中，完成后可删除");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some(reason.as_str()))
+    );
     assert!(!rt.state.bot_menu.deleting);
     assert!(rt.state.actions.is_empty());
 }
@@ -96,6 +102,17 @@ fn delete_can_include_the_context_bots_files() {
     tap(&mut rt, "bot-delete-confirm");
     assert!(rt.state.actions.iter().filter_map(operation).any(|action|matches!(action,BotAction::DeleteBot{bot,intent:Intent::DeleteBot{bot:confirmed,files:true}} if bot=="target"&&confirmed=="target")));
 }
+#[test]
+fn keyboard_respects_the_move_lock() {
+    let mut s = state();
+    s.busy = true;
+    assert!(!open_focused(&mut s, "bot-menu-move"));
+    assert!(!s.bot_menu.moving && s.actions.is_empty());
+    s.busy = false;
+    assert!(open_focused(&mut s, "bot-menu-move"));
+    assert!(s.bot_menu.moving);
+}
+
 #[test]
 fn creating_a_group_moves_only_the_original_context_target_after_success() {
     let mut rt = Runtime::new(state(), view, (300.0, 650.0), Env::new(false, 1.0));
@@ -175,6 +192,13 @@ fn group_delete_requires_two_steps_resets_on_close_and_room_delete_hides_delete_
     );
     assert!(rt.state.actions.is_empty());
     assert!(rt.find("bot-group-delete-confirm-g1").is_some());
+    let nodes = rt.accessibility_tree().nodes;
+    let (_, confirm) = nodes
+        .iter()
+        .find(|(_, node)| node.author_id() == Some("bot-group-delete-confirm-g1"))
+        .unwrap();
+    let label = genmubot_client_core::i18n::t("删除分组 {0}", &["工作"]);
+    assert_eq!(confirm.label(), Some(label.as_str()));
 
     // Closing the menu/submenu resets armed confirmation.
     crate::view::panels::close(&mut rt.state);

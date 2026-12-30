@@ -386,7 +386,7 @@ pub(super) fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
                 let Some(index) = n.checked_sub(forwarded) else {
                     return line;
                 };
-                line.child(tool_corner(
+                let remove = tool_corner(
                     s,
                     format!("mail-unattach-{index}"),
                     "移除附件",
@@ -402,7 +402,8 @@ pub(super) fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
                             d.changed();
                         }
                     },
-                ))
+                );
+                line.child(remove.label(format!("{}, {name}", tr("移除附件"))))
             })
             .collect();
         editor =
@@ -568,6 +569,7 @@ pub(super) fn format_bar(s: &View<'_>, k: &Kit, text: &rune::TextEdit, blocked: 
                     }
                 }),
             )
+            .checked(on)
             .shrink();
             if on {
                 button

@@ -131,7 +131,9 @@ pub(in crate::view) fn run_status(value: &str) -> String {
         "failed" => "失败",
         "stopped" | "interrupted" => "已停止",
         "silent" => "没有要说的",
-        _ => "运行中",
+        "queued" => "已排队",
+        "running" => "运行中",
+        _ => "未知",
     })
 }
 
@@ -141,8 +143,8 @@ fn run_tone(status: &str) -> super::super::badge::Tone {
         "completed" => Tone::Success,
         "failed" => Tone::Danger,
         "stopped" | "interrupted" => Tone::Warning,
-        "silent" => Tone::Plain,
-        _ => Tone::Iris,
+        "queued" | "running" => Tone::Iris,
+        _ => Tone::Plain,
     }
 }
 
@@ -831,6 +833,18 @@ mod tests {
     use super::*;
     use rune::{Env, Runtime};
     use serde_json::json;
+
+    #[test]
+    fn run_status_distinguishes_queued_running_and_unknown() {
+        assert_eq!(run_status("queued"), tr("已排队"));
+        assert_eq!(run_status("running"), tr("运行中"));
+        assert_eq!(run_status(""), tr("未知"));
+        assert_eq!(run_status("completed"), tr("完成"));
+        assert!(matches!(
+            run_tone(""),
+            super::super::super::badge::Tone::Plain
+        ));
+    }
 
     #[test]
     fn sidebar_polls_only_expanded_runs_of_the_visible_bot() {

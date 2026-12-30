@@ -368,8 +368,7 @@ pub(super) fn peek(s: &State, k: &Kit, height: f32) -> Option<El> {
                             .min_w(0.)
                             .font(font(k, 13., 400.))
                             .color(ink)
-                            .wrap_anywhere()
-                            .max_lines(6),
+                            .wrap_anywhere(),
                     ),
             );
         if !cached.recent.is_empty() {
@@ -396,7 +395,7 @@ pub(super) fn peek(s: &State, k: &Kit, height: f32) -> Option<El> {
                             text(title.clone())
                                 .min_w(0.)
                                 .grow(1.)
-                                .truncate()
+                                .wrap_anywhere()
                                 .font(font(k, 13., 400.))
                                 .color(k.c.text_base),
                         ),

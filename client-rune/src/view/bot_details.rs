@@ -1122,6 +1122,16 @@ fn rename_controls(
     (input, save, cancel, err)
 }
 
+fn delete_blocker(bot: &Value) -> Option<String> {
+    if bot["main"] == true || !bot["special"].is_null() {
+        Some(tr("Main Bot 和专属 Bot 不能删除。"))
+    } else if bot["can_change_provider"] == false {
+        Some(tr("Bot 正在工作，请停止后再删除。"))
+    } else {
+        None
+    }
+}
+
 fn profile(s: &State, k: &Kit, bot: &Value) -> El {
     let id = bot["id"].as_str().unwrap_or("").to_owned();
     let disabled = locked(s);
@@ -1185,19 +1195,20 @@ fn profile(s: &State, k: &Kit, bot: &Value) -> El {
     profile_actions(k, bot, &id, disabled, &mut items);
     section = section.child(rows(k, items));
     if bot["main"] != true && bot["special"].is_null() {
-        let busy_working = bot["can_change_provider"] == false;
-        let mut delete_btn = crate::theme::Button::new(tr("删除这个 Bot"))
+        let reason = delete_blocker(bot);
+        let delete_btn = crate::theme::Button::new(tr("删除这个 Bot"))
             .danger_ghost()
             .control_size(ControlSize::Small)
-            .disabled(disabled || busy_working)
+            .disabled(disabled || reason.is_some())
             .on_press(start_delete)
             .build(k)
             .key("bot-details-delete")
             .self_start();
-        if busy_working {
-            delete_btn = delete_btn.help(tr("Bot 正在工作，请停止后再删除。"));
-        }
-        section = section.child(delete_btn);
+        section = section.child(if let Some(reason) = reason {
+            card(k).child(muted(reason, k)).child(delete_btn)
+        } else {
+            delete_btn
+        });
     }
     section
 }
@@ -1596,9 +1607,15 @@ fn confirm(s: &State, k: &Kit, bot: &Value, width: f32) -> Option<(El, f32)> {
             "当前模型不可用时，可能恢复此 Bot 在目标设备上用过的模型，包括付费 API。",
         ));
     }
-    let error = confirm_error_path(&id, &confirmation)
-        .and_then(|path| s.bot_details.errors.get(&path))
-        .map(|error| genmubot_client_core::i18n::t_server(error));
+    let blocker = match confirmation {
+        Confirmation::DeleteBot { .. } => delete_blocker(bot),
+        _ => None,
+    };
+    let blocked = blocker.is_some();
+    let error = blocker.or_else(|| {
+        confirm_error_path(&id, &confirmation)
+            .and_then(|path| s.bot_details.errors.get(&path).cloned())
+    });
     let busy = locked(s);
     let accept = move |s: &mut State| {
         let action = match &confirmation {
@@ -1649,12 +1666,16 @@ fn confirm(s: &State, k: &Kit, bot: &Value, width: f32) -> Option<(El, f32)> {
         };
         queue(s, action);
     };
-    let words = error.as_deref().unwrap_or(&body);
-    let mut height = super::confirm_dialog::height(s, k, &title, words, width)
+    let mut height = super::confirm_dialog::height(s, k, &title, &body, width)
         + super::confirm_dialog::wrapped_footer_height(k, &caption, width);
-    let mut body = super::confirm_dialog::consequence(k, words);
-    if error.is_some() {
-        body = body.color(crate::theme::danger(k)).role("alert");
+    let mut body = super::confirm_dialog::consequence(k, body);
+    if let Some(error) = error {
+        height += super::confirm_dialog::error_height(k, &error, width);
+        body = col()
+            .w_full()
+            .gap(10.0)
+            .child(body)
+            .child(super::notice::danger(k, error));
     }
     if let Some(Confirmation::DeleteBot { files }) = &s.bot_details.confirm {
         height += super::bot_menu::DELETE_FILES_ROW;
@@ -1662,11 +1683,16 @@ fn confirm(s: &State, k: &Kit, bot: &Value, width: f32) -> Option<(El, f32)> {
             .w_full()
             .gap(10.0)
             .child(body)
-            .child(super::bot_menu::delete_files_option(k, *files, busy, |s| {
-                if let Some(Confirmation::DeleteBot { files }) = &mut s.bot_details.confirm {
-                    *files = !*files;
-                }
-            }));
+            .child(super::bot_menu::delete_files_option(
+                k,
+                *files,
+                busy || blocked,
+                |s| {
+                    if let Some(Confirmation::DeleteBot { files }) = &mut s.bot_details.confirm {
+                        *files = !*files;
+                    }
+                },
+            ));
     }
     if let Some(Confirmation::MoveComputer(.., copy)) = &s.bot_details.confirm {
         // The checkbox's line under the consequence, and the gap above it.
@@ -1688,7 +1714,7 @@ fn confirm(s: &State, k: &Kit, bot: &Value, width: f32) -> Option<(El, f32)> {
         super::confirm_dialog::Confirm::body(
             (&title, body, &caption),
             ("bot-confirm-cancel", "bot-confirm-accept"),
-            (danger, busy, false),
+            (danger, busy, blocked),
         )
         .alert(s, k, |s| s.bot_details.confirm = None, accept)
         .key("bot-confirmation"),

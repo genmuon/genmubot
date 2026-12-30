@@ -982,6 +982,26 @@ pub fn reply_chart(s: &mut State) {
     s.messages[1]["text"] = json!(format!("```genmubot-card\n{card}\n```"));
 }
 
+/// Leave Wednesday blank or enter zero to compare the same observation across views.
+pub fn reply_measurements(s: &mut State) {
+    chat(s);
+    s.messages[0]["text"] = json!(loc(
+        s,
+        "这三天完成了多少？",
+        "How many did we finish each day?",
+        "3日間の実績は？"
+    ));
+    let t = |zh, en, ja| loc(s, zh, en, ja);
+    let count = json!({"field":"count"});
+    let card = json!({"t":"card","p":{"title":t("每日完成量","Daily totals","日別の実績")},"c":[
+        {"t":"input","p":{"key":"count","label":t("周三","Wednesday","水曜日"),"value":""}},
+        {"t":"stat","p":{"label":t("已完成","Completed","完了"),"value":count}},
+        {"t":"line","p":{"labels":[t("周二","Tue","火"),t("周三","Wed","水"),t("周四","Thu","木")],"values":[12,count,37]}},
+        {"t":"progress","p":{"label":t("目标进度","Goal progress","目標達成率"),"value":count,"max":100}}
+    ]});
+    s.messages[1]["text"] = json!(format!("```genmubot-card\n{card}\n```"));
+}
+
 /// Totals, then the same figures of two things, each with its conversion in brackets.
 pub fn reply_data(s: &mut State) {
     chat(s);

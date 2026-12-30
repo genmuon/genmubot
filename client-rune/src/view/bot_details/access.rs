@@ -1136,7 +1136,7 @@ fn ssh_target_row(
             let label = tr(label);
             let restricted = field == "command" && !can_command;
             let on = !restricted && target[field] == true;
-            let chip = ssh_grant_chip(
+            ssh_grant_chip(
                 k,
                 format!("bot-ssh-target-{id}-{field}"),
                 format!("{name}, {label}"),
@@ -1144,12 +1144,7 @@ fn ssh_target_row(
                 on,
                 disabled || restricted,
                 move |s| set_ssh_grant(s, &path, &id, field),
-            );
-            if restricted {
-                chip.help(tr("此连接仅允许 SFTP。"))
-            } else {
-                chip
-            }
+            )
         }));
     Some(
         col()
@@ -1159,7 +1154,8 @@ fn ssh_target_row(
             .py(10.0)
             .gap(8.0)
             .child(col().w_full().gap(3.0).child(header).children(meta))
-            .child(switches),
+            .child(switches)
+            .children((!can_command).then(|| muted(tr("此连接仅允许 SFTP。"), k))),
     )
 }
 
@@ -2324,7 +2320,7 @@ fn repositories(s: &State, k: &Kit, bot: &Value, disabled: bool) -> Vec<El> {
         Some(repos) => genmubot_client_core::i18n::t("{0} 个仓库", &[&repos.len().to_string()]),
     };
     let repos_open = s.bot_details.repos_open;
-    let repos_label = format!("{}\u{2003}{summary}", tr("仓库"));
+    let repos_label = format!("{}, {summary}", tr("仓库"));
     let mut rows = vec![
         crate::view::list_row::states(
             k,
@@ -2378,7 +2374,7 @@ fn repositories(s: &State, k: &Kit, bot: &Value, disabled: bool) -> Vec<El> {
     let chosen = chosen.map(Rc::new);
     let names = Rc::new(names);
     let (target, all) = (id.clone(), names.clone());
-    let mut all_row = switch_line(
+    let all_row = switch_line(
         k,
         "bot-github-repos-all",
         tr("全部仓库"),
@@ -2408,16 +2404,15 @@ fn repositories(s: &State, k: &Kit, bot: &Value, disabled: bool) -> Vec<El> {
             );
         },
     );
-    if oversized {
-        all_row = all_row.help(tr(
-            "仓库数量超过 1000 个，请先关闭「全部仓库」后再单独选择。",
-        ));
-    } else if at_limit {
-        all_row = all_row.help(tr(
-            "最多可单独选择 1000 个仓库，如需全部访问请开启「全部仓库」。",
-        ));
-    }
     rows.push(all_row);
+    if oversized || at_limit {
+        let reason = if oversized {
+            tr("仓库数量超过 1000 个，请先关闭「全部仓库」后再单独选择。")
+        } else {
+            tr("最多可单独选择 1000 个仓库，如需全部访问请开启「全部仓库」。")
+        };
+        rows.push(muted(reason, k).min_w(0.).px(10.).py(6.));
+    }
     for name in names.iter() {
         let on = chosen.as_deref().is_none_or(|list| picks(name, list));
         let full = !on && at_limit;
@@ -2429,17 +2424,6 @@ fn repositories(s: &State, k: &Kit, bot: &Value, disabled: bool) -> Vec<El> {
                 s.developer && s.team().is_none()
             };
         let repo_disabled = disabled || oversized || full;
-        let limit_help = if oversized {
-            Some(tr(
-                "仓库数量超过 1000 个，请先关闭「全部仓库」后再单独选择。",
-            ))
-        } else if full {
-            Some(tr(
-                "最多可单独选择 1000 个仓库，如需全部访问请开启「全部仓库」。",
-            ))
-        } else {
-            None
-        };
         let flip = move |s: &mut State| {
             let mut next = now
                 .as_deref()
@@ -2458,7 +2442,7 @@ fn repositories(s: &State, k: &Kit, bot: &Value, disabled: bool) -> Vec<El> {
                 },
             );
         };
-        let mut repo_row = if preview {
+        let repo_row = if preview {
             line("", k)
                 .child(
                     copy(name.as_str(), k)
@@ -2491,9 +2475,6 @@ fn repositories(s: &State, k: &Kit, bot: &Value, disabled: bool) -> Vec<El> {
                 flip,
             )
         };
-        if let Some(help) = limit_help {
-            repo_row = repo_row.help(help);
-        }
         rows.push(repo_row);
         if preview {
             rows.extend(super::preview::form(s, k, team, name, disabled || s.busy));
@@ -2608,6 +2589,35 @@ mod tests {
             assert!(
                 (middle(word.rect) - middle(words[0].rect)).abs() < 1.5,
                 "{words:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ssh_scope() {
+        for allowed in [false, true] {
+            let state = State {
+                boot: json!({
+                    "id":"server", "name":"Tokyo", "host":"tokyo.example.invalid",
+                    "port":22, "can_command":allowed
+                }),
+                ..State::default()
+            };
+            let mut rt = rune::Runtime::new(
+                state,
+                |s: &State, _| {
+                    ssh_target_row(&crate::theme::kit(false), "", &s.boot, true, false).unwrap()
+                },
+                (320., 200.),
+                rune::Env::new(false, 1.),
+            );
+            rt.frame(0.);
+            let scope = tr("此连接仅允许 SFTP。");
+            assert_eq!(
+                rt.elements()
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some(scope.as_str())),
+                !allowed
             );
         }
     }

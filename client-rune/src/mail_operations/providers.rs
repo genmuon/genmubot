@@ -97,7 +97,7 @@ impl LoginForm {
         Ok(LoginAttempt {
             protocol: if provider.id == "pop" { "pop" } else { "imap" }.into(),
             address: address.clone(),
-            user: if self.user.text.trim().is_empty() {
+            user: if !provider.incoming.is_empty() || self.user.text.trim().is_empty() {
                 address
             } else {
                 self.user.text.trim().into()

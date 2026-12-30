@@ -438,16 +438,18 @@ fn write(s: &State, path: &str, edits: &[Edit]) {
 }
 
 /// Chooses a cell (or none), keeping what was typed into the last one.
-fn choose(s: &mut State, path: &str, at: Option<(String, String)>) {
+fn choose(s: &mut State, path: &str, at: Option<(String, String)>) -> bool {
     if s.grid.at == at {
-        return;
+        return true;
     }
-    commit(s, path);
-    s.grid.typing = None;
+    if !commit(s, path) {
+        return false;
+    }
     s.grid.at = at;
     if let Some(link) = super::document(s, path) {
         link.changed(Some(caret(&s.grid)));
     }
+    true
 }
 
 /// Keeps what was typed into the chosen cell. `false` when the cell refuses it.
@@ -456,6 +458,9 @@ fn commit(s: &mut State, path: &str) -> bool {
     // While the table is being opened again, it waits for it.
     if kept && read(s, path).is_some() {
         s.grid.typing = None;
+    } else if let Some(edit) = &mut s.grid.typing {
+        edit.focused = true;
+        return false;
     }
     kept
 }
@@ -561,8 +566,10 @@ fn keys(s: &mut State, path: &str, event: &KeyEvent, tx: &mut Tx) -> bool {
     let back = event.mods.shift;
     if let Some((r, c)) = moved(at, &event.key, back, order.len(), table.fields.len()) {
         let (row, field) = (table.rows[order[r]].id.clone(), table.fields[c].id.clone());
-        tx.scroll_into_view(format!("{}/{}", row_key(&row), cell_key(&row, &field)));
-        choose(s, path, Some((row, field)));
+        let key = format!("{}/{}", row_key(&row), cell_key(&row, &field));
+        if choose(s, path, Some((row, field))) {
+            tx.scroll_into_view(key);
+        }
         return true;
     }
     let Some((r, c)) = at else {
@@ -571,7 +578,9 @@ fn keys(s: &mut State, path: &str, event: &KeyEvent, tx: &mut Tx) -> bool {
     let (row, field) = (table.rows[order[r]].id.clone(), &table.fields[c]);
     match &event.key {
         Key::Enter if writable => start(s, path, None),
-        Key::Escape => choose(s, path, None),
+        Key::Escape => {
+            choose(s, path, None);
+        }
         Key::Backspace | Key::Delete if writable => {
             let field = field.id.clone();
             change(
@@ -792,9 +801,9 @@ fn open_file(s: &mut State, path: &str, name: &str) {
         .into_iter()
         .find(|item| item["path"] == at)
         .unwrap_or_else(|| json!({"path": at, "name": file_name(name), "kind": "file"}));
-    commit(s, path);
-    s.grid.typing = None;
-    super::press(s, &item);
+    if commit(s, path) {
+        super::press(s, &item);
+    }
 }
 
 /// Changes the view everyone sees.
@@ -950,8 +959,9 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str, size: f32) -> (El, Option<El>
                     id: id.clone(),
                     cells: cells.clone(),
                 };
-                commit(s, &path);
-                s.grid.typing = None;
+                if !commit(s, &path) {
+                    return;
+                }
                 s.grid.at = first.clone().map(|f| (id, f));
                 change(s, &path, &[edit]);
             },
@@ -1171,7 +1181,9 @@ fn cell(s: &State, data: &Rows, entryid: &str, field: &Field) -> El {
                     .checked(on)
                     .label(field.name.clone())
                     .on_press(move |s: &mut State| {
-                        choose(s, &path, Some((row.clone(), f.clone())));
+                        if !choose(s, &path, Some((row.clone(), f.clone()))) {
+                            return;
+                        }
                         let value = (!on).then_some(Value::Bool(true));
                         let (row, field) = (row.clone(), f.clone());
                         change(s, &path, &[Edit::Cell { row, field, value }]);
@@ -1242,8 +1254,9 @@ fn cell(s: &State, data: &Rows, entryid: &str, field: &Field) -> El {
         })
         .on_double_press(move |s: &mut State| {
             let (path, row, field) = &open;
-            choose(s, path, Some((row.clone(), field.clone())));
-            start(s, path, None);
+            if choose(s, path, Some((row.clone(), field.clone()))) {
+                start(s, path, None);
+            }
         });
     if let Some(others) = others {
         let mut tags = row().gap(2.0).center_y();
@@ -1426,12 +1439,13 @@ fn fill_menu(s: &State, k: &Kit, path: &str, field: &Field) -> Menu {
                 let body = serde_json::json!({
                     "name": title, "watch": path, "prompt": prompt, "quiet": true, "now": true,
                 });
-                if let Some(action) = s.space.queue(super::Op::Watch { bot: bot.clone(), body }) {
+                let op = super::Op::Watch { bot: bot.clone(), body };
+                if let Some(action) = s.space.queue_with_handoff(op, Some(name.clone())) {
                     s.dispatch(action);
+                    close(s);
                 }
-                s.space.handed = Some(name.clone());
-                close(s);
             })
+            .disabled(s.space.session.is_none())
             .icon(&super::super::panels::icons::BOT);
     }
     menu
@@ -1580,10 +1594,10 @@ fn hand_over(s: &mut State, path: &str, row: &str, before: &[String], after: Opt
         text.push_str(&tr(
             "做完把结果写回这一行（用 table_edit），比如改状态、填结果。人员里的其他人仍然负责这一行，有不清楚的先问他们。",
         ));
-        if let Some(action) = s.space.queue(super::Op::Tell { bot, text }) {
+        let op = super::Op::Tell { bot, text };
+        if let Some(action) = s.space.queue_with_handoff(op, Some(name)) {
             s.dispatch(action);
         }
-        s.space.handed = Some(name);
     }
 }
 
@@ -2615,7 +2629,7 @@ fn overlay(s: &State, k: &Kit, data: &Rows) -> Option<El> {
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
-            .child(list.build(k)),
+            .child(list.rows(k)),
     );
     let path = path.to_owned();
     Some(
@@ -2627,6 +2641,7 @@ fn overlay(s: &State, k: &Kit, data: &Rows) -> Option<El> {
         )
         .key("grid-menu")
         .role("menu")
+        .focus_group()
         .label(tr(label))
         .w(size[0])
         .h(size[1])
@@ -2899,9 +2914,16 @@ mod tests {
         // Only so much of a long cell, and the Bot is told to read the rest.
         assert!(!sent[0].1.contains(&long));
         assert!(sent[0].1.contains("space_read"), "{}", sent[0].1);
+        assert!(s.space.handed.is_none());
+        let request = s.space.pending[0].clone();
+        let reply = json!({"message":{"bot_id":"b1","task_id":"task-1"}});
+        assert!(super::super::receive(
+            &mut s,
+            request,
+            Ok(super::super::Reply::Json(reply)),
+        ));
         assert_eq!(s.space.handed.as_deref(), Some("助手"));
         // Already there: nobody is sent it again.
-        s.space.pending.clear();
         hand_over(
             &mut s,
             "mine/t.table",
@@ -2910,6 +2932,71 @@ mod tests {
             Some(&after),
         );
         assert!(told(&s).is_empty());
+    }
+
+    #[test]
+    fn row_handoff_needs_a_receipt() {
+        use crate::view::space::{Reply, receive};
+        let (mut s, _) =
+            opened(r#"{"fields":[{"id":"f1","name":"Name"}],"rows":[{"id":"r1","f1":"a"}]}"#);
+        s.bots = vec![json!({"id":"b1","name":"Helper"})];
+        let send = |s: &mut State| {
+            hand_over(s, "mine/t.table", "r1", &[], Some(&json!(["Helper"])));
+        };
+        send(&mut s);
+        assert!(s.space.pending.is_empty());
+        assert!(s.space.handed.is_none());
+        s.space.begin(Some(1));
+        for reply in [
+            Err("refused".into()),
+            Ok(Reply::Json(json!({}))),
+            Ok(Reply::Json(
+                json!({"message":{"bot_id":"b2","task_id":"t"}}),
+            )),
+        ] {
+            send(&mut s);
+            send(&mut s);
+            assert_eq!(s.space.pending.len(), 1);
+            assert!(s.space.handed.is_none());
+            let request = s.space.pending[0].clone();
+            assert!(receive(&mut s, request, reply));
+            assert!(s.space.handed.is_none());
+            assert!(s.space.error.is_some());
+        }
+    }
+
+    #[test]
+    fn fill_waits_for_receipt() {
+        use crate::view::space::{Reply, receive};
+        let mut s = State::default();
+        crate::fixtures::space_table(&mut s);
+        s.bots = vec![json!({"id":"b1","name":"Helper"})];
+        s.space.begin(Some(1));
+        let mut rt = rune::Runtime::new(
+            s,
+            crate::fixtures::window,
+            (1180.0, 800.0),
+            rune::Env::new(false, 1.0),
+        );
+        for _ in 0..4 {
+            rt.frame(0.0);
+        }
+        for reply in [
+            Err("refused".into()),
+            Ok(Reply::Json(json!({"id":"routine"}))),
+        ] {
+            rt.update(|s, _| s.grid.menu = Some(Open::Fill("f1".into())));
+            crate::view::market::tests::tap(&mut rt, "grid-fill-b1");
+            assert!(rt.state.space.handed.is_none());
+            let request = rt.state.space.pending[0].clone();
+            let accepted = reply.is_ok();
+            assert!(receive(&mut rt.state, request, reply));
+            assert_eq!(
+                rt.state.space.handed.as_deref(),
+                accepted.then_some("Helper")
+            );
+            assert_eq!(rt.state.space.error.is_some(), !accepted);
+        }
     }
 
     #[test]
@@ -2972,8 +3059,16 @@ mod tests {
         choose(&mut s, p, Some(("r1".into(), "f2".into())));
         start(&mut s, p, Some("x"));
         assert!(!commit(&mut s, p));
-        s.grid.typing.as_mut().unwrap().replace_text("12");
-        assert!(commit(&mut s, p));
+        s.grid.typing.as_mut().unwrap().focused = false;
+        choose(&mut s, p, Some(("r1".into(), "f1".into())));
+        assert_eq!(s.grid.at, Some(("r1".into(), "f2".into())));
+        let edit = s.grid.typing.as_mut().unwrap();
+        assert_eq!(edit.text, "x");
+        assert!(edit.focused);
+        edit.replace_text("12");
+        choose(&mut s, p, Some(("r1".into(), "f1".into())));
+        assert_eq!(s.grid.at, Some(("r1".into(), "f1".into())));
+        assert!(s.grid.typing.is_none());
         assert_eq!(now(&link).rows[0].cells["f2"], json!(12));
         // Return on a check cell ticks it, again unticks it.
         choose(&mut s, p, Some(("r1".into(), "f3".into())));

@@ -206,6 +206,7 @@ pub(super) fn row(
         && (address.as_ref().is_some_and(|(parsed, _)| {
             parsed.as_str().trim_end_matches('/') != saved_url.trim_end_matches('/')
         }) || (!chosen_engine.is_empty() && chosen_engine != engine));
+    let name_too_long = !is_preset && name.trim().chars().count() > 60;
     let valid = if is_preset {
         if local_preset {
             url.trim().is_empty() || local
@@ -213,12 +214,12 @@ pub(super) fn row(
             has_key || !key_value.trim().is_empty()
         }
     } else {
-        name.trim().chars().count() <= 60
+        !name_too_long
             && suggested_name.is_some()
             && (!key_value.trim().is_empty() || (!target_changed && (has_key || local)))
     };
     // What Save still waits for.
-    let missing = if valid || local_preset {
+    let missing = if valid || local_preset || name_too_long {
         None
     } else if !is_preset && url.trim().is_empty() {
         Some(url_key.clone())
@@ -320,7 +321,7 @@ pub(super) fn row(
             ),
             k,
         );
-        if name.trim().chars().count() > 60 {
+        if name_too_long {
             body.push(
                 col().w_full().child(name_row).child(
                     crate::view::field::field_error(k, tr("名称不能超过 60 个字符"))

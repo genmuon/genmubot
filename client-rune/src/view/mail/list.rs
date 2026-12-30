@@ -506,14 +506,7 @@ pub(super) fn list(s: &View<'_>, k: &Kit) -> El {
                 .instant_changes(),
         );
     }
-    let list = if visible_count == 0 {
-        let empty_label = if !b.query.is_empty() {
-            tr("没有找到匹配的邮件")
-        } else {
-            tr("没有星标邮件")
-        };
-        crate::view::empty_state(s, k, &crate::view::panels::icons::MAIL, &empty_label, true)
-    } else if visible_count > 60 {
+    let list = if visible_count > 60 {
         let count = visible_count;
         let current = s.mail.current.clone();
         let settings_page = s.mail.settings_page;
@@ -646,16 +639,14 @@ pub(super) fn list(s: &View<'_>, k: &Kit) -> El {
             )
         })
     };
-    let list = if visible_count > 0 {
+    let list = (visible_count > 0).then(|| {
         crate::theme::card(k)
             .key("mail-messages")
             .px(8.0)
             .py(4.0)
             .child(list)
-    } else {
-        list
-    };
-    let mut rows = col().w_full().gap(4.0).instant_changes().child(list);
+    });
+    let mut rows = col().w_full().gap(4.0).instant_changes().children(list);
     if page.more {
         let skip = page.list.len();
         let island = s.mail.current.clone().unwrap_or_default();
@@ -939,6 +930,7 @@ pub(super) fn mail_row(s: &View<'_>, k: &Kit, item: &Summary) -> El {
     let menu_target = crate::view::context_menu::Target::Mail {
         island: island.clone(),
         id: id.clone(),
+        scope: s.mail.scope(),
     };
     let reference = MailRef {
         island,
@@ -946,11 +938,12 @@ pub(super) fn mail_row(s: &View<'_>, k: &Kit, item: &Summary) -> El {
         id: id.clone(),
     };
     let unread = item.seen == Some(false);
+    let checked = b.selecting && b.selected.contains(&id);
     let leading = if b.selecting {
-        Checkbox::new(b.selected.contains(&id))
-            .label(tr("选择邮件"))
-            .hide_label()
-            .build(k)
+        el().size(28.0, 28.0)
+            .center()
+            .child(crate::view::checkbox::mark(k, checked))
+            .a11y_hidden()
     } else {
         // `.mail-dot`: an 8pt slot that lines every name up, holding the unread dot.
         el().w(8.0)
@@ -987,7 +980,6 @@ pub(super) fn mail_row(s: &View<'_>, k: &Kit, item: &Summary) -> El {
         )
         .child(small(when(item.date.as_deref(), &s.language, false), k))
         .key(format!("mail-message-{id}"))
-        .role("button")
         .label(label)
         .focusable(true)
         .preserve_focus_on_press(crate::view::conversation::typing(
@@ -1020,11 +1012,10 @@ pub(super) fn mail_row(s: &View<'_>, k: &Kit, item: &Summary) -> El {
             crate::view::context_menu::open(s, menu_target.clone(), at)
         }));
     if b.selecting {
-        return line;
+        return line.role("checkbox").checked(checked);
     }
-    let line = line
-        .touch_drag_axis(true)
-        .on_drag(s.drag(move |s: &mut State, drag, tx| {
+    let line = line.role("button").touch_drag_axis(true).on_drag(s.drag(
+        move |s: &mut State, drag, tx| {
             let loc = crate::view::chat_drop::locate(s, drag, tx);
             match drag.phase {
                 Phase::Down => {
@@ -1059,7 +1050,8 @@ pub(super) fn mail_row(s: &View<'_>, k: &Kit, item: &Summary) -> El {
                     crate::view::chat_drop::finish(s, loc.workbench, drag, false, tx);
                 }
             }
-        }));
+        },
+    ));
     if b.pop() {
         return line;
     }

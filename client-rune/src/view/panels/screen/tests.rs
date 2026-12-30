@@ -257,6 +257,22 @@ fn a_failed_frame_is_asked_for_once_more_and_then_waits_for_the_retry_button() {
         "a failed capture still needs the existing retry button"
     );
     assert!(s.screen.failed.is_some());
+
+    // If the failed device disappears, its replacement has no capture to retry.
+    let status = request(&s, Ask::Computers);
+    apply(
+        &mut s,
+        status,
+        Ok(Answer::Computers(
+            json!({"computers":[{"id":"pc","screen":true,"control":"bot"}]}),
+        )),
+    );
+    assert_eq!(s.screen.chosen.as_deref(), Some("pc"));
+    assert!(s.screen.failed.is_none());
+    assert!(matches!(
+        s.actions.as_slice(),
+        [Action::Screen(r)] if r.computer == "pc" && matches!(r.ask, Ask::Frame { .. })
+    ));
 }
 
 #[test]
@@ -1949,6 +1965,37 @@ fn release_active_drag_emits_mouse_up_on_display_switch_and_leave() {
 }
 
 #[test]
+fn upload_percentage_fits_beside_a_long_name() {
+    for name in [
+        "report.pdf".to_owned(),
+        format!("{}.pdf", "report".repeat(32)),
+    ] {
+        let mut s = human();
+        let upload = UploadProgress::new(name, 4);
+        upload.sent_bytes.store(3, Ordering::Release);
+        s.screen.upload = Some(upload);
+        let mut rt = rune::Runtime::new(
+            s,
+            |s, _| {
+                col()
+                    .w_full()
+                    .children(controls::transfer_banner(s, &crate::theme::kit(false)))
+            },
+            (280.0, 80.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let progress = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.text.as_deref() == Some("75%"))
+            .expect("the percentage needs room of its own");
+        let [left, _, width, _] = progress.rect;
+        assert!(left > 0.0 && width > 0.0 && left + width <= 280.5);
+    }
+}
+
+#[test]
 fn upload_preflight_rejects_oversized_file_and_virtual_cursor_respects_zoom_pan() {
     let dir = tempfile::tempdir().unwrap();
     let small = dir.path().join("small.txt");
@@ -2834,6 +2881,11 @@ fn clipboard_send_requires_takeover_and_in_flight_guard() {
         .find(|e| e.key.as_deref() == Some("screen-clip-send"))
         .expect("clipboard send item must render");
     assert!(send_item.disabled);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some(tr("接管操作后可用").as_str()))
+    );
     rt.update(|s, _| {
         send_clipboard_write(s, "blocked".into());
     });
@@ -2925,6 +2977,11 @@ fn lock_confirmation_gates_on_bot_control_and_fits_in_place() {
         .find(|e| e.key.as_deref() == Some("screen-act-lock"))
         .expect("lock menu item must render");
     assert!(lock_item.disabled);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some(tr("接管操作后可用").as_str()))
+    );
 
     rt.update(|s, _| {
         s.edits.remove(crate::view::SELECT_OPEN);

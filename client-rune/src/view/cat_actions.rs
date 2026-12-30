@@ -265,6 +265,18 @@ pub(super) fn render(s: &State, k: &Kit, segment_index: usize, raw: &str) -> Opt
     for (i, action) in actions.into_iter().enumerate() {
         // A model-generated label must never hide the request the click will send.
         let (glyph, label, displayed_target) = match &action {
+            CatAction::Open {
+                target: CatTarget::DeveloperMode,
+                ..
+            } => (
+                CatTarget::DeveloperMode.icon(),
+                tr(if s.developer {
+                    "设置"
+                } else {
+                    "开启开发者模式"
+                }),
+                None,
+            ),
             CatAction::Open { target, label } => (target.icon(), label.clone(), None),
             CatAction::TryMain { prompt } => {
                 let target = main_bot_id(s)?;
@@ -441,6 +453,33 @@ mod tests {
             a, Action::Send { bot, thread: None, sent, .. }
                 if bot == "main-1" && sent == "帮我写个日报挂件"
         )));
+    }
+
+    #[test]
+    fn developer_action_names_its_effect() {
+        const RAW: &str = r#"[{"type":"open","target":"developer_mode","label":"Read more"}]"#;
+        let mut rt = Runtime::new(
+            State {
+                developer: false,
+                ..State::default()
+            },
+            |s, _| render(s, &crate::theme::kit(false), 0, RAW).unwrap(),
+            (480.0, 120.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        for label in [tr("开启开发者模式"), tr("设置")] {
+            assert!(rt.elements().iter().any(|e| {
+                e.key.as_deref() == Some("cat-action-0-0")
+                    && e.label.as_deref() == Some(label.as_str())
+            }));
+            let (x, y) = rt.find("cat-action-0-0").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            assert!(rt.state.developer);
+        }
+        assert_eq!(rt.state.panel.as_deref(), Some("settings"));
     }
 
     #[test]

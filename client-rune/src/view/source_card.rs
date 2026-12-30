@@ -151,7 +151,7 @@ pub(super) fn panel(s: &State, k: &Kit, p: &Preview) -> El {
             .scroll(rune::ScrollSpec {
                 stick_bottom: false,
             })
-            .child(super::reader::column(body)),
+            .child(super::reader::column(s, body)),
     )
 }
 
@@ -164,6 +164,7 @@ fn compact(
     button: El,
     trailing: Option<El>,
 ) -> El {
+    let enabled = button.handlers.get().is_some_and(|h| h.on_press.is_some());
     let button = super::icon_key::keeps_typing(button, super::quota::PHONE)
         .role("button")
         .label(if detail.is_empty() {
@@ -171,7 +172,8 @@ fn compact(
         } else {
             format!("{title}, {detail}")
         })
-        .focusable(true)
+        .focusable(enabled)
+        .disabled(!enabled)
         .min_w(0.0)
         .grow(1.0)
         .center_y()
@@ -191,6 +193,11 @@ fn compact(
             detail,
             k.c.text_muted,
         ));
+    let button = if enabled {
+        super::list_row::states(k, button, false)
+    } else {
+        button
+    };
     if let Some(key) = trailing {
         crate::theme::raise_on(k, row(), crate::theme::face_fill(k))
             .min_w(0.0)
@@ -199,25 +206,14 @@ fn compact(
             .shrink()
             .center_y()
             .radius(crate::theme::radius::MD)
-            .child(super::list_row::states(k, button, false).corners([
-                crate::theme::radius::MD,
-                0.0,
-                0.0,
-                crate::theme::radius::MD,
-            ]))
+            .child(button.corners([crate::theme::radius::MD, 0.0, 0.0, crate::theme::radius::MD]))
             .child(key.mr(4.0))
     } else {
         crate::theme::inset(k)
             .min_w(0.0)
             .max_w(width)
             .shrink()
-            .child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .center_y()
-                    .child(super::list_row::states(k, button, false)),
-            )
+            .child(row().w_full().min_w(0.0).center_y().child(button))
     }
 }
 
@@ -562,6 +558,72 @@ fn read_quote(quote: &MessageReply, k: &Kit) -> El {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn preview_tracks_width() {
+        for (width, side) in [(640.0, 31.0), (390.0, 12.0), (640.0, 31.0)] {
+            let s = State::default();
+            s.popouts.width.set(Some(width));
+            let mut rt = rune::Runtime::new(
+                s,
+                |s, _| {
+                    let preview = Preview {
+                        session: s.backend_session,
+                        view: s.chat_view,
+                        body: Body::Quote(Box::new(MessageReply::widget(
+                            crate::composition::WidgetSource {
+                                name: "Report".into(),
+                                card: summary("widget", "Report", ""),
+                                text: "Summary".into(),
+                            },
+                        ))),
+                    };
+                    panel(s, &crate::theme::kit(false), &preview)
+                },
+                (width, 300.0),
+                rune::Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            let elements = rt.elements();
+            let left = |key: &str| {
+                elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .expect(key)
+                    .rect[0]
+            };
+            assert_eq!(left("widget-snapshot") - left("chat-mail-preview"), side);
+        }
+    }
+
+    #[test]
+    fn mail_open_state() {
+        for (ready, id, bot, enabled) in [
+            (true, "letter", "alpha", true),
+            (false, "letter", "alpha", false),
+            (true, "", "alpha", false),
+            (true, "letter", "", false),
+        ] {
+            let mut rt = rune::Runtime::new(
+                State {
+                    ready,
+                    messages: vec![json!({"id":id,"bot_id":bot,"filename":"report.eml"})],
+                    ..State::default()
+                },
+                |s, _| mail_card(s, &s.messages[0], &crate::theme::kit(false), 320.0, None),
+                (360.0, 120.0),
+                rune::Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            let open = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.role == "button")
+                .unwrap();
+            assert_eq!(open.disabled, !enabled);
+            assert_eq!(open.focusable, enabled);
+        }
+    }
 
     #[test]
     fn a_closed_or_switched_preview_discards_late_mail() {

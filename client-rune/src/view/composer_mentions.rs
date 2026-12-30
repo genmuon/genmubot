@@ -504,25 +504,32 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<El> {
     let option = move |index, choice: Choice| {
         let k = &kit;
         let called = called.clone();
-        let (title, source) = (choice.title.clone(), choice.source.clone());
+        let label = format!("{}, {}", choice.title, choice.source);
+        let title = text(&choice.title).help_when_truncated(&choice.title);
+        let title = match &choice.kind {
+            ChoiceKind::File { .. } | ChoiceKind::SpaceItem { folder: false, .. } => {
+                title.truncate_middle()
+            }
+            _ => title.max_lines(1),
+        };
+        let source = text(&choice.source).help_when_truncated(&choice.source);
         popup_option(
             k,
             option_key(&choice),
-            &title,
+            &label,
             index == active,
             0.0,
             move |s| choose(s, &called, &choice),
         )
         .child(
-            text(title)
+            title
                 .grow(1.0)
                 .min_w(0.0)
-                .max_lines(1)
                 .font(font(k, 13.0, 500.0))
                 .color(k.c.text_base),
         )
         .child(
-            text(source)
+            source
                 .max_lines(1)
                 .min_w(0.0)
                 .shrink()
@@ -1267,6 +1274,39 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn file_mention_sources() {
+        let mut s = test_state();
+        s.composer = rune::TextEdit::new("@report");
+        s.composer.set_caret(7);
+        s.composer.focused = true;
+        s.mention_listing = Some(WorkspaceListing {
+            scope: s.composition_scope().unwrap(),
+            path: format!("{}report", composition::SEARCH_PREFIX),
+            entries: vec![
+                json!({"name":"report.md","path":"drafts/report.md"}),
+                json!({"name":"report.md","path":"final/report.md"}),
+            ],
+            error: None,
+        });
+        let mut rt = rune::Runtime::new(
+            s,
+            |s, _| menu(s, &crate::theme::kit(false)).unwrap(),
+            (320., 240.),
+            rune::Env::default(),
+        );
+        rt.frame(0.);
+        let all = rt.elements();
+        for dir in ["drafts", "final"] {
+            let key = format!("mention-option-file:{dir}/report.md");
+            let row = all.iter().find(|e| e.key.as_deref() == Some(&key)).unwrap();
+            assert_eq!(
+                row.label.as_deref(),
+                Some(format!("report.md, {dir}").as_str())
+            );
+        }
     }
 
     #[test]

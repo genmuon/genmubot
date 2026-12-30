@@ -157,7 +157,8 @@ pub(crate) fn heard(s: &mut State, change: &rune::SelectionChange) {
     let words = change
         .selection()
         .filter(|selection| !change.dragging() && in_region(selection))
-        .map(|selection| clip(selection.text().trim(), MAX_SELECTION_BYTES))
+        // Copy keeps the exact selection. Search and quotes apply their own limits.
+        .map(|selection| selection.text())
         .filter(|words| worth(words) && !s.selection_bar.is_empty());
     s.selection = past_keys(&mut s.selection_keys, words);
 }
@@ -654,6 +655,7 @@ pub(crate) fn window<S: 'static>(
                 )
                 .child(
                     text(w.words.to_owned())
+                        .selectable(true)
                         .font(font(k, 12.0, 400.0))
                         .color(k.c.text_muted)
                         .max_lines(2)
@@ -707,6 +709,12 @@ pub(crate) fn window<S: 'static>(
         "问点什么"
     });
     let input_style = font(k, 13.0, 400.0).lh(crate::theme::line(k, 13.0) * 1.4);
+    let can_send = !w.asking && w.edit.preedit().is_none() && !w.edit.text.trim().is_empty();
+    let send = move |s: &mut S| {
+        if can_send {
+            act(s, Do::Send);
+        }
+    };
     let mod_send = s.send_key == "mod";
     let field_inner = rune::text_input(w.edit, input_style)
         .w_full()
@@ -730,7 +738,7 @@ pub(crate) fn window<S: 'static>(
                 let mod_key = event.mods.cmd || event.mods.ctrl;
                 if mod_send {
                     if mod_key && !event.mods.alt && !event.mods.shift {
-                        act(s, Do::Send);
+                        send(s);
                     } else if !mod_key && !event.mods.alt {
                         edit(s).insert("\n");
                     } else {
@@ -739,7 +747,7 @@ pub(crate) fn window<S: 'static>(
                 } else if event.mods.shift {
                     edit(s).insert("\n");
                 } else if !mod_key && !event.mods.alt {
-                    act(s, Do::Send);
+                    send(s);
                 } else {
                     return false;
                 }
@@ -760,7 +768,6 @@ pub(crate) fn window<S: 'static>(
     .key("aside-question")
     .grow(1.0)
     .min_w(0.0);
-    let can_send = !w.asking && w.edit.preedit().is_none() && !w.edit.text.trim().is_empty();
     let mut line = row().gap(6.0).center_y().child(field);
     if let Some(last) = last {
         line = line.child(step_to_xs(icon_key_in(
@@ -781,11 +788,7 @@ pub(crate) fn window<S: 'static>(
         28.0,
         k,
         Look::accent().disabled(!can_send),
-        move |s: &mut S| {
-            if can_send {
-                act(s, Do::Send);
-            }
-        },
+        send,
         |base| base,
     )));
     let list = col()
@@ -794,7 +797,7 @@ pub(crate) fn window<S: 'static>(
         .grow(1.0)
         .min_h(0.0)
         .scroll(rune::ScrollSpec { stick_bottom: true })
-        .child(replies);
+        .child(super::readable::readable(replies));
     let mut body = col()
         .key("aside")
         .role("dialog")
@@ -973,10 +976,11 @@ pub(crate) fn bar(
     from: Option<String>,
     extra: Vec<El>,
 ) -> Option<El> {
+    let words = std::sync::Arc::<str>::from(words);
     let mut items: Vec<El> = buttons(s, k)
         .into_iter()
         .map(|(id, e)| {
-            let (words, from) = (words.to_owned(), from.clone());
+            let (words, from) = (words.clone(), from.clone());
             e.on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 run(s, tx, &id, &words, from.clone())
             })

@@ -2548,6 +2548,12 @@ fn loading_send_options_keeps_the_draft_and_toolbar_in_place() {
             });
             settle_rt(&mut rt);
             assert_eq!(anchors(&rt), before);
+            let options = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("composer-queue-send"))
+                .unwrap();
+            assert_eq!(options.help.as_deref(), Some(tr("发送选项").as_str()));
             rt.tap_key("composer-queue-send");
             assert_eq!(rt.panel(), Some("composer-send-options"));
             assert_eq!(rt.state.composer.text, draft);

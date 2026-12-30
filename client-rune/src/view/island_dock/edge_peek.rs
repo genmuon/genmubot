@@ -251,7 +251,7 @@ fn card(s: &State, k: &Kit, id: &str, expanded: bool) -> El {
             .hover(theme::hover_fill(k))
             .press(k.c.pressed)
             .child(bookmark_mark(s, k, &entry, 16.))
-            .child(clipped(entry.name, font(k, 13., 600.), k.c.text_base).max_lines(1))
+            .child(clipped(entry.name.clone(), font(k, 13., 600.), k.c.text_base).max_lines(1))
             .on_press(move |s: &mut State, tx: &mut Tx| {
                 on_peek(s, tx, &pane_id, |s| show(s, &pane_id))
             }),
@@ -265,14 +265,7 @@ fn card(s: &State, k: &Kit, id: &str, expanded: bool) -> El {
     let mut body = col().grow(1.).min_w(0.).child(header);
     if expanded {
         body = body.child(theme::hairline(k));
-        let cached = glance::cached_rows(s, id, 3);
-        let fallback;
-        let rows: &[glance::Row] = if cached.is_empty() {
-            fallback = [glance::Row::open_pane(tr("打开"))];
-            &fallback
-        } else {
-            &cached
-        };
+        let rows = glance::cached_rows(s, id, 3);
         let inset = corner - crate::theme::radius::MD;
         let pad = 12. - inset;
         let mut list = col()
@@ -281,6 +274,9 @@ fn card(s: &State, k: &Kit, id: &str, expanded: bool) -> El {
             .min_w(0.)
             .px(inset)
             .pb(inset);
+        if rows.is_empty() {
+            list = list.child(glance::empty_body(s, k, &entry).h(row_h - 1.));
+        }
         let rows_len = rows.len();
         for (index, item) in rows.iter().enumerate() {
             let (target, pane_id) = (Arc::new(item.clone()), id.to_owned());
@@ -348,6 +344,37 @@ mod tests {
                     Side::Bottom => y + h <= 400,
                 });
             }
+        }
+    }
+
+    #[test]
+    fn edge_peek_status() {
+        for (data, status) in [
+            (None, "glance-loading"),
+            (Some(serde_json::json!({})), "glance-empty"),
+            (
+                Some(serde_json::json!({"error":"offline"})),
+                "glance-failed",
+            ),
+        ] {
+            let mut s = State {
+                fixture: true,
+                ready: true,
+                ..State::default()
+            };
+            if let Some(data) = data {
+                s.panel_cache.insert(s.edge_limits(), data);
+            }
+            let mut rt = rune::Runtime::new(
+                s,
+                |s, _| card(s, &theme::with_system_unscaled(s, false), USAGE, true),
+                (264., 90.),
+                rune::Env::default(),
+            );
+            rt.frame(0.);
+            assert!(rt.find("edge-preview-header").is_some());
+            assert!(rt.find(status).is_some(), "{status}");
+            assert!(rt.find("edge-preview-row-0").is_none());
         }
     }
 

@@ -70,13 +70,14 @@ pub(super) fn kind_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> O
     let [left, top, w, h] = super::menu::sheet_frame(list.size(k), view);
     let close = |s: &mut State| s.pick_kind = None;
     let sheet = crate::theme::surface(
-        super::clip_inside(list.build(k), [crate::theme::corner(s, 10); 4]),
+        super::clip_inside(list.rows(k), [crate::theme::corner(s, 10); 4]),
         s,
         k,
         10,
     )
     .key("pick-kind")
     .role("menu")
+    .focus_group()
     .label(tr("添加附件"))
     .absolute(left, top)
     .size(w, h)
@@ -90,6 +91,7 @@ pub(super) fn kind_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> O
             .absolute(0.0, 0.0)
             .size(view[0], view[1])
             .on_press(close)
+            .role("presentation")
             .modal(true, close)
             .child(sheet),
     )

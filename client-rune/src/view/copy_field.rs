@@ -26,6 +26,8 @@ pub fn copy_field(s: &State, k: &Kit, key: &str, label: &str, value: &str) -> El
     let side = 32.0;
     let mark = if copied {
         el().key(format!("{key}-tick"))
+            .role("status")
+            .label(tr("已复制"))
             .size(side, side)
             .center()
             .child(
@@ -41,7 +43,7 @@ pub fn copy_field(s: &State, k: &Kit, key: &str, label: &str, value: &str) -> El
                     .sequence(rune::Sequence::new(&POP)),
             )
     } else {
-        el().size(side, side).center().child(
+        el().size(side, side).center().a11y_hidden().child(
             rune::icon(&icons::COPY, 16.0)
                 .color(k.c.icon_base)
                 .group_color(k.c.text_accent),
@@ -78,7 +80,7 @@ pub fn copy_field(s: &State, k: &Kit, key: &str, label: &str, value: &str) -> El
                 .a11y_hidden(),
         )
         .child(el().w(1.0).fill(crate::theme::separator(k)).a11y_hidden())
-        .child(mark.self_center().a11y_hidden())
+        .child(mark.self_center())
         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             tx.copy(value_text.clone());
             s.mark_copied(&key_owned);
@@ -114,6 +116,8 @@ mod tests {
     #[test]
     fn pressing_copies_the_value_and_ticks_until_poll_expires_it() {
         let mut rt = Runtime::new(State::default(), view, (300.0, 80.0), Env::new(false, 1.0));
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
         rt.frame(0.0);
         assert!(rt.find("code-tick").is_none());
         let (x, y) = rt.find("code").unwrap();
@@ -121,6 +125,17 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(0.0);
         assert!(rt.find("code-tick").is_some());
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some("ABCD-1234")
+        );
+        let nodes = rt.accessibility_tree().nodes;
+        let (_, tick) = nodes
+            .iter()
+            .find(|(_, n)| n.author_id() == Some("code-tick"))
+            .expect("the copy result is announced");
+        assert_eq!(tick.label(), Some(tr("已复制").as_str()));
+        assert_eq!(tick.live(), Some(rune::rune_a11y::Live::Polite));
         assert!(!poll(&mut rt.state), "still shown inside two seconds");
         rt.state.copied.as_mut().unwrap().1 -= SHOWN;
         assert!(poll(&mut rt.state));

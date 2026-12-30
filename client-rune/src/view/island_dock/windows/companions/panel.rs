@@ -255,7 +255,23 @@ impl Bubble {
                     .size(38.0, TAIL)
                     .absolute(if self.left { self.tip } else { self.tip - 38.0 }, 0.0),
             );
-        let body = col().w_full().h_full().child(card);
+        // Only the rectangle gets native frost. Match the opaque tail just
+        // across its base (x = 12..32), leaving the other edges untouched.
+        let join = theme::native_glass(s).then(|| {
+            let center = self.tip + if self.left { 22. } else { -22. };
+            let reach = 28.;
+            el().absolute(center - reach, 0.)
+                .w(2. * reach)
+                .h_full()
+                .inert()
+                .a11y_hidden()
+                .radial_gradient(
+                    [0.5, if self.above { 1. } else { 0. }],
+                    [reach, TAIL * 1.5],
+                    [(0., color), (0.4, color), (1., color.alpha(0.))],
+                )
+        });
+        let body = col().w_full().h_full().children(join).child(card);
         let radius = theme::glass_radius(s);
         // Popover lets the window shadow follow the entire silhouette without a second rim.
         let card = theme::compact_surface(body, s, k, radius, rune::SystemMaterial::Popover)
@@ -643,7 +659,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         p.bubble
             .wrap(s, k, card)
             .children(context_menu::text_layer(s, k, size, 1.0, [0.0, 0.0], wk))
-            .children(icon_key::name_layer(s, k, size, [0.0, 0.0], wk))
+            .children(icon_key::name_layer(s, k, size, 1.0, [0.0, 0.0], wk))
     };
     let name = b.str_nonempty("name").unwrap_or("Bot");
     let body = match &p.page {

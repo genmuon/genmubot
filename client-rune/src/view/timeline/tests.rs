@@ -1152,6 +1152,25 @@ fn tools_menu_exposes_edit_and_regenerate_for_latest_turn_only() {
     assert!(rt.find("message-save").is_some());
 
     let at = Some([8.0, 8.0]);
+    for picked in [None, Some("最新")] {
+        let mut s = base_state();
+        open_tools(&mut s, 3, at);
+        s.message_menu.as_mut().unwrap().selected = picked.map(str::to_owned);
+        let mut rt = render_menu(s);
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        let (x, y) = rt.find("message-copy").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(
+            clipboard.text().as_deref().map(String::as_str),
+            Some(picked.unwrap_or("最新问题"))
+        );
+        assert!(rt.state.copied("message-copy-3"));
+        assert!(rt.state.panel.is_none());
+    }
+
     let mut s = base_state();
     open_tools(&mut s, 3, at);
     let mut rt = render_menu(s);
@@ -1956,7 +1975,7 @@ fn report_from_reply_uses_its_own_request_and_cannot_expose_a_private_thread() {
         bots: vec![json!({"id":"a","name":"Analysis"})],
         messages: vec![
             json!({"id":1,"entry":1,"role":"user","task_id":"first","text":"Compare last week","mentions":{"widgets":[{"name":"Sales"}]}}),
-            json!({"id":2,"entry":2,"role":"assistant","task_id":"first","task_status":"completed","text":"# Summary\n| Region | Total |\n| --- | --- |\n| East | 1280 |\n[Sources](https://reports.example.org/items?session=never-copy)"}),
+            json!({"id":2,"entry":2,"role":"assistant","task_id":"first","task_status":"completed","text":"~~~~md\n~~~\n# Example\n[Link](https://code.example.org)\n~~~~\n# Summary\n| Region | Total |\n| --- | --- |\n| East | 1280 |\n[Sources](https://reports.example.org/items?session=never-copy)"}),
             json!({"id":3,"entry":3,"role":"user","task_id":"next","text":"A different task"}),
         ],
         ..State::default()
@@ -1967,6 +1986,7 @@ fn report_from_reply_uses_its_own_request_and_cannot_expose_a_private_thread() {
     let form = s.routines.form.as_ref().unwrap();
     let body = form.build_body().unwrap();
     assert_eq!(body["bot_id"], "a");
+    assert_eq!(body["name"], "Summary");
     assert_eq!(body["prompt"], "Compare last week");
     assert_eq!(body["schedule"], "0 9 * * 1");
     assert_eq!(body["report"]["sources"], "Sales, reports.example.org");
@@ -1976,7 +1996,13 @@ fn report_from_reply_uses_its_own_request_and_cannot_expose_a_private_thread() {
             .unwrap()
             .contains("Region | Total")
     );
-    for old in ["1280", "never-copy", "Not part", "different task"] {
+    for old in [
+        "1280",
+        "never-copy",
+        "Not part",
+        "different task",
+        "Example",
+    ] {
         assert!(!body.to_string().contains(old));
     }
     assert!(s.actions.iter().all(|a| !a.is_mutation()));

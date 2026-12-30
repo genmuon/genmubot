@@ -567,7 +567,11 @@ pub(super) fn dev_links(
     // Where it runs earns a chip only while that computer is offline.
     if let Some((node_name, false)) = ctx.node {
         let label = tr(node_name);
-        let offline_label = format!("{label}\u{2003}{}", tr("不在线"));
+        let offline = tr("不在线");
+        let offline_label = format!("{label}\u{2003}{offline}");
+        let face = font(k, 12.0, 400.0);
+        let name_room =
+            (120.0 - 4.0 - rune::text::measure(&offline, &[], face, None).0.ceil()).max(0.0);
         let readiness = bot.and_then(crate::model::development_readiness_for);
         let clickable = !s.chat_only() || readiness.is_some();
         let mut chip = capsule_chip(
@@ -578,13 +582,21 @@ pub(super) fn dev_links(
         .gap(4.0)
         .help(offline_label.clone())
         .child(dot(k.c.text_muted.alpha(0.6), 6.0))
-        .child(
-            text(offline_label.clone())
-                .font(font(k, 12.0, 400.0))
+        .children((name_room > 0.0).then(|| {
+            text(label)
+                .font(face)
                 .color(k.c.text_muted)
                 .max_lines(1)
-                .max_w(120.0)
-                .truncate(),
+                .max_w(name_room)
+                .truncate()
+                .a11y_hidden()
+        }))
+        .child(
+            text(offline)
+                .font(face)
+                .color(k.c.text_muted)
+                .max_lines(1)
+                .a11y_hidden(),
         );
         if !clickable {
             chip = chip.label(offline_label);

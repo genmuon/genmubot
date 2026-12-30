@@ -171,7 +171,7 @@ pub(super) fn shell(
         Some(t) => col().w_full().child(header).child(t),
         None => reader::head(k, header),
     };
-    reader::card_shell(k, prefix, head, body, multiline)
+    reader::card_shell(s, k, prefix, head, body, multiline)
 }
 
 pub(super) fn clear_edit(edit: &mut TextEdit) {

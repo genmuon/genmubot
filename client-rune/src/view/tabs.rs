@@ -255,7 +255,7 @@ pub(in crate::view) fn compact(
     disabled: bool,
     choose: impl Fn(&mut State) + 'static,
 ) -> El {
-    held(strip, key, disabled, choose, |choose| {
+    let button = held(strip, key, disabled, choose, |choose| {
         tab(
             k,
             strip,
@@ -267,7 +267,12 @@ pub(in crate::view) fn compact(
             disabled,
             choose,
         )
-    })
+    });
+    if selected {
+        button
+    } else {
+        super::icon_key::say_name(button, name.to_owned())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -590,6 +595,39 @@ mod tests {
                     },
                 )),
         )
+    }
+
+    #[test]
+    fn compact_tab_says_its_name_without_selecting() {
+        let mut rt = Runtime::new(
+            State::default(),
+            |s, _| {
+                let k = crate::theme::kit(false);
+                choices(&k, "folders", "文件夹").child(compact(
+                    &k,
+                    "folders",
+                    "inbox",
+                    ("收件箱", &super::super::icons::INBOX),
+                    s.developer,
+                    false,
+                    |s| s.developer = true,
+                ))
+            },
+            (320.0, 120.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let (x, y) = rt.find("inbox").unwrap();
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(0.0);
+        let name = rt.state.key_name.as_ref().map(|n| n.0.as_str());
+        assert_eq!(name, Some("收件箱"));
+        assert!(!rt.state.developer);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.developer);
     }
 
     #[test]

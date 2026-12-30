@@ -338,6 +338,7 @@ fn pane(s: &State, k: &Kit, placement: Option<(&str, [f32; 2])>) -> El {
     let widget = placement.map(|(id, _)| id);
     let item = widget.and_then(|id| super::island_dock::island(s, id));
     let answer = item.is_some_and(|item| item["kind"] == "reply");
+    let mut file = false;
     let title = match widget {
         Some(_) => item
             .and_then(super::connector_widget::name)
@@ -350,7 +351,10 @@ fn pane(s: &State, k: &Kit, placement: Option<(&str, [f32; 2])>) -> El {
                 | Request::SpaceFile { name, .. }
                 | Request::Receipt { name, .. }
                 | Request::CompanyFile { name, .. },
-            ) => name.clone(),
+            ) => {
+                file = true;
+                name.clone()
+            }
             Some(Request::Page(ContentSpec::Mail { .. })) => tr("邮件"),
             Some(Request::CodePreview { title, .. }) => title.clone(),
             _ => tr("附件"),
@@ -428,8 +432,13 @@ fn pane(s: &State, k: &Kit, placement: Option<(&str, [f32; 2])>) -> El {
                             .color(k.c.text_accent),
                     )
             });
+            let heading = super::reader::title(s, k, "content-title", title.clone());
             super::reader::bar("content-header")
-                .child(super::reader::title(s, k, "content-title", title))
+                .child(if file {
+                    heading.truncate_middle().help_when_truncated(title)
+                } else {
+                    heading
+                })
                 .children(line_badge)
         }
     };
@@ -821,6 +830,32 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(rt.find("selection-copy").is_none());
+    }
+
+    #[test]
+    fn clipped_file_title_keeps_its_full_name() {
+        let name = format!("{}-summary.pdf", "quarterly-".repeat(12));
+        let mut rt = rune::Runtime::new(
+            State {
+                fixture: true,
+                content: Some(super::Request::SpaceFile {
+                    path: name.clone(),
+                    name: name.clone(),
+                }),
+                ..State::default()
+            },
+            |s, _| super::panel(s, &crate::theme::kit(false)),
+            (375.0, 520.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let title = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("content-title"))
+            .unwrap();
+        assert!(title.text_cut);
+        assert_eq!(title.help.as_deref(), Some(name.as_str()));
     }
 
     #[test]

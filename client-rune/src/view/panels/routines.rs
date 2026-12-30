@@ -50,7 +50,10 @@ pub(crate) fn reads_bot_routines(path: &str) -> bool {
         .is_some_and(|id| !id.is_empty() && !id.contains('/'))
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum Filter {
     #[default]
     All,
@@ -915,7 +918,7 @@ fn matches_filter(routine: &Value, filter: Filter) -> bool {
     }
 }
 
-pub(super) fn list(s: &State, k: &Kit) -> El {
+pub(super) fn list(s: &State, k: &Kit, width: f32) -> El {
     let mut body = col().key("routines-panel").w_full().gap(10.0);
     let Some(data) = s.panel_cache.get(PATH) else {
         if s.error.is_none() {
@@ -953,20 +956,22 @@ pub(super) fn list(s: &State, k: &Kit) -> El {
                 .filter(|r| matches_filter(r, filter))
                 .count();
             let active = s.routines.filter == filter;
-            (filter == Filter::All || active || (count > 0 && count < routines.len()))
-                .then_some((filter, id, label, icon, count, active))
-        })
-        .collect::<Vec<_>>();
-    if visible.len() > 1 {
-        let iconic = super::super::island_dock::window_width(s) < 520.0;
-        let strip = "routines-filters";
-        let mut filters = tabs::choices(k, strip, "筛选定时任务");
-        for (filter, id, label, icon, count, active) in visible {
+            if filter != Filter::All && !active && (count == 0 || count == routines.len()) {
+                return None;
+            }
             let name = if count == 0 {
                 tr(label)
             } else {
                 format!("{} ({count})", tr(label))
             };
+            Some((filter, id, name, icon, active))
+        })
+        .collect::<Vec<_>>();
+    if visible.len() > 1 {
+        let iconic = tabs::named_width(k, visible.iter().map(|(_, _, name, ..)| name)) > width;
+        let strip = "routines-filters";
+        let mut filters = tabs::choices(k, strip, "筛选定时任务");
+        for (filter, id, name, icon, active) in visible {
             filters = filters.child(tabs::named(
                 s,
                 k,
@@ -994,6 +999,12 @@ pub(super) fn list(s: &State, k: &Kit) -> El {
         .filter(|r| matches_filter(r, s.routines.filter))
         .collect();
 
+    if eligible_bots(s).is_empty() {
+        body = body.child(super::super::empty_note(k, "暂无可创建定时任务的 Bot"));
+        if filtered.is_empty() && s.routines.filter == Filter::All {
+            return body;
+        }
+    }
     if filtered.is_empty() {
         let empty = match s.routines.filter {
             Filter::All => "还没有定时任务",
@@ -1906,6 +1917,34 @@ mod tests {
     }
 
     #[test]
+    fn a_restored_filter_names_the_choice_when_the_strip_has_room() {
+        for width in [480., 320.] {
+            let mut s = sample_state();
+            s.popouts.width.set(Some(width));
+            s.routines.filter = Filter::Paused;
+            let mut rt = Runtime::new(
+                s,
+                |s, _| {
+                    let k = crate::theme::for_state(s);
+                    let width = crate::view::island_dock::window_width(s);
+                    crate::view::panels::panel(s, &k, width).w_full().h_full()
+                },
+                (width, 700.),
+                Env::new(false, 1.),
+            );
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            let [x, _, w, _] = rt.presented("routines-filters").unwrap().0;
+            assert!(x >= 0. && x + w <= width);
+            if width == 480. {
+                let words = rt.presented("routines-filter-paused-words").unwrap().0;
+                assert!(words[2] > 0., "{words:?}");
+            }
+        }
+    }
+
+    #[test]
     fn routine_filters_narrow_the_list_and_always_offer_a_way_back() {
         for count in [0, 1] {
             let mut s = sample_state();
@@ -2113,6 +2152,33 @@ mod tests {
                 && body["name"] == "早报整理 v2"
                 && body["schedule"] == "15 8 * * *"
         )));
+    }
+
+    #[test]
+    fn no_routine_bot_is_explained_without_hover() {
+        let mut s = sample_state();
+        s.bots
+            .retain(|bot| bot["members"].is_array() || !bot["special"].is_null());
+        let mut rt = Runtime::new(s, render, (360., 800.), Env::new(false, 1.));
+        let reason = tr("暂无可创建定时任务的 Bot");
+        let explained = |rt: &mut Runtime<State>| {
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            rt.elements()
+                .into_iter()
+                .any(|e| e.text.as_ref() == Some(&reason))
+        };
+        assert!(explained(&mut rt));
+        assert!(rt.find("routines-card-r-daily").is_some());
+        rt.update(|s, _| {
+            s.panel_cache.insert(PATH.into(), json!({"routines":[]}));
+        });
+        assert!(explained(&mut rt));
+        rt.update(|s, _| s.bots.push(json!({"id":"bot-a", "name":"小助"})));
+        assert!(!explained(&mut rt));
+        tap(&mut rt, "routines-new");
+        assert!(rt.state.routines.form.is_some());
     }
 
     #[test]

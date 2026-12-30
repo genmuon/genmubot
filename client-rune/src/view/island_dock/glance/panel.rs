@@ -41,12 +41,18 @@ pub(in crate::view::island_dock) fn preview_row(
     on_press: impl Fn(&mut State, &mut rune::Tx) + 'static,
     augment: impl FnOnce(El) -> El,
 ) -> El {
-    let label = if stacked && entry.detail.is_empty() {
-        entry.title.clone()
+    let label = [entry.title.as_str(), &entry.detail, &entry.end]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let title = clipped(entry.title.clone(), font(k, 13.0, 600.0), k.c.text_base)
+        .help_when_truncated(&entry.title);
+    let title = if entry.is_file() {
+        title.truncate_middle()
     } else {
-        format!("{}, {}", entry.title, entry.detail)
+        title.max_lines(1)
     };
-    let title = clipped(entry.title.clone(), font(k, 13.0, 600.0), k.c.text_base).max_lines(1);
     let main = if stacked {
         col()
             .min_w(0.)
@@ -260,7 +266,7 @@ fn line(s: &State, k: &Kit, id: &str, index: usize, entry: &rows::Row) -> El {
         .children(plus)
 }
 
-fn empty_body(s: &State, k: &Kit, b: &Bookmark<'_>) -> El {
+pub(in crate::view::island_dock) fn empty_body(s: &State, k: &Kit, b: &Bookmark<'_>) -> El {
     let pane = links::target(s, b.id);
     let (reading, failed) = if let Some(kind) = b.connector {
         let paths = connector_widget::paths(s, kind);

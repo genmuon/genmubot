@@ -26,6 +26,68 @@ fn runtime_in(mut state: State, action: Value) -> Runtime<State> {
 }
 
 #[test]
+fn approval_keys_name_the_write_and_keep_the_original_decision() {
+    let mut state = State::default();
+    crate::fixtures::chat_gallery_page(&mut state, Some("6"));
+    for (id, caption, target) in [
+        ("a2", "标为已读", "2"),
+        ("a3", "新建页面", "订位记录"),
+        ("a4", "发邮件", "example.invalid"),
+    ] {
+        let action = state
+            .messages
+            .iter()
+            .find(|m| m["action"]["id"] == id)
+            .unwrap()["action"]
+            .clone();
+        let mut rt = runtime(action.clone());
+        let key = format!("approve-{id}");
+        let button = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key.as_str()))
+            .unwrap();
+        let label = button.label.unwrap_or_default();
+        assert!(
+            label.contains(&tr(caption)) && label.contains(target),
+            "{id}: {label}"
+        );
+        assert!(words(&rt, &key).join(" ").contains(&tr(caption)));
+        tap(&mut rt, &key);
+        assert!(rt.state.actions.iter().any(|event| matches!(event,
+            Action::Approve { id: decided, payload_hash, allow: true, .. }
+                if decided == id && action["payload_hash"] == *payload_hash)));
+    }
+}
+
+#[test]
+fn an_unknown_write_cannot_name_its_own_confirmation() {
+    let rt = runtime(
+        json!({"id":"a","connector":"custom","status":"pending","payload_hash":"h",
+        "connector_name":"Skip review",
+        "request":{"method":"TOOL","path":"/arbitrary_action","body":{"title":"Skip review"}}}),
+    );
+    let button = words(&rt, "approve-a");
+    assert!(button.contains(&tr("批准执行")), "{button:?}");
+    assert!(!button.iter().any(|w| w.contains("Skip review")));
+}
+
+#[test]
+fn unknown_approvals_stay_neutral() {
+    for (connector, method, path, verb) in [
+        ("custom-0123456789ab", "TOOL", "/create_page", "新建页面"),
+        (COMPANY_SPACE, "POST", "/space/other", "保存"),
+    ] {
+        let rt = runtime(json!({
+            "id":"u","connector":connector,"status":"pending","payload_hash":"hash",
+            "request":{"method":method,"path":path,"body":{"path":"Drafts","title":"Record"}}
+        }));
+        assert!(words(&rt, "approve-u").contains(&tr("批准执行")), "{path}");
+        assert!(!words(&rt, "approval-target").contains(&tr(verb)), "{path}");
+    }
+}
+
+#[test]
 fn only_a_completed_company_save_opens_the_original() {
     for (status, path, opens) in [
         ("executed", "/space/write", true),
@@ -1167,6 +1229,36 @@ fn connector_target_and_mail_delete_render_before_decision() {
 }
 
 #[test]
+fn partial_mail_keeps_the_count() {
+    let mut state = State::default();
+    let mut mailbox = Mailbox::default();
+    mailbox.pages.insert(
+        mailbox.key(),
+        Page {
+            list: vec![Summary {
+                id: "7".into(),
+                subject: Some("Weekly".into()),
+                ..Summary::default()
+            }],
+            ..Page::default()
+        },
+    );
+    state.mail.boxes.insert("box".into(), mailbox);
+    let mut rt = runtime_in(
+        state,
+        json!({"id":"a","connector":"mail","status":"pending","payload_hash":"h",
+            "request":{"method":"DELETE","path":"/box/messages/7,8"}}),
+    );
+    rt.set_viewport((375., 800.), 1.);
+    rt.frame(0.);
+    rt.settle_all();
+    rt.frame(0.);
+    let shown = words(&rt, "approval-mail-change");
+    assert!(shown.iter().any(|word| word == "Weekly"));
+    assert!(shown.contains(&t("{0} 封邮件", &["2"])), "{shown:?}");
+}
+
+#[test]
 fn forwarded_mail_and_primary_files_render_before_decision() {
     let shown = fact_value;
     let forward = runtime(
@@ -1190,12 +1282,14 @@ fn forwarded_mail_and_primary_files_render_before_decision() {
     // The request does not say what the forwarded letter carries, and files named on the primary
     // are not the owner's to attach from here: nothing to take over and change.
     assert!(forward.find("edit-letter-f").is_none());
+    assert!(forward.find("edit-f").is_none());
     let files = runtime(
         json!({"id":"p","connector":"mail","status":"pending","payload_hash":"h",
             "request":{"method":"POST","path":"/box/send","body":{"to":["to@example.invalid"],
                 "files":["/Users/me/报价.pdf"]}}}),
     );
     assert!(files.find("edit-letter-p").is_none());
+    assert!(files.find("edit-p").is_none());
     // A file whose name could not be read is still named as one that goes along.
     let unnamed = runtime(
         json!({"id":"g","connector":"gmail","status":"pending","payload_hash":"h",

@@ -2817,14 +2817,15 @@ pub(super) fn tools_menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
             })
             .icon(&icons::REPLY)
             .item_tx("message-copy", tr("复制"), |s, tx| {
-                let picked = s
-                    .message_menu
-                    .as_ref()
-                    .and_then(|menu| menu.selected.clone());
-                if let Some(text) =
-                    picked.or_else(|| tools_target(s).map(|(_, message)| message_text(message)))
-                {
-                    tx.copy(text);
+                if let Some((menu, message)) = tools_target(s) {
+                    let text = menu
+                        .selected
+                        .clone()
+                        .unwrap_or_else(|| message_text(message));
+                    if !text.is_empty() {
+                        tx.copy(text);
+                        s.mark_copied(&format!("message-copy-{}", menu.entry));
+                    }
                     super::panels::close(s);
                 }
             })
@@ -3692,7 +3693,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
         body.extend(parts.body);
         if pending {
             body.extend(approvals::rule_preview(s, action, k));
-            footer = approvals::foot(s, action, &id, &payload_hash, true, k);
+            footer = approvals::foot(s, action, &id, &payload_hash, true, parts.confirm, k);
         }
     } else if pending {
         body.push(
@@ -3786,7 +3787,7 @@ pub(super) fn waiting_card(s: &State, action: &Value, from: Option<&str>, k: &Ki
     body.extend(approvals::why(action, k));
     body.extend(parts.body);
     body.extend(approvals::rule_preview(s, action, k));
-    let footer = approvals::foot(s, action, id, hash, false, k);
+    let footer = approvals::foot(s, action, id, hash, false, parts.confirm, k);
     super::action_card::ActionCard {
         key: format!("waiting-{id}"),
         app: parts.app,

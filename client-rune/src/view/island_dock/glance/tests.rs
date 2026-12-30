@@ -3030,6 +3030,54 @@ fn a_mail_bookmark_replaces_the_queued_preview_of_the_same_mailbox() {
 }
 
 #[test]
+fn preview_file_name() {
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    let name = format!("{}.pdf", "report".repeat(16));
+    rt.update(|s, _| {
+        space::scene_folder(
+            s,
+            "",
+            vec![serde_json::json!({"path":"mine/report.pdf","name":name,"kind":"file","size":42})],
+        );
+        enter(s, SPACE, true);
+    });
+    settle(&mut rt);
+    let title = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.text.as_deref() == Some(&name))
+        .unwrap();
+    assert!(title.text_cut);
+    assert_eq!(title.help.as_deref(), Some(name.as_str()));
+    let nodes = rt.accessibility_tree().nodes;
+    let (_, row) = nodes
+        .iter()
+        .find(|(_, n)| n.author_id() == Some("glance-row-space-0"))
+        .unwrap();
+    let expected = format!("{name}, {}, 42 B", tr("文件"));
+    assert_eq!(row.label(), Some(expected.as_str()));
+}
+
+#[test]
+fn preview_shares() {
+    let mut s = bench();
+    let source = serde_json::json!({"t":"card","p":{"title":"Goals"},"c":[
+        {"t":"ring","p":{"label":"A","value":null,"max":4}},
+        {"t":"progress","p":{"label":"B","value":8,"max":0}},
+        {"t":"ring","p":{"label":"C","value":0,"max":4}},
+        {"t":"progress","p":{"label":"D","value":8}}
+    ]});
+    let bot = s.selected.clone().unwrap();
+    s.replies.pins.push(serde_json::json!({
+        "kind":"reply","id":"reply-goals","name":"Goals",
+        "bot_id":bot,"chat_id":bot,"source":source.to_string()
+    }));
+    let rows = rows::list(&s, "reply-goals", 4);
+    let values: Vec<_> = rows.iter().map(|row| row.end.as_str()).collect();
+    assert_eq!(values, ["—", "—", "0/4", "8/100"]);
+}
+
+#[test]
 fn link_bookmarks_reorder_on_the_rail_and_pinned_reply_cards_preview_live_rows() {
     let mut rt = screen(fixtures::shelf, 1180., 780.);
     rt.update(|s, _| {
@@ -3080,7 +3128,12 @@ fn link_bookmarks_reorder_on_the_rail_and_pinned_reply_cards_preview_live_rows()
     settle(&mut rt);
     assert!(rt.find("glance-more-reply-spend").is_none());
     assert!(rt.find("glance-row-reply-spend-0").is_some());
-    assert!(rt.find("glance-row-reply-spend-1").is_some());
+    let nodes = rt.accessibility_tree().nodes;
+    let (_, total) = nodes
+        .iter()
+        .find(|(_, n)| n.author_id() == Some("glance-row-reply-spend-1"))
+        .unwrap();
+    assert_eq!(total.label(), Some("Total, 150 USD"));
     for i in [0, 1] {
         click(&mut rt, &format!("glance-add-reply-spend-{i}"));
         settle(&mut rt);

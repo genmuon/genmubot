@@ -153,13 +153,6 @@ fn theme_card(k: &Kit, key: String, name: &str, face: El, chosen: bool) -> El {
         )
 }
 
-/// Wisteria shows once a redeem code has given it to the account.
-fn themes(s: &State) -> impl Iterator<Item = ColourTheme> {
-    THEMES.into_iter().filter(|theme| {
-        theme.id != "wisteria" || crate::view::quota::owns(s, &format!("theme:{}", theme.id))
-    })
-}
-
 const THEME_MIN: f32 = 80.0;
 const THEME_GAP: f32 = 8.0;
 
@@ -213,18 +206,27 @@ fn theme_grid(s: &State, k: &Kit, width: f32) -> El {
         .py(10.0)
         .gap(THEME_GAP)
         .grid_columns(&vec![GridTrack::new(0.0, 1.0); columns])
-        .children(themes(s).map(|theme| {
-            theme_card(
+        .children(THEMES.into_iter().filter_map(|theme| {
+            // The local preference can outlive the account's list of available themes.
+            let selected = chosen.id == theme.id;
+            let available = theme.id != "wisteria" || crate::view::quota::owns(s, "theme:wisteria");
+            if !selected && !available {
+                return None;
+            }
+            let card = theme_card(
                 k,
                 format!("colour-theme-{}", theme.id),
                 theme.name,
                 theme_face(theme, k),
-                chosen.id == theme.id,
-            )
-            .on_press(move |s: &mut State| {
+                selected,
+            );
+            if !available {
+                return Some(card.disabled(true).focusable(false));
+            }
+            Some(card.on_press(move |s: &mut State| {
                 close_colour_card(s);
                 choose_theme(s, theme.id);
-            })
+            }))
         }))
         .child(theme_card(k, "colour-picker".into(), "自定义", own_face, own).on_press(open))
 }
@@ -439,7 +441,7 @@ fn picker_hsv(text: &str, [hue, saturation]: [f32; 2]) -> [f32; 3] {
 
 /// Moves one part of the open colour and shows the theme it makes right away.
 fn drag_colour(s: &mut State, d: &Drag, hue: bool) {
-    let Some(edit) = s.edits.get_mut(CUSTOM) else {
+    let Some(edit) = s.edits.get(CUSTOM) else {
         return;
     };
     let [mut h, mut sat, mut v] = picker_hsv(&edit.text, s.picker_hs);
@@ -450,6 +452,13 @@ fn drag_colour(s: &mut State, d: &Drag, hue: bool) {
         sat = x;
         v = 1.0 - (d.y / d.h.max(1.0)).clamp(0.0, 1.0);
     }
+    preview_colour(s, [h, sat, v]);
+}
+
+fn preview_colour(s: &mut State, [h, sat, v]: [f32; 3]) {
+    let Some(edit) = s.edits.get_mut(CUSTOM) else {
+        return;
+    };
     s.picker_hs = [h, sat];
     *edit = TextEdit::new(from_hsv([h, sat, v]));
     let colour = edit.text.clone();
@@ -478,6 +487,24 @@ pub(crate) fn colour_card(s: &State, k: &Kit) -> Vec<El> {
         .key("colour-field")
         .role("slider")
         .label(tr("饱和度和亮度"))
+        .a11y_value(format!("{:.0}%, {:.0}%", sat * 100.0, v * 100.0))
+        .focusable(true)
+        .tab_always(true)
+        .focus_halo(k, crate::theme::radius::XS)
+        .on_key(move |s: &mut State, event, _| {
+            if event.mods != rune::Mods::default() {
+                return false;
+            }
+            let (x, y) = match event.key {
+                rune::Key::Left => (sat - 0.01, v),
+                rune::Key::Right => (sat + 0.01, v),
+                rune::Key::Down => (sat, v - 0.01),
+                rune::Key::Up => (sat, v + 0.01),
+                _ => return false,
+            };
+            preview_colour(s, [h, x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)]);
+            true
+        })
         .size(w, fh)
         .radius(crate::theme::radius::XS)
         .fill(pure)
@@ -521,6 +548,19 @@ pub(crate) fn colour_card(s: &State, k: &Kit) -> Vec<El> {
         .key("colour-hue")
         .role("slider")
         .label(tr("色相"))
+        .range_value(f64::from(h) * 360.0, 0.0, 360.0)
+        .range_step(1.0)
+        .a11y_value(format!("{:.0}°", h * 360.0))
+        .focusable(true)
+        .tab_always(true)
+        .focus_halo(k, crate::theme::radius::PILL)
+        .on_step(move |s: &mut State, steps, _| {
+            let hue = (h + steps as f32 / 360.0).clamp(0.0, 0.999);
+            preview_colour(s, [hue, sat, v]);
+        })
+        .on_step_limit(move |s: &mut State, maximum, _| {
+            preview_colour(s, [if maximum { 0.999 } else { 0.0 }, sat, v]);
+        })
         .size(w, 14.0)
         .radius(crate::theme::radius::PILL)
         .linear_gradient(std::f32::consts::FRAC_PI_2, rainbow)
@@ -793,6 +833,33 @@ mod tests {
     }
 
     #[test]
+    fn colour_keys_preview_the_selected_theme() {
+        let mut rt = Runtime::new(
+            State::default(),
+            view,
+            (820.0, 1500.0),
+            Env::new(false, 1.0),
+        );
+        rt.set_full_keyboard_access(false);
+        rt.frame(0.0);
+        tap(&mut rt, "colour-picker");
+        rt.update(|_, tx| tx.focus("colour-field", true));
+        rt.frame(0.0);
+        let colour = |rt: &Runtime<State>| hsv(&rt.state.edits[CUSTOM].text).unwrap();
+        let [_, sat, value] = colour(&rt);
+        press(&mut rt, rune::Key::Right);
+        assert!(colour(&rt)[1] > sat);
+        press(&mut rt, rune::Key::Up);
+        assert!(colour(&rt)[2] > value);
+        let hue = colour(&rt)[0];
+        press(&mut rt, rune::Key::Tab);
+        press(&mut rt, rune::Key::Left);
+        assert!(colour(&rt)[0] < hue);
+        assert_eq!(rt.state.colour_theme, rt.state.edits[CUSTOM].text);
+        assert_eq!(crate::theme::chosen_theme(&rt.state).id, "custom");
+    }
+
+    #[test]
     fn custom_colour_reopens_from_the_applied_value() {
         let mut rt = Runtime::new(
             State::default(),
@@ -941,6 +1008,23 @@ mod tests {
         });
         tap(&mut rt, "colour-theme-wisteria");
         assert_eq!(rt.state.colour_theme, "wisteria");
+        // A saved local theme is still in use while account options are unavailable.
+        rt.update(|s, _| s.boot = serde_json::json!({}));
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        let key = "colour-theme-wisteria";
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| { e.key.as_deref() == Some(key) && e.disabled && !e.focusable })
+        );
+        assert!(rt.accessibility_tree().nodes.iter().any(|(_, node)| {
+            node.author_id() == Some(key) && node.toggled() == Some(rune::a11y::Toggled::True)
+        }));
+        tap(&mut rt, "colour-theme-ocean");
+        assert_eq!(rt.state.colour_theme, "ocean");
+        assert!(rt.find(key).is_none());
     }
 
     #[test]

@@ -295,7 +295,8 @@ fn glyph(selected: &str, k: &Kit, item: Item, host: Option<Target>) -> El {
     let mut button = el()
         .key(format!("emoji-{}", item.value.emoji))
         .role("button")
-        .label(name)
+        .label(name.clone())
+        .help(name)
         .focusable(true)
         .checked(chosen)
         .grow(1.0)
@@ -620,6 +621,30 @@ mod tests {
         assert_eq!(compact.len(), 2);
         assert!(compact[0].value.search.contains("grinning"));
         assert!(compact[1].variants[0].search.contains("👋🏿"));
+    }
+
+    #[test]
+    fn emoji_hints() {
+        let mut rt = rune::Runtime::new(
+            State::default(),
+            |_, _| {
+                let k = crate::theme::kit(false);
+                let mut line = row();
+                for item in results(-1, "👍", None) {
+                    line = line.child(glyph("", &k, item, None));
+                }
+                line
+            },
+            (400., 60.),
+            rune::Env::default(),
+        );
+        rt.frame(0.);
+        let all = rt.elements();
+        for key in ["emoji-👍", "emoji-👍🏿"] {
+            let tile = all.iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
+            assert!(tile.label.is_some());
+            assert_eq!(tile.help, tile.label);
+        }
     }
 
     #[test]

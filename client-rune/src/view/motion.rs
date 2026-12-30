@@ -524,9 +524,14 @@ pub fn poll(s: &mut State, time: f64, tx: &mut Tx) -> bool {
         tx.wake_after(wait);
     }
     let count = s.motion.landing.len();
-    s.motion.landing.retain(|_, (_, until)| *until > tx.clock());
+    let reduced = s.motion.reduced_motion();
+    s.motion
+        .landing
+        .retain(|_, (_, until)| !reduced && *until > tx.clock());
     if count != s.motion.landing.len() {
-        tx.animated();
+        if !reduced {
+            tx.animated();
+        }
         return true;
     }
     false
@@ -1429,6 +1434,45 @@ mod tests {
         );
         assert!(motion.anchors.borrow().rects.len() <= MAX_ANCHORS + 1);
         assert!(motion.anchor("msg-0").is_none());
+    }
+
+    #[test]
+    fn owner_menu_remains_usable_when_the_avatar_disappears_on_resize() {
+        for (width, reduced) in [(760., false), (390., true)] {
+            let mut rt = chat_runtime(reduced);
+            rt.set_viewport((761., 800.), 1.);
+            rt.frame(0.);
+            rt.settle_all();
+            let (x, y) = rt.find("settings-entry").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+            rt.settle_all();
+            assert!(rt.find("owner-menu-settings").is_some());
+
+            rt.set_viewport((width, 800.), 1.);
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            assert!(rt.find("settings-entry").is_none());
+            let nodes = rt.accessibility_tree().nodes;
+            assert!(!nodes.iter().any(|(_, node)| {
+                node.author_id() == Some("menu-layer")
+                    && node.role() == rune::rune_a11y::Role::Button
+            }));
+            let (x, y) = rt.find("owner-menu-settings").unwrap();
+            assert!(x > 0. && x < width && y > 0. && y < 800.);
+            if width == 760. {
+                rt.update(|_, tx| tx.focus("owner-menu-settings", true));
+                rt.frame(0.);
+                rt.key(rune::Key::Enter.into());
+            } else {
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+            }
+            rt.frame(0.);
+            assert_eq!(rt.state.panel.as_deref(), Some("settings"));
+        }
     }
 
     #[test]

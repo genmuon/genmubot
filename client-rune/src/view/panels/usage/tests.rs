@@ -387,6 +387,49 @@ fn usage_statement_aligns_labels_and_amounts_across_widget_and_sheet_widths() {
 }
 
 #[test]
+fn a_static_usage_row_does_not_light_up_under_the_pointer() {
+    let mut rt = Runtime::new(
+        (),
+        |_, _| {
+            table_row(
+                &["Sample".into(), "12".into()],
+                false,
+                None,
+                None,
+                &crate::theme::kit(false),
+            )
+            .key("record")
+            .w_full()
+        },
+        (360., 80.),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.);
+    let record = rt.presented("record").unwrap().0;
+    let fills = |rt: &Runtime<()>| {
+        rt.instances
+            .iter()
+            .filter(|inst| {
+                inst.fill[3] > 0.01
+                    && inst
+                        .rect
+                        .iter()
+                        .zip(record)
+                        .all(|(a, b)| (a - b).abs() < 1.)
+            })
+            .count()
+    };
+    let before = fills(&rt);
+    rt.pointer_move(60., record[1] + record[3] / 2.);
+    for _ in 0..8 {
+        rt.frame(0.05);
+    }
+    assert_eq!(fills(&rt), before);
+    rt.frame(0.8);
+    assert!(rt.help_tooltip().is_none());
+}
+
+#[test]
 fn long_words_stay_inside_their_own_column() {
     let lines = vec![Line {
         key: "long".into(),
@@ -431,6 +474,20 @@ fn long_words_stay_inside_their_own_column() {
         assert!(pair[0][0] + pair[0][2] <= pair[1][0] + 0.5, "{words:?}");
     }
     assert!(words.iter().all(|w| w[0] + w[2] <= 460.5), "{words:?}");
+    let ink = rt.core().presented_ink_bounds_by_path();
+    for name in ["状态", "运行", "Token", "28", "1.1M"] {
+        let cell = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.text.as_deref() == Some(name))
+            .unwrap();
+        let [left, _, width, _] = ink[&cell.path];
+        if name == "状态" {
+            assert!(left < 1.0);
+        } else {
+            assert!((left + width - cell.rect[2]).abs() < 1.0, "{name}");
+        }
+    }
 }
 
 #[test]
@@ -1103,6 +1160,100 @@ fn per_bot_usage_shows_measured_runs_and_tokens_without_mixed_costs() {
     rt.frame(0.0);
     assert!(rt.find("usage-bots").is_none());
     assert!(rt.find("usage-bot-0").is_none());
+}
+
+#[test]
+fn a_report_with_tokens_and_no_count_is_not_empty() {
+    let mut state = State::default();
+    state.usage.report = json!({"days":30, "totals":{"tokens":12}});
+    let mut rt = Runtime::new(
+        state,
+        |s, cx| panel(s, &crate::theme::kit(false), cx.window_size().0),
+        (480., 1080.),
+        Env::new(false, 1.),
+    );
+    rt.frame(0.);
+    assert!(rt.find("usage-empty").is_none());
+    for (key, value) in [("usage-total-value", "12"), ("usage-requests-value", "—")] {
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| { e.key.as_deref() == Some(key) && e.text.as_deref() == Some(value) }),
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn usage_preserves_unknowns() {
+    for width in [320., 640.] {
+        let mut state = State::default();
+        state.usage.report = json!({
+            "days": 30, "totals": {"requests": 1, "tokens": null},
+            "scanning": true, "total": 0,
+            "per_bot": [{"bot_name":"A","tokens":null}, {"bot_name":"B","tokens":0,"runs":0}],
+            "budget": {"daily_usd":10,"daily_percent":75,"monthly_usd":20,"monthly_spent_usd":0}
+        });
+        state.panel_cache.insert(
+            USAGE_TODAY.into(),
+            json!({"bots":[{"id":"c","name":"C","tokens":0}]}),
+        );
+        state.panel_cache.insert(
+            USAGE_LIMITS.into(),
+            json!({"groups":[{"id":"a","name":"A","rows":[
+                {"label":"5h","left":null}, {"label":"7d","left":0}
+            ]}]}),
+        );
+        let mut rt = Runtime::new(
+            state,
+            |s, cx| {
+                let k = crate::theme::kit(false);
+                col()
+                    .children(scan_status(s, &k, false))
+                    .child(panel(s, &k, cx.window_size().0))
+                    .child(limit_group(&groups(limits_board(s))[0], &k))
+            },
+            (width, 1200.),
+            Env::new(false, 1.),
+        );
+        rt.frame(0.);
+        let elements = rt.elements();
+        let cells = |key: &str| {
+            let path = format!("/{key}/");
+            elements
+                .iter()
+                .filter(|e| e.path.contains(&path))
+                .filter_map(|e| e.text.as_deref())
+                .collect::<Vec<_>>()
+        };
+        assert!(cells("usage-scanning")[0].ends_with("—\u{2003}0"));
+        assert!(cells("usage-total").contains(&"—"));
+        assert_eq!(cells("usage-bot-0"), ["A", "—", "—"]);
+        assert_eq!(cells("usage-bot-1"), ["B", "0", "0"]);
+        assert!(cells("usage-today-c").ends_with(&["—", "0"]));
+        assert!(cells("usage-budget-daily").contains(&"—\u{2003}$10.00"));
+        assert!(cells("usage-budget-monthly").contains(&"$0.00\u{2003}$20.00\u{2003}0%"));
+        let zero = t("剩 {0}%", &["0"]);
+        let unknown = tr("未知");
+        for key in ["usage-limit-a-0", "window-0", "usage-budget-daily"] {
+            let path = format!("/{key}/");
+            assert!(cells(key).iter().any(|s| s.starts_with('—')));
+            let mut row = elements.iter().filter(|e| e.path.contains(&path));
+            assert!(!row.clone().any(|e| e.role == "progressbar"));
+            assert!(row.any(|e| e.label.as_deref().is_some_and(|s| s.contains(&unknown))));
+        }
+        for key in ["usage-limit-a-1", "window-1", "usage-budget-monthly"] {
+            let path = format!("/{key}/");
+            if key != "usage-budget-monthly" {
+                assert!(cells(key).contains(&zero.as_str()));
+            }
+            assert!(
+                elements
+                    .iter()
+                    .any(|e| e.path.contains(&path) && e.role == "progressbar")
+            );
+        }
+    }
 }
 
 #[test]

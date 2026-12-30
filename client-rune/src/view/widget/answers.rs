@@ -562,10 +562,9 @@ fn pin_handle(
     recent: Option<(i64, usize)>,
 ) -> El {
     let live = live_id(s, root, owner);
-    let (target, pinned) = (
-        live.unwrap_or(id),
-        s.replies.pins.iter().any(|p| p["id"] == id),
-    );
+    let target = live.unwrap_or(id);
+    let existing = s.replies.pins.iter().find(|p| p["id"] == id);
+    let pinned = existing.is_some();
     let new = (live.is_none() && !pinned).then(|| {
         let name = reply::card_name(root);
         let title = if name.is_empty() { tr("挂件") } else { name };
@@ -584,6 +583,9 @@ fn pin_handle(
     } else {
         (tr("固定到侧边栏"), &icons::PIN)
     };
+    let name = titled(root)
+        .or_else(|| new.as_deref().or(existing)?.str_nonempty("name"))
+        .map_or_else(|| label.clone(), |title| format!("{title}, {label}"));
     let key = recent.map_or_else(
         || format!("answer-pin-{id}"),
         |(e, o)| format!("chat-side-pin-{e}-{o}"),
@@ -611,7 +613,6 @@ fn pin_handle(
             let chip = title_chip(k, title, glyph, pinned)
                 .key(key)
                 .role("button")
-                .label(format!("{title}: {label}"))
                 .focusable(true)
                 .focus_halo(k, R::MD)
                 .hover(T::hover_fill(k))
@@ -641,7 +642,7 @@ fn pin_handle(
             press,
         ),
     };
-    island_dock::answer_handle(s, button, target, new)
+    island_dock::answer_handle(s, button.label(name), target, new)
 }
 
 pub(in crate::view) fn recent_pin_key(
@@ -991,6 +992,30 @@ mod tests {
         let nested = json!([{"t":"card","p":{"title":"Weather"},"c":["Sunny"]}]);
         assert_eq!(name(nested), "Weather");
         assert_eq!(name(json!(["-5 degrees tonight"])), "-5 degrees tonight");
+    }
+
+    #[test]
+    fn reply_card_pin_names_its_target() {
+        fn scene(s: &State, _: &mut rune::Cx<State>) -> El {
+            recent_pin_key(s, &crate::theme::kit(false), 20, 0).unwrap()
+        }
+        for card in [
+            json!({"t":"card","p":{"title":"Budget"},"c":["Estimate"]}),
+            json!(["Budget"]),
+        ] {
+            let mut s = State::default();
+            crate::fixtures::recent_cards(&mut s);
+            s.messages[1]["text"] = json!(format!("```genmubot-card\n{card}\n```"));
+            let mut rt = rune::Runtime::new(s, scene, (320., 480.), rune::Env::new(false, 1.));
+            rt.frame(0.);
+            let pin = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("chat-side-pin-20-0"))
+                .unwrap();
+            assert_eq!(pin.role, "button");
+            assert_eq!(pin.label, Some(format!("Budget, {}", tr("固定到侧边栏"))));
+        }
     }
 
     #[test]

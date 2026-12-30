@@ -54,8 +54,8 @@ pub(crate) fn answered(s: &mut State, path: String, value: Result<Value, String>
                     s.edits.remove(&format!("{path}-{name}"));
                 }
                 s.edits.remove(&format!("{path}-{ALLOW_PRIVATE}"));
-                s.edits.remove(&format!("{path}-{CONFIRM_REMOVE}"));
             }
+            s.edits.remove(&format!("{path}-{CONFIRM_REMOVE}"));
             s.panel_cache.insert(path, data);
         }
         Err(error) => {
@@ -374,6 +374,8 @@ mod tests {
         assert_eq!(state.edits[&private_key].text, "true");
 
         // Reopening refreshes the saved provider, not either field of the draft.
+        let confirm = format!("{path}-{CONFIRM_REMOVE}");
+        state.edits.insert(confirm.clone(), TextEdit::new("on"));
         read(&mut state, &path);
         answered(
             &mut state,
@@ -382,6 +384,7 @@ mod tests {
         );
         assert_eq!(state.edits[&key].text, "new.example.com");
         assert_eq!(state.edits[&private_key].text, "true");
+        assert!(!state.edits.contains_key(&confirm));
 
         answered(
             &mut state,
