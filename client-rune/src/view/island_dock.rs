@@ -3016,9 +3016,15 @@ fn shelf_badge(s: &State, id: &str, k: &Kit, style: BadgeStyle) -> Option<El> {
                     .label(tr(lbl)),
             )
         }
-        "calendar" | "team-calendar" => announced_meeting(s, kind, chrono::Utc::now())
-            .is_some()
-            .then(|| super::badge::dot(tr("即将有日程"), k).key(format!("island-badge-{id}"))),
+        "calendar" | "team-calendar" => {
+            let (minutes, _) = announced_meeting(s, kind, chrono::Utc::now())?;
+            let label = if minutes <= 0 {
+                tr("日程进行中")
+            } else {
+                tr("即将有日程")
+            };
+            Some(super::badge::dot(label, k).key(format!("island-badge-{id}")))
+        }
         _ => None,
     }
 }
@@ -7097,6 +7103,49 @@ mod tests {
                     && e.text.as_deref() == Some("My next flights")
             });
             assert_eq!(typed, busy);
+        }
+    }
+
+    #[test]
+    fn calendar_badge_only_announces_the_current_phase() {
+        for (kind, width) in [
+            ("calendar", 1180.0),
+            ("team-calendar", 1180.0),
+            ("calendar", 390.0),
+            ("team-calendar", 390.0),
+        ] {
+            let mut s = workbench();
+            s.fixture = true;
+            s.islands = vec![json!({"id": "cal-1", "name": "Calendar", "kind": kind, "emoji": ""})];
+            s.island_dock.layout.columns.clear();
+            show(&mut s, COLLAB);
+            let path = super::connector_widget::calendar_week_path(&s, kind, 0);
+            let mut rt = Runtime::new(s, crate::view::view, (width, 800.0), Env::new(false, 1.0));
+            let now = chrono::Utc::now();
+            let at = |mins| (now + chrono::Duration::minutes(mins)).to_rfc3339();
+            for (start, end, expected) in [
+                (30, 60, None),
+                (10, 40, Some("即将有日程")),
+                (-10, 20, Some("日程进行中")),
+                (-40, -10, None),
+            ] {
+                rt.state.panel_cache.insert(
+                    path.clone(),
+                    json!({"events": [{"title": "Private event", "start": at(start), "end": at(end)}]}),
+                );
+                rt.invalidate();
+                rt.frame(0.0);
+                assert_eq!(
+                    rt.find("island-badge-cal-1").is_some(),
+                    expected.is_some(),
+                    "{kind} at {start}, width {width}"
+                );
+                assert_eq!(
+                    spoken_value(&rt, "island-bookmark-cal-1"),
+                    expected.map(tr),
+                    "{kind} at {start}, width {width}"
+                );
+            }
         }
     }
 
