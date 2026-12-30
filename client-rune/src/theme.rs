@@ -1786,12 +1786,16 @@ pub fn with_system_unscaled(s: &crate::model::State, system_dark: bool) -> Kit {
     with_system_scaled(s, system_dark, false)
 }
 
-pub fn is_dark(s: &crate::model::State, system_dark: bool) -> bool {
+pub(crate) fn color_scheme(s: &crate::model::State) -> rune::ColorScheme {
     match s.theme_mode.as_str() {
-        "dark" => true,
-        "light" => false,
-        _ => system_dark,
+        "dark" => rune::ColorScheme::Dark,
+        "light" => rune::ColorScheme::Light,
+        _ => rune::ColorScheme::System,
     }
+}
+
+pub fn is_dark(s: &crate::model::State, system_dark: bool) -> bool {
+    color_scheme(s).is_dark(system_dark)
 }
 
 fn with_system_scaled(s: &crate::model::State, system_dark: bool, zoomed: bool) -> Kit {
@@ -2003,17 +2007,23 @@ pub(crate) fn overlay_opacity(tint: f32) -> f32 {
 /// A detached status strip fills its native bounds, so there is no room for an outer
 /// shadow. On macOS the tint lives inside the material as Rune skips its own fill.
 pub(crate) fn island_surface(content: El, s: &crate::model::State, k: &Kit) -> El {
-    compact_surface(content, s, k, ISLAND / 2.0)
+    compact_surface(content, s, k, ISLAND / 2.0, rune::SystemMaterial::Glass)
 }
 
-pub(crate) fn compact_surface(content: El, s: &crate::model::State, k: &Kit, radius: f32) -> El {
+pub(crate) fn compact_surface(
+    content: El,
+    s: &crate::model::State,
+    k: &Kit,
+    radius: f32,
+    material: rune::SystemMaterial,
+) -> El {
     let outer = rune::col().key("widget-compact").clip_rounded(radius);
     let face = sheet(s, k);
     if !native_glass(s) {
         return outer.fill(face).child(content);
     }
     let tint = (s.glass_tint / 100.0).clamp(0.0, 1.0);
-    outer.system_material(rune::SystemMaterial::Glass).child(
+    outer.system_material(material).child(
         content
             .key("widget-compact-veil")
             .radius(radius)
