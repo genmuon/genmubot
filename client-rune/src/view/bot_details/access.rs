@@ -2596,11 +2596,13 @@ mod tests {
     #[test]
     fn ssh_scope() {
         for allowed in [false, true] {
-            let mut state = State::default();
-            state.boot = json!({
-                "id":"server", "name":"Tokyo", "host":"tokyo.example.invalid",
-                "port":22, "can_command":allowed
-            });
+            let state = State {
+                boot: json!({
+                    "id":"server", "name":"Tokyo", "host":"tokyo.example.invalid",
+                    "port":22, "can_command":allowed
+                }),
+                ..State::default()
+            };
             let mut rt = rune::Runtime::new(
                 state,
                 |s: &State, _| {
