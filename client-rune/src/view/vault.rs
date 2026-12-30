@@ -1835,12 +1835,10 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
     } else {
         ssh_missing.as_ref().map(|(_, key)| key.clone())
     };
-    let save_disabled = disabled || (draft.legacy && !credential_editable);
-    let blocked = save_disabled
-        || problem.is_some_and(|msg| !msg.is_empty())
-        || duplicate
-        || bad_name
-        || ssh_error.is_some();
+    let details = draft.existing && !draft.legacy && !s.edits.contains_key(SSH_ORIGINAL);
+    let visible = s.edits.contains_key(VIEWED);
+    let show_save = !(details && visible) && !confirming_delete;
+    let can_submit = show_save && !disabled && (!draft.legacy || credential_editable);
     let problem_field = template.and_then(|t| {
         problem
             .is_some_and(|msg| !msg.is_empty())
@@ -1870,7 +1868,7 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
             })
     });
     let try_submit = move |s: &mut State| {
-        if save_disabled {
+        if !can_submit {
             return;
         }
         if duplicate || bad_name {
@@ -1883,7 +1881,7 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
             super::field::ask_for(s, &key, |s| s.edit_mut(&key));
             return;
         }
-        if blocked {
+        if problem.is_some_and(|msg| !msg.is_empty()) {
             if let Some(key) = &problem_field {
                 super::field::ask_for(s, key, |s| s.edit_mut(key));
             }
@@ -1912,8 +1910,6 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
         }
         submit(s);
     };
-    let details = draft.existing && !draft.legacy && !s.edits.contains_key(SSH_ORIGINAL);
-    let visible = s.edits.contains_key(VIEWED);
     let view_button = (details && scope != Scope::Shared).then(|| {
         let pending = s.edits.contains_key(VIEW_TICKET);
         let detail_draft = draft.clone();
@@ -1992,7 +1988,7 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
             };
             input
                 .on_edit(|s: &mut State| vault_edit(s, NAME, ""))
-                .on_submit(panels::on_submit(!blocked, try_submit.clone()))
+                .on_submit(panels::on_submit(can_submit, try_submit.clone()))
                 .disabled(disabled)
         })
     };
@@ -2053,7 +2049,7 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
             t,
             disabled,
             draft.existing,
-            !blocked,
+            can_submit,
             try_submit.clone(),
         ));
     } else if !generating && public_key.is_none() && credential_editable {
@@ -2065,7 +2061,7 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
                 draft.kind.sensitive(key),
                 disabled,
                 draft.existing && !converting,
-                panels::on_submit(!blocked, try_submit.clone()),
+                panels::on_submit(can_submit, try_submit.clone()),
             );
             if converting && key == "value" {
                 row = row.help(tr(
@@ -2086,7 +2082,7 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
         _ => false,
     };
     if extras && !visible {
-        body = body.child(extra_fields(s, k, disabled, !blocked, try_submit.clone()));
+        body = body.child(extra_fields(s, k, disabled, can_submit, try_submit.clone()));
     }
     if !visible && let Some(msg) = problem.filter(|msg| !msg.is_empty()) {
         body = body.child(crate::view::field::field_error(k, tr(msg)));
@@ -2117,11 +2113,11 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
             scope,
             &draft,
             &ssh_rows,
-            (disabled, !blocked),
+            (disabled, can_submit),
             try_submit.clone(),
         ));
     }
-    let save_button = (!(details && visible) && !confirming_delete).then(|| {
+    let save_button = show_save.then(|| {
         small_primary(
             k,
             "company-vault-save",
@@ -2132,7 +2128,7 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
             } else {
                 "保存"
             },
-            save_disabled,
+            !can_submit,
             try_submit,
         )
     });
@@ -3815,6 +3811,59 @@ mod oss_tests {
         tap(&mut rt, "vault-extra-remove-1");
         assert_eq!(extra_rows(&rt.state).count(), 1);
         assert_eq!(rt.state.edits[&extra_key(0, "value")].text, "fixture");
+    }
+
+    #[test]
+    fn enter_respects_hidden_save() {
+        use crate::view::market::tests::tap;
+        use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+        let mut s = personal_editor();
+        open_custom(&mut s, Scope::Personal, json!({"region":"fixture"}));
+        set_text(&mut s, VIEWED, "1");
+        let mut rt = Runtime::new(
+            s,
+            |s, _| {
+                let k = crate::theme::kit(false);
+                let draft = Draft::read(s, Scope::Personal).unwrap();
+                form(s, &k, Scope::Personal, &[], draft)
+            },
+            (360.0, 640.0),
+            Env::new(false, 1.0),
+        );
+        let submit = |rt: &mut Runtime<State>| {
+            tap(rt, &format!("field-{NAME}"));
+            rt.key(KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        };
+        submit(&mut rt);
+        assert!(rt.state.actions.is_empty());
+        assert!(rt.find("company-vault-save").is_none());
+
+        tap(&mut rt, "vault-view");
+        assert!(rt.find("company-vault-save").is_some());
+        rt.update(|s, _| set_text(s, &extra_key(0, "name"), "a/b"));
+        submit(&mut rt);
+        let key = extra_key(0, "name");
+        assert!(crate::view::field::marked(
+            &rt.state,
+            &key,
+            &rt.state.edits[&key]
+        ));
+        assert!(rt.state.actions.is_empty());
+
+        rt.update(|s, _| set_text(s, &key, "region"));
+        submit(&mut rt);
+        assert!(matches!(
+            rt.state.actions.pop(),
+            Some(Action::Team {
+                change: TeamChange::Put(_),
+                ..
+            })
+        ));
     }
 
     #[test]

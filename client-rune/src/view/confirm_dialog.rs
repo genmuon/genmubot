@@ -55,6 +55,17 @@ impl<'a> Confirm<'a> {
         cancel: impl Fn(&mut State) + 'static,
         accept: impl Fn(&mut State) + 'static,
     ) -> El {
+        self.build_fitting(s, k, false, cancel, accept)
+    }
+
+    fn build_fitting(
+        self,
+        s: &State,
+        k: &Kit,
+        scroll: bool,
+        cancel: impl Fn(&mut State) + 'static,
+        accept: impl Fn(&mut State) + 'static,
+    ) -> El {
         let variant = if self.danger {
             ButtonVariant::Danger
         } else {
@@ -95,23 +106,34 @@ impl<'a> Confirm<'a> {
             } else {
                 action.default_button()
             });
-        let dialog = col()
-            .w_full()
-            .h_full()
-            .padding(PAD)
-            .child(
-                text(self.title.to_owned())
-                    .role("heading")
-                    .font(crate::theme::title_font(s, k))
-                    .color(k.c.text_base)
-                    // As wide as its words: what is left of the row drags the window.
-                    .self_start()
-                    .wrap_anywhere(),
-            )
-            .child(col().w_full().mt(6.0).gap(10.0).child(self.body))
-            .child(el().grow(1.0))
-            .child(footer);
-        super::readable::readable(dialog)
+        let title = text(self.title.to_owned())
+            .role("heading")
+            .font(crate::theme::title_font(s, k))
+            .color(k.c.text_base)
+            // As wide as its words: what is left of the row drags the window.
+            .self_start()
+            .wrap_anywhere();
+        let body = col().w_full().mt(6.0).gap(10.0).child(self.body);
+        let dialog = col().w_full().h_full().padding(PAD);
+        let dialog = if scroll {
+            // A subject or filename in the question can itself fill the sheet.
+            dialog.child(super::parts::dialog_scroll(
+                k,
+                col()
+                    .key(format!("{}-scroll", self.confirm_key))
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(rune::ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(title)
+                    .child(body),
+            ))
+        } else {
+            dialog.child(title).child(body).child(el().grow(1.0))
+        };
+        super::readable::readable(dialog.child(footer))
     }
 
     pub(in crate::view) fn alert(
@@ -153,8 +175,8 @@ impl<'a> Confirm<'a> {
     ) -> (El, Option<super::panels::ModalShell>) {
         let label = self.title.to_owned();
         let confirm = self.confirm;
-        let dialog = self.build(s, k, cancel, accept);
         if super::popout::in_prompt(s) {
+            let dialog = self.build(s, k, cancel, accept);
             let need = height(s, k, &label, details, bw) + wrapped_footer_height(k, confirm, bw);
             return (
                 super::popout::grow_to(s, dialog, [bw, bh], need)
@@ -167,10 +189,9 @@ impl<'a> Confirm<'a> {
         }
         let min = if clamp { 1.0 } else { f32::NEG_INFINITY };
         let width = 400.0_f32.min(bw - 32.0).max(min);
-        let height = (height(s, k, &label, details, width)
-            + wrapped_footer_height(k, confirm, width))
-        .min(bh - 32.0)
-        .max(min);
+        let need = height(s, k, &label, details, width) + wrapped_footer_height(k, confirm, width);
+        let height = need.min(bh - 32.0).max(min);
+        let dialog = self.build_fitting(s, k, need > height, cancel, accept);
         (
             dialog,
             Some(super::panels::ModalShell {
@@ -287,4 +308,57 @@ pub fn height(s: &State, k: &Kit, title: &str, details: &str, width: f32) -> f32
         tall(details, ink_2(k), room)
     };
     2.0 * PAD + title + 6.0 + details + 18.0 + 32.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn long_questions_scroll_above_the_decision() {
+        for title in ["Delete this message?".to_owned(), "Subject ".repeat(180)] {
+            let state = State {
+                composer: rune::TextEdit::new(title),
+                ..State::default()
+            };
+            let mut rt = Runtime::new(
+                state,
+                |s, _| {
+                    let k = &crate::theme::kit(false);
+                    let details = "This cannot be undone.";
+                    let body = consequence(k, details).key("effect");
+                    Confirm::body(
+                        (&s.composer.text, body, "Delete"),
+                        ("cancel", "delete"),
+                        (true, false, false),
+                    )
+                    .overlay(
+                        (s, k, details),
+                        (None, "question", [360., 300.]),
+                        |_| {},
+                        |s| s.composer.text.clear(),
+                        |_| {},
+                    )
+                },
+                (360., 300.),
+                Env::new(false, 1.0),
+            );
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            let (x, y) = rt.find("delete").unwrap();
+            assert!((16.0..284.0).contains(&y));
+            rt.wheel(180., 120., -10000.);
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            assert_eq!(rt.find("delete"), Some((x, y)));
+            assert!((16.0..y).contains(&rt.find("effect").unwrap().1));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+            assert!(rt.state.composer.text.is_empty());
+        }
+    }
 }

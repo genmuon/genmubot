@@ -392,6 +392,8 @@ fn every_control_the_guide_names_is_on_screen_in_every_language() {
         );
     }
     let mut on_screen: std::collections::HashSet<&str> = client.split('"').collect();
+    // The widget confirmation button takes its title from the matched action.
+    on_screen.extend(genmubot_widget::CHANGES.map(|(_, _, label)| label));
     // The screens of these are not in this repository.
     on_screen.extend(["团队设置", "支持者计划"]);
 

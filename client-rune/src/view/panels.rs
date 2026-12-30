@@ -1271,15 +1271,11 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
     ));
     let body_inset = if mobile { 12.0 } else { 20.0 };
     let usage_width = (usage_sheet - 2.0 * body_inset).max(1.0);
+    let body_width = pane_width - 2.0 * body_inset - super::parts::SCROLL_ROOM;
     let mut routine_footer = None;
     let content = match page {
         "account" | BILLING_PAGE | OWNED_TEAMS_PAGE => own.content.unwrap_or_else(el),
-        "appearance" => appearance(
-            s,
-            k,
-            pane_width - 2.0 * body_inset - super::parts::SCROLL_ROOM,
-            !mobile,
-        ),
+        "appearance" => appearance(s, k, body_width, !mobile),
         "providers" => providers(s, k, mobile),
         vault::PERSONAL_PAGE => vault::personal_page(s, k),
         // Less .panel-body's padding on both sides.
@@ -1304,7 +1300,7 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
                 body
             }
             Some((body, actions)) => body.child(actions),
-            None => routines::list(s, k),
+            None => routines::list(s, k, body_width),
         },
         "mail" => super::mail::settings_panel(s, k),
         _ => general(s, k),

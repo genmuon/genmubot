@@ -43,13 +43,21 @@ pub(super) fn listed_models(value: &Value) -> impl Iterator<Item = &Value> {
         })
 }
 fn rows(value: &Value) -> Vec<(String, String)> {
+    // Use the same names in the preference menu and switches, even after filtering.
+    let mut names = std::collections::HashSet::new();
     listed_models(value)
         .filter_map(|model| {
             let id = model["id"].as_str()?;
-            Some((
-                id.to_owned(),
-                model["name"].as_str().unwrap_or(id).to_owned(),
-            ))
+            let name = model["name"]
+                .as_str()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(id);
+            let label = if names.insert(name) {
+                name.to_owned()
+            } else {
+                format!("{name}\u{2003}{id}")
+            };
+            Some((id.to_owned(), label))
         })
         .collect()
 }

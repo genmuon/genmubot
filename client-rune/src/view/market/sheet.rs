@@ -583,6 +583,25 @@ fn template_row_with_face(
         .child(keys)
 }
 
+fn install_key(
+    k: &Kit,
+    key: String,
+    name: &str,
+    busy: bool,
+    install: impl Fn(&mut State) + 'static,
+) -> El {
+    let action = tr("安装");
+    row().child(
+        crate::theme::Button::new(action.clone())
+            .control_size(rune_kit::ControlSize::Small)
+            .disabled(busy)
+            .on_press(install)
+            .build(k)
+            .label(format!("{action}, {name}"))
+            .key(key),
+    )
+}
+
 fn starter_template_row(
     s: &State,
     k: &Kit,
@@ -595,10 +614,10 @@ fn starter_template_row(
         &'static str,
     ),
 ) -> El {
-    let install = super::super::panels::small_action(
+    let install = install_key(
         k,
-        &format!("starter-template-install-{id}"),
-        "安装",
+        format!("starter-template-install-{id}"),
+        &tr(name),
         s.busy,
         move |s| {
             s.error = None;
@@ -800,7 +819,7 @@ fn shared_skills_section(s: &State, k: &Kit, found: &[&Value]) -> El {
     .disabled(s.busy);
     let add = super::super::icon_key::icon_key(
         "shared-skill-new",
-        toggle_label.clone(),
+        toggle_label,
         toggle_glyph,
         super::super::panels::heading_key(s),
         k,
@@ -815,19 +834,19 @@ fn shared_skills_section(s: &State, k: &Kit, found: &[&Value]) -> El {
                     .insert(SHARED_SKILL_DRAFT.into(), rune::TextEdit::new("1"));
             }
         },
-    )
-    .help(if creating {
-        toggle_label
-    } else {
-        format!(
-            "{toggle_label}\n{}",
-            tr("所有 Bot 都会加载已启用的共享技能")
-        )
-    });
+    );
+    let scope = crate::view::muted(tr("所有 Bot 都会加载已启用的共享技能"), k)
+        .px(10.0)
+        .py(8.0);
     let form = creating.then(|| shared_skill_form(s, k));
     let rows = found.iter().map(|skill| shared_skill_row(s, skill, k));
-    panels::section(k, "共享技能", Some(add), form.into_iter().chain(rows))
-        .key("shared-skills-section")
+    panels::section(
+        k,
+        "共享技能",
+        Some(add),
+        std::iter::once(scope).chain(form).chain(rows),
+    )
+    .key("shared-skills-section")
 }
 
 fn shared_skill_form(s: &State, k: &Kit) -> El {
@@ -959,13 +978,14 @@ fn skill_toggle(
     k: &Kit,
     key: String,
     label_key: &str,
+    target: &str,
     enabled: bool,
     disabled: bool,
     on_toggle: impl Fn(&mut State) + 'static,
 ) -> El {
     let label = tr(label_key);
     crate::theme::Toggle::new(enabled)
-        .label(label.clone())
+        .label(format!("{label}, {target}"))
         .hide_label()
         .disabled(disabled)
         .on_toggle(on_toggle)
@@ -1001,6 +1021,7 @@ fn shared_skill_row(s: &State, skill: &Value, k: &Kit) -> El {
                 k,
                 format!("shared-skill-toggle-{name}"),
                 "启用共享技能",
+                &title,
                 enabled,
                 busy || name.is_empty(),
                 move |s: &mut State| {
@@ -1017,7 +1038,7 @@ fn shared_skill_row(s: &State, skill: &Value, k: &Kit) -> El {
             ))
             .child(super::super::icon_button_off_corner(
                 format!("shared-skill-delete-{name}"),
-                tr("删除"),
+                format!("{}, {title}", tr("删除")),
                 &icons::TRASH_2,
                 28.0,
                 crate::theme::radius::XS,
@@ -1067,6 +1088,7 @@ fn shared_skill_row(s: &State, skill: &Value, k: &Kit) -> El {
                         });
                     })
                     .build(k)
+                    .label(format!("{}, {title}", tr("删除")))
                     .key(format!("shared-skill-delete-confirm-{name}")),
             )
     });
@@ -1109,14 +1131,18 @@ fn skill_row(s: &State, skill: &Value, k: &Kit, can_share: bool) -> El {
     let enabled = skill["enabled"].as_bool().unwrap_or(true);
     let can_mutate = !s.busy && !bot.is_empty() && !stem.is_empty();
     let open_path = path.clone();
-    let (icon_box, body) = skill_lead(s, k, name.clone(), description, enabled);
+    let target = match skill.str_nonempty("bot_name") {
+        Some(bot_name) => format!("{name}, {bot_name}"),
+        None => name.clone(),
+    };
+    let (icon_box, body) = skill_lead(s, k, name, description, enabled);
     let open = crate::view::list_row::boxed(
         k,
         row().px(8.0).focusable(true).cursor(rune::Cursor::Pointer),
     )
     .key(format!("skill-open-{path}"))
     .role("button")
-    .label(name)
+    .label(target.clone())
     .min_h(46.0)
     .min_w(0.0)
     .grow(1.0)
@@ -1125,6 +1151,11 @@ fn skill_row(s: &State, skill: &Value, k: &Kit, can_share: bool) -> El {
     .center_y()
     .child(icon_box)
     .child(body)
+    .child(
+        rune::icon(&icons::CHEVRON_RIGHT, 14.0)
+            .color(k.c.icon_base)
+            .a11y_hidden(),
+    )
     .on_press(move |s: &mut State| {
         if shown(s) {
             super::super::stage::close(s);
@@ -1148,7 +1179,7 @@ fn skill_row(s: &State, skill: &Value, k: &Kit, can_share: bool) -> El {
         };
         super::super::icon_button_off_corner(
             key,
-            tr("设为共享"),
+            format!("{}, {target}", tr("设为共享")),
             &super::super::panels::icons::USERS_GROUP,
             28.0,
             crate::theme::radius::XS,
@@ -1172,6 +1203,7 @@ fn skill_row(s: &State, skill: &Value, k: &Kit, can_share: bool) -> El {
             k,
             format!("skill-toggle-{path}"),
             "启用技能",
+            &target,
             enabled,
             !can_mutate,
             move |s: &mut State| {
@@ -1455,6 +1487,7 @@ fn team_template_row(s: &State, k: &Kit, item: &Value, admin: bool) -> El {
                         });
                     })
                     .build(k)
+                    .label(format!("{}, {name}", tr("删除")))
                     .key(format!("team-template-delete-confirm-{id}")),
             );
     } else {
@@ -1462,7 +1495,7 @@ fn team_template_row(s: &State, k: &Kit, item: &Value, admin: bool) -> El {
             .children(admin.then(|| {
                 super::super::icon_button_off(
                     format!("team-template-delete-{delete_id}"),
-                    tr("删除"),
+                    format!("{}, {name}", tr("删除")),
                     &super::super::icons::TRASH_2,
                     super::super::panels::KEY,
                     k,
@@ -1474,10 +1507,10 @@ fn team_template_row(s: &State, k: &Kit, item: &Value, admin: bool) -> El {
                     },
                 )
             }))
-            .child(super::super::panels::small_action(
+            .child(install_key(
                 k,
-                &format!("team-template-install-{id}"),
-                "安装",
+                format!("team-template-install-{id}"),
+                &name,
                 s.busy,
                 move |s| {
                     s.error = None;
@@ -1510,6 +1543,14 @@ mod tests {
     use super::*;
     use rune::{Env, Runtime};
     use serde_json::json;
+
+    fn action_name(rt: &Runtime<State>, key: &str) -> String {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.label)
+            .unwrap_or_else(|| panic!("missing action label: {key}"))
+    }
 
     #[test]
     fn a_long_template_summary_wraps_beside_its_key_on_a_phone() {
@@ -1652,6 +1693,14 @@ mod tests {
             Some("启用共享技能")
         );
 
+        for key in ["shared-skill-toggle-weekly", "shared-skill-delete-weekly"] {
+            assert!(action_name(&rt, key).contains("周报模板"));
+        }
+        for key in ["skill-open", "skill-share", "skill-toggle"] {
+            let name = action_name(&rt, &format!("{key}-bots/b1/skills/deploy.md"));
+            assert!(name.contains("自动发布") && name.contains("研发助手"));
+        }
+
         // Toggle shared skill -> PATCH /shared-skills/weekly
         let (tx, ty) = rt.find("shared-skill-toggle-weekly").unwrap();
         rt.pointer_down(tx, ty);
@@ -1677,6 +1726,7 @@ mod tests {
             "first delete click must only open confirmation"
         );
         assert!(rt.find("shared-skill-delete-confirm-weekly").is_some());
+        assert!(action_name(&rt, "shared-skill-delete-confirm-weekly").contains("周报模板"));
         let (cx, cy) = rt.find("shared-skill-delete-cancel-weekly").unwrap();
         rt.pointer_down(cx, cy);
         rt.pointer_up(cx, cy);
@@ -1738,6 +1788,10 @@ mod tests {
         rt.pointer_up(nx, ny);
         rt.frame(0.0);
         assert!(rt.find("shared-skill-form").is_some());
+        let scope = tr("所有 Bot 都会加载已启用的共享技能");
+        assert!(rt.elements().iter().any(|e| {
+            e.text.as_deref() == Some(scope.as_str()) && e.rect[2] > 0.0 && e.rect[3] > 0.0
+        }));
 
         rt.update(|s, _| {
             s.edits.insert(
@@ -1818,6 +1872,8 @@ mod tests {
             (640.0, 200.0),
             Env::new(false, 1.0),
         );
+        rt.frame(0.0);
+        assert!(action_name(&rt, "team-template-delete-confirm-old").contains("Old"));
         crate::view::market::tests::tap(&mut rt, "team-template-delete-confirm-old");
         let Some(Action::Team {
             reply: TeamReply::Inline(reply),
@@ -2036,15 +2092,18 @@ mod tests {
         );
         rt.frame(0.0);
 
-        for (id, ..) in STARTER_TEMPLATES {
+        for (id, _, _, name, ..) in STARTER_TEMPLATES {
             assert!(
                 rt.find(&format!("starter-template-{id}")).is_some(),
                 "missing starter template card {id}"
             );
+            let key = format!("starter-template-install-{id}");
             assert!(
-                rt.find(&format!("starter-template-install-{id}")).is_some(),
+                rt.find(&key).is_some(),
                 "missing starter template install button {id}"
             );
+            let label = action_name(&rt, &key);
+            assert_eq!(label, format!("{}, {}", tr("安装"), tr(name)));
         }
 
         rt.update(|s, _| s.error = Some("stale error".into()));

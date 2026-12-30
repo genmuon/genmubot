@@ -347,7 +347,9 @@ pub(super) fn input_with(
     configure: impl FnOnce(TextInput) -> TextInput,
     submit: Option<fn(&mut State)>,
 ) -> El {
+    let saving_bot = s.onboarding.phase == Phase::Bot && s.onboarding.busy;
     let field = TextInput::new(value)
+        .disabled(saving_bot)
         .label(label)
         .placeholder(label)
         .width(None)
@@ -360,7 +362,7 @@ pub(super) fn input_with(
             }
         })
         .plain();
-    let state = crate::view::field::state(s, key, value);
+    let state = crate::view::field::state(s, key, value).disabled(saving_bot);
     let well = el().key(key).w_full().h(48.0).center_y();
     let well = crate::theme::well_state(k, well, state).pl(INPUT_INSET);
     let well = if k.is_increased_contrast() {
@@ -1062,6 +1064,17 @@ fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) 
     } else {
         None
     };
+    let pressable = ready || (chosen && missing.is_some());
+    let submit = move |s: &mut State| match missing {
+        Some(key) => ask_for(s, key, |s| {
+            if key == "onboarding-vendor-url" {
+                &mut s.onboarding.vendor_url
+            } else {
+                &mut s.onboarding.vendor_key
+            }
+        }),
+        None => s.onboarding.submit_vendor_key(),
+    };
     let keys_page = active
         .and_then(|preset| preset["keys_page"].as_str())
         .filter(|_| !key_optional)
@@ -1086,9 +1099,7 @@ fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) 
             .disabled(busy)
             .on_edit(move |s: &mut State| edit(&mut s.onboarding))
             .on_change(|s: &mut State, _| s.onboarding.vendor_error = None)
-            .on_submit(view::panels::on_submit(ready, |s| {
-                s.onboarding.submit_vendor_key()
-            }))
+            .on_submit(view::panels::on_submit(pressable, submit))
             .plain()
             .build(k);
         let state = state(s, key, value);
@@ -1153,17 +1164,8 @@ fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) 
         k,
         "onboarding-vendor-save",
         &save_caption,
-        !(ready || (chosen && missing.is_some())),
-        move |s| match missing {
-            Some(key) => ask_for(s, key, |s| {
-                if key == "onboarding-vendor-url" {
-                    &mut s.onboarding.vendor_url
-                } else {
-                    &mut s.onboarding.vendor_key
-                }
-            }),
-            None => s.onboarding.submit_vendor_key(),
-        },
+        !pressable,
+        submit,
     ))
 }
 
@@ -1190,6 +1192,14 @@ fn model_row(
         tr("已连接")
     };
     let connected = connected_cli(item);
+    let account = item["account"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| connected && !value.is_empty());
+    let label = match account {
+        Some(account) => format!("{name}, {account}, {state}"),
+        None => format!("{name}, {state}"),
+    };
     let title_font = crate::theme::font(k, 15.0, 600.0);
     let status_font = crate::theme::font(k, 12.0, 500.0);
     // Reserve room for the check even on unselected CLIs so selection never moves a row.
@@ -1203,6 +1213,16 @@ fn model_row(
         .color(k.c.text_base)
         .min_w(0.0)
         .wrap_anywhere();
+    let title = match account {
+        Some(account) => crate::view::titled_or_under(
+            title,
+            text(account.to_owned())
+                .font(crate::theme::font(k, 15.0, 400.0))
+                .color(k.c.text_muted)
+                .wrap_anywhere(),
+        ),
+        None => title,
+    };
     let status = text(state).font(status_font).color(if connected {
         k.c.success.fg
     } else {
@@ -1223,7 +1243,7 @@ fn model_row(
         let pick = id.clone();
         crate::view::list_row::pressable(k, selected)
             .role("radio")
-            .label(&name)
+            .label(label)
             .checked(selected)
             .focusable(!busy)
             .disabled(busy)
@@ -1240,10 +1260,12 @@ fn model_row(
         .gap(12.0)
         .child(crate::view::panels::providers::brands::tile(&id, 32.0, k))
         .child(labels.grow(1.0).min_w(0.0))
-        .children(
-            (selected && id != "opencode")
-                .then(|| icon(&crate::view::icons::CHECK, 16.0).color(k.c.text_accent)),
-        );
+        .children((id != "opencode").then(|| {
+            icon(&crate::view::icons::CHECK, 16.0)
+                .color(k.c.text_accent)
+                .opacity(if selected { 1.0 } else { 0.0 })
+                .a11y_hidden()
+        }));
     Some(row)
 }
 
@@ -1333,6 +1355,7 @@ pub(super) fn bot_view(s: &State, k: &Kit, frame: El, notes: Vec<El>, width: f32
         let hint = tr("在 Windows 上，Bot 需要这项权限才能工作。勾选后才能完成。");
         let mut consent = col().w_full().gap(4.0).padding(12.0).child(
             Checkbox::new(o.allow_full)
+                .disabled(busy)
                 .label(genmubot_client_core::i18n::t(full_label, &[]))
                 .on_toggle(|s: &mut State| {
                     s.onboarding.allow_full = !s.onboarding.allow_full;
@@ -1554,23 +1577,19 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
         });
         let heading = header(s, k, &heading, width - if refresh { 40.0 } else { 0.0 });
         let heading = if refresh {
-            heading.child(
-                crate::view::icon_key::icon_key_in(
-                    "onboarding-refresh",
-                    tr("刷新"),
-                    &crate::view::icons::REFRESH,
-                    28.0,
-                    k,
-                    crate::view::icon_key::Look::default().disabled(busy),
-                    |s: &mut State| {
-                        if !s.onboarding.busy {
-                            s.onboarding.call(Call::Hosts);
-                        }
-                    },
-                    |base| base,
-                )
-                .help(tr("刷新")),
-            )
+            heading.child(crate::view::icon_key::icon_key(
+                "onboarding-refresh",
+                tr("刷新"),
+                &crate::view::icons::REFRESH,
+                28.0,
+                k,
+                crate::view::icon_key::Look::default().disabled(busy),
+                |s: &mut State| {
+                    if !s.onboarding.busy {
+                        s.onboarding.call(Call::Hosts);
+                    }
+                },
+            ))
         } else {
             heading
         };
@@ -2356,23 +2375,19 @@ pub(super) fn team_heading(k: &Kit, heading: &str, busy: bool) -> El {
         .w_full()
         .gap(4.0)
         .center_y()
-        .child(
-            el().key("onboarding-team-back")
-                .role("button")
-                .label(tr("返回"))
-                .focusable(!busy)
-                .size(28.0, 28.0)
-                .radius(crate::theme::radius::SM)
-                .hover(crate::theme::hover_fill(k))
-                .focus_halo(k, crate::theme::radius::SM)
-                .center()
-                .child(icon(&crate::view::panels::icons::CHEVRON_LEFT, 16.0).color(k.c.icon_base))
-                .on_press(|s: &mut State| {
-                    if !s.onboarding.busy {
-                        s.onboarding.leave_team();
-                    }
-                }),
-        )
+        .child(crate::view::icon_key::icon_key(
+            "onboarding-team-back",
+            tr("返回"),
+            &crate::view::panels::icons::CHEVRON_LEFT,
+            28.0,
+            k,
+            crate::view::icon_key::Look::default().disabled(busy),
+            |s| {
+                if !s.onboarding.busy {
+                    s.onboarding.leave_team();
+                }
+            },
+        ))
         .child(sub_heading(k, heading.to_owned()).wrap_anywhere())
 }
 

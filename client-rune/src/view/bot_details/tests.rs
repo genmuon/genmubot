@@ -35,6 +35,23 @@ fn state() -> State {
 }
 
 #[test]
+fn skill_retry_keeps_draft() {
+    use crate::view::market::sheet;
+    let mut s = state();
+    select_tab(&mut s, Tab::Memory);
+    let path = sheet::bot_skills_path("bot");
+    s.edits
+        .insert(sheet::BOT_SKILL_SEARCH.into(), TextEdit::new("Email"));
+    s.actions.clear();
+    crate::controller::apply_panel(&mut s, path.clone(), Err("Offline".into()));
+    let mut rt = Runtime::new(s, view, (390., 800.), Env::new(false, 1.));
+    tap(&mut rt, "bot-skills-retry");
+    assert!(matches!(rt.state.actions.as_slice(), [Action::ReadPanel(key)] if key == &path));
+    assert!(!rt.state.bot_details.errors.contains_key(&path));
+    assert_eq!(rt.state.edits[sheet::BOT_SKILL_SEARCH].text, "Email");
+}
+
+#[test]
 fn memory_skills_are_read_and_imported_only_for_the_bot_being_edited() {
     use crate::view::market::sheet;
     for (width, team) in [(390., false), (850., false), (390., true), (850., true)] {
@@ -108,6 +125,43 @@ fn changing_shared_bot_settings_keeps_the_readers_list_state() {
     assert_eq!(s.bots[0]["pending_actions"], 0);
     assert_eq!(s.bots[0]["last_message_preview"], "自己的对话");
     assert!(s.bots[0].get("last_failed").is_none());
+}
+
+#[test]
+fn phone_delete_rechecks_work() {
+    let mut s = state();
+    s.bots[0]["can_change_provider"] = json!(false);
+    let mut rt = Runtime::new(s, mobile_view, (390.0, 900.0), Env::new(false, 1.0));
+    let reason = tr("Bot 正在工作，请停止后再删除。");
+    tap(&mut rt, "bot-details-delete");
+    assert!(rt.state.bot_details.confirm.is_none());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_ref() == Some(&reason))
+    );
+
+    rt.update(|s, _| s.bots[0]["can_change_provider"] = json!(true));
+    tap(&mut rt, "bot-details-delete");
+    tap(&mut rt, "bot-delete-files");
+    rt.update(|s, _| s.bots[0]["can_change_provider"] = json!(false));
+    tap(&mut rt, "bot-confirm-accept");
+    assert!(
+        rt.state
+            .actions
+            .iter()
+            .filter_map(operation)
+            .all(|action| !action.is_mutation())
+    );
+    for words in [reason, super::super::bot_menu::delete_details(true)] {
+        assert!(
+            rt.elements().iter().any(|e| {
+                e.path.contains("bot-confirmation") && e.text.as_ref() == Some(&words)
+            })
+        );
+    }
+    tap(&mut rt, "bot-confirm-cancel");
+    assert!(rt.state.bot_details.confirm.is_none());
 }
 
 #[test]
@@ -949,6 +1003,15 @@ fn oversized_github_catalog_can_be_narrowed_to_a_small_selection() {
                 _ => None,
             })
     };
+    let limit_shown = |rt: &Runtime<State>, message: &str| {
+        let message = tr(message);
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some(message.as_str()))
+    };
+    let oversized = "仓库数量超过 1000 个，请先关闭「全部仓库」后再单独选择。";
+    let full = "最多可单独选择 1000 个仓库，如需全部访问请开启「全部仓库」。";
+    assert!(limit_shown(&rt, oversized));
     tap(&mut rt, "bot-github-repo-org/repo0000");
     assert_eq!(selected(&rt), None);
     tap(&mut rt, "bot-github-repos-all");
@@ -958,6 +1021,7 @@ fn oversized_github_catalog_can_be_narrowed_to_a_small_selection() {
         s.bots[0]["github_repos"] = json!([]);
     });
     rt.frame(0.0);
+    assert!(!limit_shown(&rt, oversized) && !limit_shown(&rt, full));
     tap(&mut rt, "bot-github-repo-org/repo0000");
     assert_eq!(selected(&rt), Some(Some(vec!["org/repo0000".into()])));
 
@@ -970,6 +1034,7 @@ fn oversized_github_catalog_can_be_narrowed_to_a_small_selection() {
         );
     });
     rt.frame(0.0);
+    assert!(limit_shown(&rt, full));
     tap(&mut rt, "bot-github-repo-org/repo0000");
     assert_eq!(selected(&rt), None);
     tap(&mut rt, "bot-github-repo-org/repo0001");
@@ -3229,6 +3294,13 @@ fn active_ad_apps_and_private_chat_expand_beside_their_own_switches() {
                 "{picker} must render as a separate single-target disclosure row below {toggle}"
             );
             activate(&mut rt, picker);
+            let scope = tr("仅增加私聊权限。主对话和审批权限仍按原设置执行。");
+            assert_eq!(
+                rt.elements()
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some(scope.as_str())),
+                picker == "bot-resource-private-members"
+            );
             assert!(
                 rt.state
                     .bot_details
@@ -3352,6 +3424,12 @@ fn resource_choices_stay_with_the_bot_source_and_revision() {
             !summary(&rt).contains("Artwork"),
             "a failed readback cannot confirm the old choice"
         );
+        tap(&mut rt, "bot-resource-folders");
+        let unavailable = tr("不可用");
+        assert!(rt.elements().iter().any(|e| {
+            e.key.as_deref() == Some("bot-resource-folders")
+                && e.label.as_deref().is_some_and(|v| v.contains(&unavailable))
+        }));
         assert!(rt.find("bot-resource-google_ads").is_some());
         rt.update(|s, _| {
             s.bot_details.reading.clear();
@@ -3427,6 +3505,10 @@ fn disabled_link_formats_offer_removal_only_for_saved_links() {
     tap(&mut rt, "bot-resource-links");
     assert!(rt.find("bot-link-new").is_none());
     assert!(rt.find("bot-link-save").is_none());
+    assert!(rt.elements().iter().any(|e| {
+        e.key.as_deref() == Some("bot-remove-link-0")
+            && e.label.as_deref().is_some_and(|v| v.contains("News"))
+    }));
     tap(&mut rt, "bot-remove-link-0");
     assert!(rt.state.actions.iter().filter_map(operation).any(
         |a| matches!(a, BotAction::SetResourceLimit{bot,source:"links",revision:3,targets}
@@ -3648,7 +3730,15 @@ fn delivery_permissions_are_separate_from_company_folders() {
                 .unwrap();
             assert!(label.contains(&tr("未配置")));
         }
+        let scope = tr("仅允许经确认后另存副本。不会覆盖已有文件。");
+        let explained = |rt: &Runtime<State>| {
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some(scope.as_str()))
+        };
+        assert!(!explained(&rt));
         tap(&mut rt, "bot-resource-delivery");
+        assert!(explained(&rt));
         assert!(rt.find("bot-clear-delivery").is_none());
         assert!(
             !rt.state
@@ -3811,6 +3901,15 @@ fn team_bot_governance_unifies_quota_github_ssh_and_inline_unverified_connectors
             json!({"source": "links", "revision": 1, "available": true, "targets": [], "options": []}),
         );
         s.bot_details.resources_open.remove("folders");
+    });
+    let pending = Resource::ResourceOptions("bot".into(), "files").path();
+    rt.update(|s, _| {
+        s.bot_details.reading.insert(pending.clone());
+    });
+    rt.frame(0.0);
+    assert!(folders_label(&rt).contains(&tr("加载中")));
+    rt.update(|s, _| {
+        s.bot_details.reading.remove(&pending);
     });
     rt.frame(0.0);
     let expected_summary = genmubot_client_core::i18n::t("已选 {0} 项", &["2"]);

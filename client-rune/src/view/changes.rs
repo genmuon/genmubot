@@ -129,6 +129,10 @@ pub(crate) fn toggle_file_selection(s: &mut State, task: &str, path: &str) {
         return;
     };
     let key = scope_key(bot, task);
+    // All three views share the selection. A new scope needs a fresh confirmation.
+    for prefix in ["changes", "side-changes", "normal-changes"] {
+        s.edits.remove(&format!("{prefix}-{task}-confirm"));
+    }
     let set = s.changes.selected.entry(key.clone()).or_default();
     if !set.remove(path) {
         set.insert(path.to_owned());
@@ -317,8 +321,15 @@ pub(super) fn diff_interactive(
         let toggle_key = note_key.clone();
         let side_fold_key = (key.starts_with("side-changes-") && !task.is_empty())
             .then(|| format!("chat-side-changes-head-{task}-false-folded"));
+        let annotate =
+            genmubot_client_core::i18n::t("在第 {0} 行添加批注", &[&line_no.to_string()]);
         shown = shown
             .key(format!("{key}-line-{idx}"))
+            .role("button")
+            .label(format!("{path}, {annotate}, {}", line.raw))
+            .expanded(is_open)
+            .focusable(true)
+            .focus_halo(k, crate::theme::radius::XS)
             .cursor(rune::Cursor::Pointer)
             .hover(crate::theme::hover_fill(k))
             .on_press(move |s: &mut State| {

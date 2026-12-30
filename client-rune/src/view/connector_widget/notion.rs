@@ -379,7 +379,19 @@ fn send(s: &mut State, path: &str, mut body: Value) {
     card::send_write(s, route_path, body);
 }
 
+// Reopening a draft starts a fresh read. Replacing the whole page has to wait for it.
+fn writable(s: &State) -> bool {
+    reading(s).is_none_or(|path| {
+        s.panel_cache
+            .get(&path)
+            .is_some_and(|p| p["error"].is_null() && p["editable"] == true)
+    })
+}
+
 fn save(s: &mut State) {
+    if !writable(s) {
+        return;
+    }
     let c = &s.connector_widgets.notion;
     let content = c
         .editing
@@ -707,7 +719,13 @@ fn writer(s: &State, k: &Kit) -> El {
             .flex_wrap()
             .justify_end()
             .child(quiet_action(k, "notion-cancel", "取消", writing(s), cancel))
-            .child(small_primary(k, "notion-save", "保存", blocked, save)),
+            .child(small_primary(
+                k,
+                "notion-save",
+                "保存",
+                blocked || !writable(s),
+                save,
+            )),
     )
 }
 
@@ -835,14 +853,13 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
         ));
     }
     let mut content = card::v(10.0).children(c.error.as_deref().map(|e| notice::danger(k, e)));
-    if !viewing && page.is_some_and(|p| p["content"] != c.original) {
+    if !viewing && page.is_some_and(|p| p["editable"] == true && p["content"] != c.original) {
         content = content.child(
             notice::caution(k, tr("这个页面在 Notion 里又改过，保存会覆盖那些改动。"))
                 .key("notion-changed-since"),
         );
     }
-    if viewing
-        && let Some(p) = page
+    if let Some(p) = page
         && p["editable"] != true
     {
         let reason = p
@@ -869,6 +886,7 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
         );
     }
     let body = match (viewing, read) {
+        (false, Some(Err(status))) => card::v(10.0).child(*status).child(writer(s, k)),
         (false, _) => writer(s, k),
         (true, Some(Ok(p))) => card::sheet(k).child(markdown::document(
             s,
@@ -1175,6 +1193,58 @@ mod tests {
             Some(Action::ConnectorWrite(p, body))
                 if p == PAGE && body["title"] == "子页面" && body["parent_id"] == "parent-abc"
         ));
+    }
+
+    #[test]
+    fn a_reopened_draft_waits_for_an_editable_page() {
+        let mut s = State {
+            ready: true,
+            islands: vec![json!({"id":"notes","kind":"notion"})],
+            ..State::default()
+        };
+        let url = "https://example.org/page";
+        let page = path("notion", url);
+        let editable = json!({"title":"Notes","content":"Original","editable":true});
+        assert!(open(&mut s, "notes", url));
+        answer(&mut s, page.clone(), Ok(editable.clone()));
+        edit(&mut s);
+        s.connector_widgets.notion.title = Some(TextEdit::new("Draft"));
+        close(&mut s);
+        assert!(open(&mut s, "notes", url));
+        let mut rt = rune::Runtime::new(
+            s,
+            |s, _| card(s, &crate::theme::kit(false)),
+            (480., 800.),
+            rune::Env::new(false, 1.),
+        );
+        for (reply, status) in [
+            (None, "connector-reading"),
+            (Some(Err("offline".into())), "connector-retry-notion"),
+            (Some(Ok(json!({"editable":false}))), "notion-read-only-note"),
+        ] {
+            if let Some(reply) = reply {
+                rt.update(|s, _| answer(s, page.clone(), reply));
+            }
+            rt.frame(0.);
+            assert!(rt.find(status).is_some());
+            assert!(rt.find("notion-title").is_some());
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("notion-save") && e.disabled)
+            );
+            save(&mut rt.state);
+            assert!(!writing(&rt.state));
+            rt.update(|s, _| assert!(open(s, "notes", url)));
+        }
+        rt.update(|s, _| answer(s, page, Ok(editable)));
+        rt.frame(0.);
+        let (x, y) = rt.find("notion-save").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+        assert!(matches!(rt.state.actions.last(),
+            Some(Action::ConnectorWrite(_, body)) if body["title"] == "Draft"));
     }
 
     #[test]

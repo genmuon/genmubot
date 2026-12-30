@@ -1237,7 +1237,19 @@ fn mention_notice(
 ) -> notifications::Notice {
     let who = notifications::plain(said["who"].as_str().unwrap_or(""), 120);
     let path = said["path"].as_str().unwrap_or("");
-    let file = notifications::plain(path.rsplit('/').next().unwrap_or(path), 120);
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let chars = file.chars().filter(|ch| !ch.is_control());
+    let len = chars.clone().count();
+    let file: String = if len > 120 {
+        chars
+            .clone()
+            .take(60)
+            .chain(['…'])
+            .chain(chars.skip(len - 59))
+            .collect()
+    } else {
+        chars.collect()
+    };
     let id = said["id"]
         .as_i64()
         .map(|n| n.to_string())
@@ -2128,6 +2140,17 @@ mod tests {
             matches!(&s.actions[..], [crate::model::Action::Send { bot, thread, .. }]
             if bot == "beta" && thread.as_deref() == Some(crate::composition::SHARED_CHAT_THREAD))
         );
+    }
+
+    #[test]
+    fn mention_keeps_file_extension() {
+        let title = |n| {
+            let path = format!("folder/案{}稿.md", "a".repeat(n));
+            let said = serde_json::json!({"who": "A", "path": path});
+            mention_notice(1, 2, &said, notifications::Preferences::default()).title
+        };
+        assert!(title(115).contains(&format!("案{}稿.md", "a".repeat(115))));
+        assert!(title(116).contains(&format!("案{}…{}稿.md", "a".repeat(59), "a".repeat(55))));
     }
 
     #[test]

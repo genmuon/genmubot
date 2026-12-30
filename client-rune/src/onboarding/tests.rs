@@ -293,6 +293,17 @@ fn the_server_page_offers_the_teams_an_account_already_has() {
     });
     onboarding.reply(Kind::Hosts, Ok(hosts.clone()));
     let mut rt = team_runtime(onboarding);
+    let (x, y) = rt.find("onboarding-refresh").unwrap();
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    redraw(&mut rt);
+    assert!(
+        rt.state
+            .key_name
+            .as_ref()
+            .is_some_and(|name| name.0 == tr("刷新"))
+    );
+    assert!(rt.state.onboarding.take_request().is_none());
     assert!(rt.find("onboarding-team-create").is_none());
     // A greyed Connect says why in the row, not only in a tooltip.
     assert!(shown(&rt, "未连接服务器") && shown(&rt, "团队服务器不在线"));
@@ -721,6 +732,37 @@ fn login_without_a_recoverable_email_waits_for_manual_input() {
         assert!(rt.state.onboarding.email.text.is_empty());
         assert!(rt.find("onboarding-email").is_some());
     }
+}
+
+#[test]
+fn bot_save_locks_form() {
+    let mut o = Onboarding::fixture("bot");
+    o.session = Some(7);
+    o.requires_full = true;
+    let name = o.bot_name.text.clone();
+    let mut rt = team_runtime(o);
+    press(&mut rt, "onboarding-full");
+    press(&mut rt, "onboarding-open");
+    assert!(matches!(
+        rt.state.onboarding.take_request(),
+        Some(Request::Call { call: Call::SaveBot { fields, .. }, .. })
+            if fields["name"] == name && fields["confirm_full"] == true
+    ));
+    press(&mut rt, "onboarding-full");
+    press(&mut rt, "onboarding-bot-name");
+    rt.paste("x");
+    redraw(&mut rt);
+    assert!(rt.state.onboarding.allow_full);
+    assert_eq!(rt.state.onboarding.bot_name.text, name);
+
+    rt.update(|s, _| s.onboarding.reply(Kind::SaveBot, Err("offline".into())));
+    redraw(&mut rt);
+    press(&mut rt, "onboarding-full");
+    press(&mut rt, "onboarding-bot-name");
+    rt.paste("x");
+    redraw(&mut rt);
+    assert!(!rt.state.onboarding.allow_full);
+    assert_ne!(rt.state.onboarding.bot_name.text, name);
 }
 
 #[test]
@@ -1438,6 +1480,56 @@ fn first_login_reuses_a_verified_cli_and_never_queues_install_or_login() {
     flow.main["vendor"] = json!("configured-api");
     flow.reply(Kind::Providers, Ok(ready));
     assert!(flow.take_request().is_none());
+}
+
+#[test]
+fn subscription_status_and_account() {
+    let account = "long-account-for-setup@example.test";
+    for width in [320.0, 480.0, 1180.0] {
+        let mut onboarding = Onboarding::fixture("models");
+        onboarding.providers = vec![
+            json!({"id":"one","name":"First","installed":true,"signed_in":true,"account":account}),
+            json!({"id":"two","name":"Next","installed":true,"signed_in":false,"account":"old"}),
+        ];
+        onboarding.picked = Some("one".into());
+        let mut rt = state_runtime(
+            State {
+                fixture: true,
+                onboarding,
+                ..State::default()
+            },
+            (width, 800.0),
+        );
+        let status_x = |rt: &rune::Runtime<State>| {
+            rt.elements()
+                .iter()
+                .find(|e| e.text.as_deref() == Some(&tr("需要登录")))
+                .unwrap()
+                .rect[0]
+        };
+        let before = status_x(&rt);
+        press(&mut rt, "onboarding-provider-two");
+        assert_eq!(rt.state.onboarding.picked.as_deref(), Some("two"));
+        assert!((status_x(&rt) - before).abs() < 0.5);
+        assert!(shown(&rt, account));
+        assert!(!shown(&rt, "old"));
+        let elements = rt.elements();
+        let row = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("onboarding-provider-one"))
+            .unwrap();
+        let label = row.label.as_deref().unwrap();
+        assert!(
+            label.contains("First") && label.contains(account) && label.contains(&tr("已连接"))
+        );
+        let [x, y, w, h] = elements
+            .iter()
+            .find(|e| e.text.as_deref() == Some(account))
+            .unwrap()
+            .rect;
+        let [left, top, width, height] = row.rect;
+        assert!(x >= left && x + w <= left + width && y >= top && y + h <= top + height);
+    }
 }
 
 #[test]
@@ -2235,6 +2327,48 @@ fn press(rt: &mut rune::Runtime<State>, key: &str) {
 }
 
 #[test]
+fn team_back_reports_busy_then_explains_itself_without_leaving() {
+    let state = State {
+        fixture: true,
+        ui_size: 130.,
+        onboarding: Onboarding {
+            session: Some(3),
+            phase: Phase::Team,
+            busy: true,
+            ..Onboarding::default()
+        },
+        ..State::default()
+    };
+    let key = "onboarding-team-back";
+    let mut rt = rune::Runtime::new(
+        state,
+        crate::view::view,
+        (380., 760.),
+        rune::Env::new(false, 1.),
+    );
+    redraw(&mut rt);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some(key) && e.disabled)
+    );
+    press(&mut rt, key);
+    assert!(rt.state.onboarding.on_team_page());
+    rt.update(|s, _| s.onboarding.busy = false);
+    redraw(&mut rt);
+    let (x, y) = rt.find(key).unwrap();
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    redraw(&mut rt);
+    assert!(rt.state.onboarding.on_team_page());
+    assert!(shown(&rt, &tr("返回")));
+    let [left, top, width, height] = rt.presented("key-name").expect("the button name").0;
+    assert!(left <= x && x <= left + width);
+    let gap = if y > 72. { y - top - height } else { top - y };
+    assert!((gap - 28.).abs() < 1.);
+}
+
+#[test]
 fn team_page_goes_back_and_ignores_the_reply_it_left_behind() {
     let mut rt = team_runtime(Onboarding {
         session: Some(3),
@@ -2528,6 +2662,39 @@ fn onboarding_vendor_menu_is_anchored_and_only_a_different_pick_clears_the_draft
         assert!(rt.state.onboarding.vendor_error.is_none());
         assert!(rt.state.onboarding.take_request().is_none());
     }
+}
+
+#[test]
+fn vendor_enter_asks_for_key() {
+    let mut o = Onboarding::fixture("models-choice");
+    o.session = Some(7);
+    o.open_model_page(ModelPage::Api);
+    o.pick_vendor_preset(None);
+    o.vendor_url = TextEdit::new("https://example.test/v1");
+    let mut rt = team_runtime(o);
+    let enter = |rt: &mut rune::Runtime<State>| {
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        redraw(rt);
+    };
+    press(&mut rt, "onboarding-vendor-url");
+    enter(&mut rt);
+    assert!(rt.state.onboarding.take_request().is_none());
+    assert!(crate::view::field::marked(
+        &rt.state,
+        "onboarding-vendor-key",
+        &rt.state.onboarding.vendor_key,
+    ));
+    rt.paste("synthetic-key");
+    redraw(&mut rt);
+    enter(&mut rt);
+    assert!(matches!(
+        rt.state.onboarding.take_request(),
+        Some(Request::Call { call: Call::SaveVendor { id: None, body }, .. })
+            if body == json!({"base_url":"https://example.test/v1","api_key":"synthetic-key"})
+    ));
 }
 
 #[test]

@@ -522,7 +522,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                         }
                         let items = flat_items(s);
                         if let Some(item) =
-                            items.get(s.search.selected_index).or_else(|| items.first())
+                            items.get(s.search.selected_index).or_else(|| items.last())
                         {
                             item.activate(s, tx);
                             return true;
@@ -729,6 +729,7 @@ fn render_item(s: &State, k: &Kit, item: SearchItem, selected: bool) -> El {
         SearchItem::Memory { hit, .. } => memory_row(s, hit, selected, k),
     };
     row.key(key)
+        .a11y_selected(selected)
         .on_press(move |s: &mut State, tx: &mut rune::Tx| item.activate(s, tx))
 }
 
@@ -1065,6 +1066,31 @@ mod tests {
     }
 
     #[test]
+    fn enter_follows_the_highlight_when_work_finishes() {
+        let mut s = unified_state();
+        s.bots.push(json!({"id": "third", "name": "Third"}));
+        for bot in &mut s.bots {
+            bot["working"] = true.into();
+        }
+        s.open_search();
+        s.search.scope = SearchScope::Chat;
+        s.search.bot_status = Some(BotStatus::Working);
+        let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
+        rt.settle_all();
+        rt.frame(0.0);
+        press_key(&mut rt, Key::Up);
+        assert_eq!(rt.state.search.selected_index, 2);
+
+        rt.state.bots[2]["working"] = false.into();
+        rt.invalidate();
+        rt.frame(0.0);
+        assert!(rt.find("search-bot-third").is_none());
+        assert!(rt.find("search-bot-hidden").is_some());
+        press_key(&mut rt, Key::Enter);
+        assert_eq!(rt.state.selected.as_deref(), Some("hidden"));
+    }
+
+    #[test]
     fn chat_status_filter_combines_with_names_and_resets_on_scope_switch() {
         let mut state = unified_state();
         seed_results(&mut state, "东京");
@@ -1242,6 +1268,17 @@ mod tests {
         assert_eq!(rt.state.search.selected_index, 0);
         press_key(&mut rt, Key::Down);
         assert_eq!(rt.state.search.selected_index, 1);
+        let nodes = rt.accessibility_tree().nodes;
+        for (key, selected) in [
+            ("search-bot-hidden", false),
+            ("search-widget-w-tokyo", true),
+        ] {
+            let (_, node) = nodes
+                .iter()
+                .find(|(_, n)| n.author_id() == Some(key))
+                .unwrap();
+            assert_eq!(node.is_selected(), Some(selected), "{key}");
+        }
         press_key(&mut rt, Key::Down);
         assert_eq!(rt.state.search.selected_index, 2);
         press_key(&mut rt, Key::Up);

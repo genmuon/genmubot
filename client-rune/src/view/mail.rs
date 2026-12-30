@@ -83,19 +83,17 @@ fn action_result(s: &mut State, result: Result<(), String>) {
         s.mail.error = Some(error);
     }
 }
-fn ids(s: &State) -> Vec<String> {
+fn selected_ids(s: &State) -> Vec<String> {
     s.mail
         .mailbox()
-        .map(|b| {
-            if !b.selected.is_empty() {
-                b.selected.iter().cloned().collect()
-            } else {
-                b.letter
-                    .as_ref()
-                    .map(|l| vec![l.id.clone()])
-                    .unwrap_or_default()
-            }
-        })
+        .map(|b| b.selected.iter().cloned().collect())
+        .unwrap_or_default()
+}
+fn letter_ids(s: &State) -> Vec<String> {
+    s.mail
+        .mailbox()
+        .and_then(|b| b.letter.as_ref())
+        .map(|l| vec![l.id.clone()])
         .unwrap_or_default()
 }
 fn invoke(s: &mut State, run: impl FnOnce(Scope) -> MailAction) {
@@ -703,7 +701,7 @@ fn selection_header(s: &View<'_>, k: &Kit, b: &Mailbox) -> (El, El) {
             none,
             k,
             |s| {
-                let ids = ids(s);
+                let ids = selected_ids(s);
                 invoke(s, |scope| MailAction::Mark {
                     scope,
                     ids,
@@ -720,7 +718,7 @@ fn selection_header(s: &View<'_>, k: &Kit, b: &Mailbox) -> (El, El) {
             none,
             k,
             |s| {
-                let ids = ids(s);
+                let ids = selected_ids(s);
                 invoke(s, |scope| MailAction::Mark {
                     scope,
                     ids,
@@ -741,7 +739,7 @@ fn selection_header(s: &View<'_>, k: &Kit, b: &Mailbox) -> (El, El) {
             none,
             k,
             move |s| {
-                let ids = ids(s);
+                let ids = selected_ids(s);
                 invoke(s, |scope| MailAction::Mark {
                     scope,
                     ids,
@@ -759,7 +757,7 @@ fn selection_header(s: &View<'_>, k: &Kit, b: &Mailbox) -> (El, El) {
             none,
             k,
             move |s| {
-                let ids = ids(s);
+                let ids = selected_ids(s);
                 let to = archive.clone();
                 invoke(s, |scope| MailAction::Move { scope, ids, to });
             },
@@ -774,7 +772,7 @@ fn selection_header(s: &View<'_>, k: &Kit, b: &Mailbox) -> (El, El) {
             none,
             k,
             |s| {
-                let ids = ids(s);
+                let ids = selected_ids(s);
                 invoke(s, |scope| MailAction::Move {
                     scope,
                     ids,
@@ -791,7 +789,7 @@ fn selection_header(s: &View<'_>, k: &Kit, b: &Mailbox) -> (El, El) {
             none,
             k,
             move |s| {
-                let ids = ids(s);
+                let ids = selected_ids(s);
                 let to = junk.clone();
                 invoke(s, |scope| MailAction::Move { scope, ids, to });
             },
@@ -810,7 +808,7 @@ fn selection_header(s: &View<'_>, k: &Kit, b: &Mailbox) -> (El, El) {
             none,
             k,
             |s| {
-                let result = s.mail.request_delete(ids(s));
+                let result = s.mail.request_delete(selected_ids(s));
                 action_result(s, result);
             },
         ))
@@ -822,9 +820,9 @@ fn selection_header(s: &View<'_>, k: &Kit, b: &Mailbox) -> (El, El) {
             none,
             k,
             |s| {
-                let selected_ids = ids(s);
+                let ids = selected_ids(s);
                 if let Some(island) = s.mail.current.clone() {
-                    quote_mails_to_chat(s, &island, &selected_ids);
+                    quote_mails_to_chat(s, &island, &ids);
                 }
                 if let Some(b) = s.mail.mailbox_mut() {
                     b.selecting = false;
@@ -916,7 +914,7 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
                         None,
                         k,
                         move |s| {
-                            let ids = ids(s);
+                            let ids = letter_ids(s);
                             let to = archive.clone();
                             invoke(s, |scope| MailAction::Move { scope, ids, to });
                         },
@@ -932,7 +930,7 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
                         None,
                         k,
                         |s| {
-                            let ids = ids(s);
+                            let ids = letter_ids(s);
                             invoke(s, |scope| MailAction::Move {
                                 scope,
                                 ids,
@@ -950,7 +948,7 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
                         None,
                         k,
                         move |s| {
-                            let ids = ids(s);
+                            let ids = letter_ids(s);
                             let to = junk.clone();
                             invoke(s, |scope| MailAction::Move { scope, ids, to });
                         },
@@ -970,7 +968,7 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
                 None,
                 k,
                 |s| {
-                    let result = s.mail.request_delete(ids(s));
+                    let result = s.mail.request_delete(letter_ids(s));
                     action_result(s, result);
                 },
             ));

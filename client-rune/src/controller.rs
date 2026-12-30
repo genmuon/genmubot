@@ -2392,6 +2392,7 @@ fn saved(state: &State) -> Value {
     let mut saved = json!({"selected":state.help_return.as_ref().or(state.selected.as_ref()),"selectionCleared":state.selection_explicitly_cleared,"threadOf":state.thread_of,"modelHistory":state.model_history,"drafts":drafts,"composerHeight":state.composer_height,"pending":state.pending,"islandOrder":state.island_dock.order,"foldedGroups":state.folded_groups,"dockColumns":state.island_dock.layout.columns,"dockLayouts":state.island_dock.layouts,"shelfPreferences":state.island_dock.glance.saved,"desktopWidgets":state.island_dock.windows,"replyCards":state.replies.saved(),"dockPanel":state.island_dock.panel,"dockSecondWidth":state.island_dock.layout.second,"dockHeights":state.island_dock.layout.heights,"projectUpdateRepos":state.repositories.chosen,"projectUpdateCount":state.repositories.pr_count,"theme":if state.dark {"dark"}else{"light"},"language":state.language,"developerMode":if state.developer {"on"}else{"off"},"glassMode":state.glass_mode,"colourTheme":state.colour_theme,"glassTint":state.glass_tint,"fontSize":state.font_size,"uiSize":state.ui_size,"avatarsOwner":state.avatars_owner,"ownerBar":state.owner_bar,"usageEdgeHidden":state.usage_edge_hidden,"selectionBar":state.selection_bar,"usageNarrow":!state.usage.wide,"avatarsBot":state.avatars_bot,"notify":if state.notify {"on"}else{"off"},"notificationPreview":state.notification_preview,"send":state.send_key,"themeMode":state.theme_mode,"downloadFolder":state.download_folder});
     // One more key above is more than the macro takes.
     saved["chatSide"] = json!(state.chat_side_saved);
+    saved["routineFilter"] = json!(state.routines.filter);
     saved["desktopBots"] = json!(state.island_dock.companions.settings);
     if let Some(unsent) = crate::view::space::unsent(state) {
         saved["unsent"] = unsent;
@@ -2675,6 +2676,7 @@ fn preferences_fingerprint(state: &State) -> (u64, u64) {
     state.usage_edge_hidden.hash(&mut h);
     state.selection_bar.hash(&mut h);
     state.usage.wide.hash(&mut h);
+    state.routines.filter.hash(&mut h);
     state.avatars_bot.hash(&mut h);
     state.notify.hash(&mut h);
     state.notification_preview.hash(&mut h);
@@ -3038,13 +3040,18 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 if state.replies.revision != 0 {
                     value["replyCards"] = current["replyCards"].clone();
                 }
-                // Only a same-workbench reconnect may reuse the desktop layout.
+                // Only a same-workbench reconnect may reuse the local layout and filter.
                 let local = if bridge.preferences_loaded {
                     &current
                 } else {
                     &bridge.last_preferences
                 };
-                for key in ["desktopWidgets", "desktopBots", "shelfPreferences"] {
+                for key in [
+                    "desktopWidgets",
+                    "desktopBots",
+                    "shelfPreferences",
+                    "routineFilter",
+                ] {
                     if let Some(saved) = local.get(key) {
                         value[key] = saved.clone();
                     }
@@ -3133,12 +3140,13 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
         }
         if matches!(&event, Event::SessionReset) {
-            let preserved_dock = if bridge.preferences_loaded {
+            let preserved_local = if bridge.preferences_loaded {
                 let current = saved(state);
                 json!({
                     "desktopWidgets": current["desktopWidgets"],
                     "desktopBots": current["desktopBots"],
                     "shelfPreferences": current["shelfPreferences"],
+                    "routineFilter": current["routineFilter"],
                 })
             } else {
                 bridge.last_preferences.clone()
@@ -3159,7 +3167,7 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             bridge.pending_operations.clear();
             interrupt_model_changes(state);
             bridge.reset_prefs_tracking();
-            bridge.last_preferences = preserved_dock;
+            bridge.last_preferences = preserved_local;
             crate::view::selection_bar::fail_pending(
                 state,
                 "后台已经重启，请检查当前状态后手动重试。",
@@ -3340,6 +3348,7 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         .is_some_and(|until| until <= Instant::now())
     {
         state.review_done_until = None;
+        changed = true;
     }
     if let Some((at, failed)) = state.waiting_retry
         && state.ready
@@ -7061,6 +7070,8 @@ fn apply_layout(state: &mut State, value: &Value) {
     };
     // A new name: every device kept `usageWide` false while narrow was the default.
     state.usage.wide = value["usageNarrow"] != true;
+    state.routines.filter =
+        serde_json::from_value(value["routineFilter"].clone()).unwrap_or_default();
     state.folded_groups = value
         .list("foldedGroups")
         .iter()

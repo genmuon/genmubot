@@ -205,8 +205,10 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
             .w_full()
             .gap(12.0)
             .child(crate::view::panels::section(k, "谁能看", None, readers));
+    let scroll =
+        |page| crate::view::parts::scrollbar(k, super::list_viewport("space-access-list", page));
     if shared {
-        return page;
+        return scroll(page);
     }
 
     let writers = if all.is_empty() {
@@ -223,7 +225,7 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
             move |s, next| save(s, &p, &base, read.clone(), next),
         ))
     };
-    page.child(crate::view::panels::section(k, "谁能改", None, [writers]))
+    scroll(page.child(crate::view::panels::section(k, "谁能改", None, [writers])))
 }
 
 #[cfg(test)]
@@ -243,6 +245,62 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
+    }
+
+    #[test]
+    fn last_department_is_reachable() {
+        struct Departments(usize);
+        impl crate::hooks::DecoratorHooks for Departments {
+            fn department_choices(&self, _: &Value) -> Vec<(String, String)> {
+                (0..self.0)
+                    .map(|i| (i.to_string(), format!("Department {i}")))
+                    .collect()
+            }
+        }
+        impl crate::hooks::ClientHooks for Departments {
+            fn decorators(&self) -> &dyn crate::hooks::DecoratorHooks {
+                self
+            }
+        }
+
+        for (path, count, group, field) in [
+            ("company/team", 2, "writers", "write"),
+            ("company/team", 30, "writers", "write"),
+            ("files/team", 30, "readers", "read"),
+        ] {
+            let mut s = State {
+                fixture: true,
+                ready: true,
+                hooks: std::sync::Arc::new(Departments(count)),
+                ..State::default()
+            };
+            s.space.shown = Some(json!({"kind": "access", "path": path, "name": "team"}));
+            s.panel_cache
+                .insert(key(path), json!({"read": [], "write": []}));
+            let mut rt = Runtime::new(
+                s,
+                |s, _| crate::view::space::pane(s, &crate::theme::kit(false)),
+                (480.0, 800.0),
+                Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let back = rt.find("space-back").unwrap();
+            rt.wheel(200.0, 200.0, -5000.0);
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            assert_eq!(rt.find("space-back"), Some(back));
+            let last = (count - 1).to_string();
+            let target = format!("space-access-{group}-{last}");
+            assert!((back.1..800.0).contains(&rt.find(&target).unwrap().1));
+            click(&mut rt, &target);
+            let Some(Action::Team { change, .. }) = rt.state.actions.last() else {
+                panic!("could not select {target}");
+            };
+            assert_eq!(change.body().unwrap()["rules"][field], json!([last]));
+        }
     }
 
     #[test]

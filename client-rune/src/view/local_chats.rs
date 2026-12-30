@@ -228,7 +228,7 @@ impl ImportState {
     }
 
     pub(crate) fn expanded(&self) -> bool {
-        self.expanded || self.preview.is_some()
+        self.expanded || self.preview.is_some() || self.locked() || self.error.is_some()
     }
 
     pub(crate) fn locked(&self) -> bool {
@@ -924,6 +924,7 @@ fn files_tab(s: &State, k: &Kit, blocked: bool) -> El {
     for (file, label) in state.files.iter().zip(labels) {
         let id = file.id.clone();
         let size = format_size(file.size);
+        let remove = format!("{}, {label}", tr("移除文件"));
         list = list.child(
             row()
                 .key(format!("migration-file-{}", file.id))
@@ -952,7 +953,7 @@ fn files_tab(s: &State, k: &Kit, blocked: bool) -> El {
                 )
                 .child(crate::view::icon_button_off_corner(
                     format!("migration-file-remove-{}", file.id),
-                    tr("移除文件"),
+                    remove,
                     &icons::X,
                     24.0,
                     crate::theme::radius::XS,
@@ -1015,17 +1016,21 @@ fn local_cli_tab(s: &State, k: &Kit, blocked: bool) -> El {
         for chat in &listing.chats {
             let pick = chat.pick.clone();
             let key = format!("local-chat-{}-{}", pick.provider, pick.id);
-            let date = chrono::DateTime::from_timestamp(chat.updated_at, 0)
+            let provider = provider_label(&pick.provider);
+            let description = chrono::DateTime::from_timestamp(chat.updated_at, 0)
                 .map(|at| {
-                    at.with_timezone(&chrono::Local)
-                        .format("%Y-%m-%d %H:%M")
-                        .to_string()
+                    let at = at.with_timezone(&chrono::Local);
+                    format!(
+                        "{provider}, {} {}",
+                        day(s, at.date_naive()),
+                        at.format("%H:%M")
+                    )
                 })
-                .unwrap_or_default();
+                .unwrap_or_else(|| provider.to_owned());
             choices = choices.child(
                 Checkbox::new(state.picks.contains(&pick))
                     .label(&chat.title)
-                    .description(format!("{}  {date}", provider_label(&pick.provider)))
+                    .description(description)
                     .disabled(blocked)
                     .on_toggle(move |s: &mut State| toggle_pick(s, &pick))
                     .build(k)
@@ -1182,7 +1187,13 @@ pub(super) fn picker(s: &State, k: &Kit) -> El {
         });
     }
     if let Some(preview) = &state.preview {
-        body = body.child(detail(t("Bot 名称：{0}", &[&preview.name]), k));
+        let name = s
+            .edits
+            .get("new-bot-name")
+            .map(|edit| edit.text.trim())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&preview.name);
+        body = body.child(detail(t("Bot 名称：{0}", &[name]), k));
         if preview.accepted_chats > 0 && preview.memory_files > 0 {
             body = body.child(detail(
                 t(
@@ -1380,6 +1391,69 @@ mod tests {
             old,
             Ok(ReadReply::Listed(listing()))
         ));
+    }
+
+    #[test]
+    fn collapsed_preview_feedback() {
+        let mut s = dialog();
+        s.local_chats.paste = TextEdit::new("Memory");
+        assert!(!s.local_chats.expanded());
+        submit(&mut s, String::new(), String::new(), None, String::new());
+        let Some(Action::ReadLocalChats(read)) = s.actions.pop() else {
+            panic!("expected preview");
+        };
+        assert!(s.local_chats.expanded());
+        assert!(read_finished(&mut s, read, Err("offline".into())));
+        assert!(s.local_chats.expanded());
+        assert_eq!(s.local_chats.error.as_deref(), Some("offline"));
+        assert_eq!(s.local_chats.paste.text, "Memory");
+        assert!(!s.local_chats.locked());
+        assert!(!s.local_chats.expanded);
+    }
+
+    #[test]
+    fn preview_uses_current_name() {
+        for (edit, expected) in [("   ", "Imported Bot"), ("  Work  ", "Work")] {
+            let mut s = dialog();
+            s.local_chats.preview = Some(preview());
+            s.edits.insert("new-bot-name".into(), TextEdit::new(edit));
+            let mut rt = rune::Runtime::new(
+                s,
+                |s, _| picker(s, &crate::theme::for_state(s)).w(420.0),
+                (460.0, 600.0),
+                rune::Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            let name = t("Bot 名称：{0}", &[expected]);
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some(name.as_str()))
+            );
+        }
+    }
+
+    #[test]
+    fn local_chat_date_follows_language() {
+        for language in ["en", "ja"] {
+            let mut s = dialog();
+            s.language = language.into();
+            s.local_chats.listing = Some(listing());
+            let at = chrono::DateTime::from_timestamp(10, 0).unwrap();
+            let date = day(&s, at.with_timezone(&chrono::Local).date_naive());
+            let mut rt = rune::Runtime::new(
+                s,
+                |s, _| local_cli_tab(s, &crate::theme::for_state(s), false).w(420.0),
+                (460.0, 600.0),
+                rune::Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|e| { e.text.as_deref().is_some_and(|text| text.contains(&date)) })
+            );
+        }
     }
 
     #[test]
@@ -1703,9 +1777,25 @@ mod tests {
             Some(r#"[{"title":"Jan-updated"}]"#)
         );
 
+        let mut rt = rune::Runtime::new(
+            s,
+            |s, _| files_tab(s, &crate::theme::for_state(s), false).w(420.0),
+            (460.0, 600.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        for (index, label) in labels.iter().enumerate() {
+            let id = &rt.state.local_chats.files[index].id;
+            let key = format!("migration-file-remove-{id}");
+            assert!(rt.elements().iter().any(|e| {
+                e.key.as_deref() == Some(key.as_str())
+                    && e.label.as_deref().is_some_and(|name| name.contains(label))
+            }));
+        }
+        let s = &mut rt.state;
         // Removing one by its unique ID leaves the other intact.
         let id_a = s.local_chats.files[0].id.clone();
-        remove_file(&mut s, &id_a);
+        remove_file(s, &id_a);
         assert_eq!(s.local_chats.files.len(), 1);
         assert_eq!(
             s.local_chats.files[0].content.as_deref(),

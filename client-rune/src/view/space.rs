@@ -217,6 +217,8 @@ pub struct Request {
     pub session: u32,
     generation: u64,
     pub(crate) op: Op,
+    /// A table assignment's recipient, never a comment notification.
+    handoff: Option<String>,
 }
 
 #[derive(Debug)]
@@ -407,6 +409,7 @@ impl SpaceState {
         self.generation = self.generation.wrapping_add(1);
         self.clear_listings();
         self.pending.clear();
+        self.handed = None;
         self.move_ack = None;
         self.company = None;
         self.image = None;
@@ -432,6 +435,17 @@ impl SpaceState {
     }
 
     fn queue(&mut self, op: Op) -> Option<Action> {
+        self.queue_with_handoff(op, None)
+    }
+
+    fn queue_with_handoff(&mut self, op: Op, handoff: Option<String>) -> Option<Action> {
+        if handoff.is_some() {
+            self.handed = None;
+            self.error = self
+                .session
+                .is_none()
+                .then(|| tr("后台尚未连接，请检查当前状态后再操作。"));
+        }
         let session = self.session?;
         if self.pending.iter().any(|request| request.op == op) {
             return None;
@@ -440,6 +454,7 @@ impl SpaceState {
             session,
             generation: self.generation,
             op,
+            handoff,
         };
         self.pending.push(request.clone());
         Some(Action::Space(request))
@@ -1002,6 +1017,26 @@ pub(crate) fn receive(s: &mut State, request: Request, reply: Result<Reply, Stri
         return false;
     };
     space.pending.swap_remove(at);
+    if let Some(name) = request.handoff {
+        let receipt = match (&request.op, &reply) {
+            (Op::Tell { bot, .. }, Ok(Reply::Json(v)))
+                if v["message"]["bot_id"] == bot.as_str() =>
+            {
+                v["message"]["task_id"].as_str()
+            }
+            (Op::Watch { .. }, Ok(Reply::Json(v))) => v["id"].as_str(),
+            _ => None,
+        };
+        if receipt.is_some_and(|id| !id.is_empty()) {
+            space.handed = Some(name);
+        } else {
+            space.handed = None;
+            space.error = Some(reply.err().unwrap_or_else(|| {
+                tr("没收到结果，可能已经生效。先看看有没有变化，再决定要不要重试。")
+            }));
+        }
+        return true;
+    }
     let shown = space
         .shown
         .as_ref()
@@ -1829,6 +1864,7 @@ pub(crate) fn flush(s: &State) -> Vec<Request> {
             session,
             generation: s.space.generation,
             op,
+            handoff: None,
         })
         .collect()
 }
@@ -2624,9 +2660,9 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
     let shown = if matches!(kind, "page" | "text") {
         shown
     } else if matches!(kind, "table" | "image") || sheet::is_sheet(item) {
-        super::reader::bleed(shown)
+        super::reader::bleed(s, shown)
     } else {
-        super::reader::column(shown)
+        super::reader::column(s, shown)
     };
     col()
         .key(CARD)

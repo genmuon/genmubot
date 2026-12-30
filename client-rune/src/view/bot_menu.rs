@@ -359,7 +359,7 @@ pub fn menu(s: &State, k: &Kit) -> Option<Menu> {
             .danger()
             .disabled(disabled || busy_delete);
         if busy_delete {
-            menu = menu.help(tr("任务运行中，完成后可删除"));
+            menu = menu.detail(tr("任务运行中，完成后可删除"));
         }
     }
     Some(menu)
@@ -417,6 +417,9 @@ fn open_aside(s: &mut State, aside: Aside) {
 
 /// Opens the SubMenu of the row the keyboard is on (`focused`, its key path), if it has one.
 pub fn open_focused(s: &mut State, focused: &str) -> bool {
+    if locked(s) {
+        return false;
+    }
     let rows = [
         (Aside::Groups, "bot-menu-move"),
         (Aside::People, "bot-menu-send"),
@@ -509,6 +512,7 @@ pub fn submenu(s: &State, k: &Kit) -> Option<Menu> {
         };
         let confirming_delete =
             s.bot_menu.confirm_delete_group.as_deref() == Some(group_id.as_str());
+        let delete_label = genmubot_client_core::i18n::t("删除分组 {0}", &[&name]);
         let delete_control = if confirming_delete {
             crate::theme::Button::new(tr("删除"))
                 .variant(rune_kit::ButtonVariant::Danger)
@@ -525,12 +529,13 @@ pub fn submenu(s: &State, k: &Kit) -> Option<Menu> {
                     );
                 })
                 .build(k)
+                .label(delete_label)
                 .key(format!("bot-group-delete-confirm-{group_id}"))
         } else {
             let ask_id = remove.clone();
             super::icon_button_off(
                 format!("bot-group-delete-{group_id}"),
-                genmubot_client_core::i18n::t("删除分组 {0}", &[&name]),
+                delete_label,
                 &super::icons::TRASH_2,
                 28.0,
                 k,

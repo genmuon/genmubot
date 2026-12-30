@@ -110,6 +110,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     let menu = (s.panel.as_deref() == Some(FOLDERS_MENU))
         .then(|| folders_menu(s, &k))
         .flatten()
+        .or_else(|| crate::view::context_menu::menu(s, &k))
         .map(|menu| menu.build(&k).w(260.0).absolute(800.0, 300.0));
     el().size(1200.0, 2000.0)
         .child(main)
@@ -222,6 +223,17 @@ fn the_bar_formats_the_draft_and_it_leaves_as_html() {
     d.text.set_selection(0, 5);
     click(&mut rt, "mail-format-bold");
     click(&mut rt, "mail-format-bullets");
+    let nodes = rt.accessibility_tree().nodes;
+    for (key, expected) in [
+        ("mail-format-bullets", rune::a11y::Toggled::True),
+        ("mail-format-numbers", rune::a11y::Toggled::False),
+    ] {
+        let (_, button) = nodes
+            .iter()
+            .find(|(_, node)| node.author_id() == Some(key))
+            .unwrap();
+        assert_eq!(button.toggled(), Some(expected), "{key}");
+    }
     let data = rt.state.mail.compose().unwrap().data();
     let html = data.html.clone().unwrap();
     assert!(
@@ -1045,6 +1057,31 @@ fn relogin_serializes_the_mail_servers_for_each_yahoo_domain() {
     }
 }
 #[test]
+fn preset_uses_visible_address() {
+    let mut s = fixture();
+    s.mail.mailbox_mut().unwrap().status = Some(MailStatus::default());
+    let f = &mut s.mail.login;
+    f.provider = "imap".into();
+    f.address = rune::TextEdit::new("owner@example.invalid");
+    f.user = rune::TextEdit::new("custom-user");
+    f.incoming = rune::TextEdit::new("imap.example.invalid");
+    f.outgoing = rune::TextEdit::new("smtp.example.invalid");
+    f.password = rune::TextEdit::new("synthetic-login-only").secure();
+    assert_eq!(f.build_attempt().unwrap().user, "custom-user");
+
+    let mut rt = runtime(s);
+    assert!(rt.find("mail-login-user").is_some());
+    click(&mut rt, "mail-provider-change");
+    click(&mut rt, "mail-provider-gmail");
+    assert!(rt.find("mail-login-user").is_none());
+    rt.state.mail.login.password = rune::TextEdit::new("new-synthetic-login").secure();
+    click(&mut rt, "mail-login-submit");
+    assert!(matches!(
+        rt.state.mail.actions.front(),
+        Some(MailAction::Login { attempt, .. }) if attempt.user == "owner@example.invalid"
+    ));
+}
+#[test]
 fn login_click_keeps_password_until_success_and_never_exports_it() {
     let mut s = fixture();
     s.mail.mailbox_mut().unwrap().status = Some(MailStatus::default());
@@ -1158,6 +1195,27 @@ fn bot_mailbox_switch_uses_grant_action_without_an_approval_override() {
         rt.state.mail.actions.front(),
         Some(MailAction::Grant { on: false, .. })
     ));
+}
+#[test]
+fn empty_mail_grants() {
+    let mut s = fixture();
+    s.mail.settings_page = true;
+    s.mail.mailbox_mut().unwrap().status.as_mut().unwrap().bots = Some(Vec::new());
+    s.bots.clear();
+    let mut rt = runtime(s);
+    click(&mut rt, "mail-grants");
+    let empty = tr("没有可用的 Bot");
+    let shown = |rt: &Runtime<State>| {
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some(empty.as_str()))
+    };
+    assert!(shown(&rt));
+    rt.update(|s, _| s.bots.push(json!({"id":"chatbot","name":"小助手"})));
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(rt.find("mail-grant-chatbot").is_some());
+    assert!(!shown(&rt));
 }
 #[test]
 fn missing_mailbox_grants_never_look_like_an_off_switch() {
@@ -1419,6 +1477,51 @@ fn search_bar_submits_query_and_escape_or_clear_restores_folder() {
 }
 
 #[test]
+fn letter_actions_ignore_the_list_selection() {
+    let mut rt = runtime(docked_inbox());
+    click(&mut rt, "mail-message-1");
+    assert!(matches!(
+        rt.state.mail.actions.pop_front(),
+        Some(MailAction::Letter { id, .. }) if id == "1"
+    ));
+    rt.update(|s, _| {
+        s.mail.busy = false;
+        s.mail.mailbox_mut().unwrap().letter = Some(Letter {
+            id: "1".into(),
+            ..Default::default()
+        });
+    });
+    click(&mut rt, "mail-select");
+    click(&mut rt, "mail-message-2");
+    assert!(rt.state.mail.mailbox().unwrap().selected.contains("2"));
+    assert!(rt.find("mail-letter-1").is_some());
+
+    // Both windows have a Delete key. Press the one in the reader.
+    let [x, y, w, h] = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("mail-delete") && e.path.contains("mail-card/"))
+        .unwrap()
+        .rect;
+    rt.pointer_down(x + w * 0.5, y + h * 0.5);
+    rt.pointer_up(x + w * 0.5, y + h * 0.5);
+    rt.frame(0.0);
+    assert!(matches!(
+        rt.state.mail.actions.pop_front(),
+        Some(MailAction::Delete(intent)) if intent.ids == ["1"]
+    ));
+
+    for (key, expected) in [("mail-archive", "1"), ("mail-select-archive", "2")] {
+        rt.update(|s, _| s.mail.busy = false);
+        click(&mut rt, key);
+        assert!(matches!(
+            rt.state.mail.actions.pop_front(),
+            Some(MailAction::Move { ids, to, .. }) if ids == [expected] && to == "Archive"
+        ));
+    }
+}
+
+#[test]
 fn inbox_rows_follow_flag_changes_readiness_and_selection() {
     let mut rt = runtime(docked_inbox());
     rt.update(|s, _| s.ready = false);
@@ -1489,6 +1592,8 @@ fn star_toggle_on_row_and_letter_and_starred_filter() {
     let mut more_rt = runtime(s_more);
     more_rt.frame(0.0);
     assert!(more_rt.find("mail-older").is_some());
+    let empty = tr("没有星标邮件");
+    assert!(!words(&more_rt, "mail-workbench").contains(&empty));
     more_rt.frame(0.0);
     assert!(matches!(
         more_rt.state.mail.actions.pop_front(),
@@ -1504,6 +1609,21 @@ fn star_toggle_on_row_and_letter_and_starred_filter() {
     });
     more_rt.frame(0.0);
     assert!(more_rt.find("mail-older-retry").is_some());
+    assert!(!words(&more_rt, "mail-workbench").contains(&empty));
+    click(&mut more_rt, "mail-older-retry");
+    assert!(matches!(
+        more_rt.state.mail.actions.pop_front(),
+        Some(MailAction::List { skip: 2, .. })
+    ));
+    more_rt.update(|s, _| {
+        s.mail.busy = false;
+        let b = s.mail.mailbox_mut().unwrap();
+        let key = b.key();
+        b.pages.get_mut(&key).unwrap().more = false;
+    });
+    more_rt.frame(0.0);
+    assert!(words(&more_rt, "mail-workbench").contains(&empty));
+    assert!(more_rt.find("mail-older").is_none());
 
     // Letter header also has a Star toggle that leaves `seen` untouched.
     let mut s = fixture();
@@ -1613,6 +1733,18 @@ fn a_forward_can_be_cut_down_until_only_words_are_left_for_another_account() {
             .any(|w| w.ends_with("你好。"))
     );
     assert!(!words(&rt, "mail-editor").contains(&tr("原来那封邮件和它的附件会附在后面")));
+    let nodes = rt.accessibility_tree().nodes;
+    for (key, name) in [
+        ("mail-unattach-0", "quote.pdf"),
+        ("mail-unattach-1", "costs.pdf"),
+    ] {
+        let (_, button) = nodes
+            .iter()
+            .find(|(_, node)| node.author_id() == Some(key))
+            .unwrap();
+        let label = format!("{}, {name}", tr("移除附件"));
+        assert_eq!(button.label(), Some(label.as_str()));
+    }
     click(&mut rt, "mail-unattach-1");
     let files = words(&rt, "mail-draft-files");
     assert!(files.contains(&"quote.pdf".into()) && !files.contains(&"costs.pdf".into()));
@@ -1690,6 +1822,48 @@ fn a_forward_shows_what_goes_along_and_stays_with_its_account() {
     assert_eq!(draft.account.as_deref(), Some("other@example.invalid"));
     assert_eq!((draft.reply_to, draft.draft), (None, None));
     assert_eq!(draft.in_reply_to.as_deref(), Some("<one@example.invalid>"));
+}
+
+#[test]
+fn mail_menu_keeps_its_folder() {
+    for changed in [false, true] {
+        let mut rt = runtime(docked_inbox());
+        let (x, y) = rt.find("mail-message-1").unwrap();
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(0.);
+        assert!(rt.find("context-item-0").is_some());
+        if changed {
+            rt.update(|s, _| {
+                s.mail.folder("Trash".into());
+                s.mail.actions.clear();
+                s.mail.busy = false;
+                let b = s.mail.mailbox_mut().unwrap();
+                b.pages.insert(
+                    b.key(),
+                    Page {
+                        list: vec![Summary {
+                            id: "1".into(),
+                            subject: Some("Different letter".into()),
+                            seen: Some(false),
+                            ..Default::default()
+                        }],
+                        more: false,
+                    },
+                );
+            });
+        }
+        click(&mut rt, "context-item-0");
+        if changed {
+            assert!(rt.state.mail.actions.is_empty());
+        } else {
+            assert!(matches!(
+                rt.state.mail.actions.front(),
+                Some(MailAction::Mark { scope, ids, .. })
+                    if scope.folder == "INBOX" && ids.as_slice() == ["1"]
+            ));
+        }
+    }
 }
 
 #[test]
@@ -1983,6 +2157,33 @@ fn reading_card_only_divides_present_sections_and_preserves_attachment_order() {
 }
 
 #[test]
+fn attachment_actions_name_the_file() {
+    let mut s = fixture();
+    let letter = s.mail.mailbox_mut().unwrap().letter.as_mut().unwrap();
+    let names = ["report.pdf", "notes.txt"];
+    letter.attachments = names
+        .map(|name| Part {
+            name: name.into(),
+            size: 120,
+        })
+        .into();
+    let rt = card_runtime(s, (320.0, 600.0));
+    let nodes = rt.accessibility_tree().nodes;
+    for (index, name) in names.iter().enumerate() {
+        for (action, label) in [("download", "下载到这台设备"), ("save", "存到主服务器")]
+        {
+            let key = format!("mail-{action}-part-{index}");
+            let (_, button) = nodes
+                .iter()
+                .find(|(_, node)| node.author_id() == Some(key.as_str()))
+                .unwrap();
+            let expected = format!("{}, {name}", tr(label));
+            assert_eq!(button.label(), Some(expected.as_str()), "{key}");
+        }
+    }
+}
+
+#[test]
 fn saved_letters_share_the_envelope_without_live_mail_controls() {
     let mut s = fixture();
     let letter = s.mail.mailbox_mut().unwrap().letter.as_mut().unwrap();
@@ -2190,6 +2391,44 @@ fn a_removed_mailbox_dismisses_its_open_letter() {
     assert!(!card_done(&s));
     crate::view::connector_widget::replace_islands(&mut s, vec![]);
     assert!(card_done(&s));
+}
+
+#[test]
+fn mail_selection_has_one_checkbox_per_row() {
+    use rune::a11y::{Role, Toggled};
+
+    let mut rt = runtime(docked_inbox());
+    rt.set_full_keyboard_access(true);
+    click(&mut rt, "mail-select");
+    rt.update(|_, tx| tx.focus("mail-message-1", true));
+    rt.frame(0.);
+    let checked = |rt: &Runtime<State>| {
+        let nodes = rt.accessibility_tree().nodes;
+        let (_, row) = nodes
+            .iter()
+            .find(|(_, node)| node.author_id() == Some("mail-message-1"))
+            .unwrap();
+        assert_eq!(row.role(), Role::CheckBox);
+        row.toggled()
+    };
+    assert_eq!(checked(&rt), Some(Toggled::False));
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text(" ".into()),
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.);
+    assert!(rt.state.mail.mailbox().unwrap().selected.contains("1"));
+    assert_eq!(checked(&rt), Some(Toggled::True));
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Tab,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("mail-message-2") && e.focused)
+    );
 }
 
 #[test]

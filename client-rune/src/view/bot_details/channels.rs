@@ -446,23 +446,36 @@ fn channel_item(s: &State, k: &Kit, id: &str, channel: Channel, divider: bool) -
 
     let mut row_toggle: Option<(String, String, bool)> = None;
     let (status_el, action_el, expanded_body) = if let Some(linked) = linked {
-        let status = if !linked["error"].is_null() {
-            status_line(tr("令牌失效"), Some(Tone::Danger), k)
+        let (words, tone) = if !linked["error"].is_null() {
+            (tr("令牌失效"), Tone::Danger)
         } else if linked["paired"] == true {
-            let detail = match channel {
-                Channel::Telegram => linked["username"]
-                    .as_str()
-                    .filter(|username| allowed_part(username))
-                    .map(|username| format!("@{username}")),
-                _ => linked.str_nonempty("name").map(str::to_owned),
-            };
-            let label = match detail {
-                Some(handle) => format!("{}\u{2003}{handle}", tr("已连接")),
-                None => tr("已连接"),
-            };
-            status_line(label, Some(Tone::Success), k)
+            (tr("已连接"), Tone::Success)
         } else {
-            status_line(tr("待配对"), Some(Tone::Warning), k)
+            (tr("待配对"), Tone::Warning)
+        };
+        let account = match channel {
+            Channel::Telegram => linked["username"]
+                .as_str()
+                .filter(|username| allowed_part(username))
+                .map(|username| format!("@{username}")),
+            _ => linked.str_nonempty("name").map(str::to_owned),
+        };
+        let status = status_line(words.clone(), Some(tone), k);
+        let status = if let Some(account) = account {
+            row()
+                .role("status")
+                .label(format!("{words}, {account}"))
+                .gap(8.0)
+                .center_y()
+                .child(status.a11y_hidden())
+                .child(
+                    status_line(account, None, k)
+                        .shrink()
+                        .min_w(0.0)
+                        .a11y_hidden(),
+                )
+        } else {
+            status
         };
         let expanded = !form.collapsed;
         let caption = tr(if expanded { "收起" } else { "展开" });
@@ -655,8 +668,7 @@ fn pairing(s: &State, k: &Kit, id: &str, channel: Channel, linked: &Value, secti
     };
     let status = col().gap(6.0);
     if linked["paired"] == true {
-        // Header already displays `Connected · <name>`. Discord's link adds the bot to a server,
-        // which only pairing needs.
+        // Discord's link adds the bot to a server, which only pairing needs.
         return match (channel, open) {
             (Channel::Slack | Channel::Feishu, Some(open)) => section.child(open_link(
                 s,
@@ -1436,6 +1448,30 @@ mod tests {
             "https://slack.com/app_redirect#fragment",
         ] {
             assert!(page(bad, "slack.com", "/app_redirect").is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn channel_status_keeps_the_account_visible() {
+        for (paired, error, status) in [
+            (false, Value::Null, "待配对"),
+            (true, json!("token"), "令牌失效"),
+            (true, Value::Null, "已连接"),
+        ] {
+            let rt = slack(json!({
+                "slack": {"name":"helper", "paired":paired, "error":error, "code":"0a1b2c3d"}
+            }));
+            let elements = rt.elements();
+            let words = tr(status);
+            let label = format!("{words}, helper");
+            for part in [words.as_str(), "helper"] {
+                assert!(elements.iter().any(|e| e.text.as_deref() == Some(part)));
+            }
+            assert!(
+                elements
+                    .iter()
+                    .any(|e| e.label.as_deref() == Some(label.as_str()))
+            );
         }
     }
 

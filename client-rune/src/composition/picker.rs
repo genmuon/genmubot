@@ -203,15 +203,12 @@ fn matches(query: &str, labels: &[&str]) -> bool {
             .iter()
             .any(|label| label.to_lowercase().contains(query))
 }
-fn strings(value: &Value) -> impl Iterator<Item = &str> {
-    value.as_list().iter().filter_map(Value::as_str)
-}
 fn source<'a>(context: &'a MentionContext<'_>) -> Option<&'a Value> {
     if let Some(vendor) = context.bot["vendor"].as_str() {
         context
             .vendors
             .iter()
-            .find(|item| item["id"] == vendor && models::vendor_has_credentials(item))
+            .find(|item| item["id"] == vendor && models::vendor_connected(item))
     } else {
         context.providers.iter().find(|item| {
             item["id"] == context.bot["provider"] && models::cli_unavailable(item).is_none()
@@ -395,15 +392,13 @@ pub fn choices(
                         }
                     }
                 } else if let Some(source) = source(context) {
+                    let mine = context.bot["model"].as_str();
                     for option in source.list("models") {
-                        let Some(id) = option.str_nonempty("id") else {
+                        let Some(id) = models::visible_id(source, option, mine) else {
                             continue;
                         };
-                        let name = option["name"].as_str().unwrap_or(id);
-                        if (strings(&source["hidden"]).any(|hidden| hidden == id)
-                            && context.bot["model"] != id)
-                            || !matches(query, &[name, id, &t("模型"), "models"])
-                        {
+                        let name = models::model_name(option).unwrap_or(id);
+                        if !matches(query, &[name, id, &t("模型"), "models"]) {
                             continue;
                         }
                         rows.push(Choice {

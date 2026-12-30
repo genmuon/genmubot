@@ -1217,12 +1217,13 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
     } else {
         &bot
     };
-    let (list, rows) = picker::list(
+    let (list, list_height) = picker::list(
         s,
         k,
         &bot,
         &groups,
         &current,
+        wide - 8.0,
         |group, item, name, direct| {
             let here = models::same_source(&bot, group);
             let picked = here
@@ -1319,10 +1320,10 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
     let others = tail.iter().map(|(_, h)| h + 4.0).sum::<f32>()
         + if manage { 32.0 } else { 0.0 }
         + if show_scope { 36.0 } else { 0.0 };
-    if rows > 0 {
+    if list_height > 0.0 {
         // Only the provider list scrolls. The effort slider stays anchored.
-        let capacity = ((height - fixed - others) / picker::ROW).floor().max(1.0) as usize;
-        let height = rows.min(capacity) as f32 * picker::ROW;
+        let capacity = ((height - fixed - others) / picker::ROW).floor().max(1.0);
+        let height = list_height.min(capacity * picker::ROW);
         menu = menu.raw(
             crate::view::parts::scrollbar(
                 k,
@@ -1492,6 +1493,34 @@ mod history_tests {
 
         let main_rt = render(base_state(None));
         assert!(main_rt.find("model-scope").is_none());
+    }
+
+    #[test]
+    fn narrow_picker_shows_why_a_source_is_disabled() {
+        use super::*;
+        use rune::{Env, Runtime};
+
+        for (width, shown) in [(390.0, true), (1180.0, false)] {
+            let mut s = State::default();
+            crate::fixtures::model_picker(&mut s);
+            let source = &mut s.panel_cache.get_mut("/providers").unwrap()["providers"][0];
+            let reason = "该服务商不支持团队 Bot";
+            source["bots_unavailable"] = json!(reason);
+            let id = source["id"].as_str().unwrap();
+            let key = format!("model-source-{id}");
+            let detail = format!("model-source-reason-{id}");
+            let mut rt = Runtime::new(s, crate::view::view, (width, 800.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            assert!(rt.find(&key).is_some());
+            let words = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(detail.as_str()))
+                .and_then(|e| e.text);
+            assert_eq!(words.as_deref(), shown.then_some(reason), "{width}");
+        }
     }
 
     #[test]

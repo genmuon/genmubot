@@ -1298,7 +1298,7 @@ pub(super) fn manual_refresh(s: &mut State, kind: &str) {
         s.panel_cache
             .retain(|p, _| !p.starts_with(&prefix) || feeds.contains(p));
     }
-    s.connector_widgets.stale_error[app_index(kind)][idx] = None;
+    // Keep the cached-data warning until the feed answers.
     // The retry key of the open PR's card comes here too.
     let card = pull::reading(s);
     s.panel_cache
@@ -1767,8 +1767,13 @@ fn needs_reauth(value: &Value) -> bool {
 }
 
 fn retry_button(s: &State, k: &Kit, key: &str, kind: &'static str) -> El {
+    let refreshing = refresh_error(s, kind).is_some()
+        && paths(s, kind)
+            .iter()
+            .any(|p| s.connector_widgets.reading.contains(p));
     theme::Button::new(tr("重试"))
         .compact()
+        .loading(refreshing)
         .variant(rune_kit::ButtonVariant::Neutral)
         .disabled(!s.ready)
         .on_press(move |s| manual_refresh(s, kind))
@@ -3293,32 +3298,28 @@ fn calendar(s: &State, k: &Kit, id: &str, kind: &'static str) -> (Option<El>, El
             read(s);
         }
     };
+    let range = week_range_label(week);
     let center = if week == 0 {
         row()
             .key(format!("calendar-today{tail}"))
             .grow(1.0)
             .min_w(0.0)
-            .h(28.0)
+            .min_h(28.0)
+            .flex_wrap()
+            .gaps(0.0, 8.0)
             .center()
-            .child(
-                card::label(
-                    k,
-                    format!("{}\u{2003}{}", tr("今天"), week_range_label(0)),
-                    12.0,
-                    500.0,
-                    k.c.text_base,
-                )
-                .truncate(),
-            )
+            .child(card::label(k, tr("今天"), 12.0, 500.0, k.c.text_base))
+            .child(card::label(k, range, 12.0, 500.0, k.c.text_base))
     } else {
         row().grow(1.0).min_w(0.0).h(28.0).center().child(
-            theme::Button::new(week_range_label(week))
+            theme::Button::new(&range)
                 .compact()
                 .variant(rune_kit::ButtonVariant::Neutral)
                 .disabled(!s.ready)
                 .on_press(nav(0))
                 .build_beside_chat(s, k)
                 .key(format!("calendar-today{tail}"))
+                .label(format!("{}, {range}", tr("回到今天")))
                 .help(tr("回到今天")),
         )
     };

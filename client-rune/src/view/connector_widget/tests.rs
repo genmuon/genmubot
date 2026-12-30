@@ -1087,6 +1087,96 @@ fn poll_refreshes_calendar_on_day_rollover_and_notion_only_when_not_searching() 
 }
 
 #[test]
+fn retry_keeps_stale_notice() {
+    let mut s = shared_calendars();
+    for reply in [Ok(json!({"events": []})), Err("network down".into())] {
+        s.connector_widgets.reading.insert(CALENDAR.into());
+        answer(&mut s, CALENDAR.into(), reply);
+    }
+    let mut rt = rune::Runtime::new(
+        s,
+        |s, _| {
+            body(
+                s,
+                &crate::theme::kit(false),
+                "first",
+                "calendar",
+                [380., 280.],
+            )
+        },
+        (380., 280.),
+        rune::Env::new(false, 1.),
+    );
+    rt.frame(0.);
+    let key = "connector-stale-retry-calendar";
+    let (x, y) = rt.find(key).unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.);
+    assert!(rt.state.connector_widgets.reading.contains(CALENDAR));
+    assert!(rt.find("connector-stale-calendar").is_some());
+    assert!(rt.find("connector-synced-calendar").is_none());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some(key) && e.disabled)
+    );
+    rt.update(|s, _| answer(s, past_memory(CALENDAR), Ok(json!({"events": []}))));
+    rt.frame(0.);
+    assert!(rt.find("connector-stale-calendar").is_none());
+    assert!(rt.find("connector-synced-calendar").is_some());
+}
+
+#[test]
+fn calendar_week_header() {
+    // A 230pt panel leaves 206pt between the content insets.
+    let mut rt = rune::Runtime::new(
+        shared_calendars(),
+        |s, _| {
+            body(
+                s,
+                &crate::theme::kit(false),
+                "first",
+                "calendar",
+                [206., 280.],
+            )
+        },
+        (206., 280.),
+        rune::Env::new(false, 1.),
+    );
+    rt.frame(0.);
+    for week in [0, 1] {
+        let range = week_range_label(week);
+        let next = rt.presented("calendar-next").unwrap().0;
+        let elements = rt.elements();
+        let date = elements
+            .iter()
+            .find(|e| e.text.as_deref().is_some_and(|text| text.contains(&range)))
+            .expect("week range");
+        assert!(!date.text_cut && date.rect[0] + date.rect[2] <= next[0] + 0.1);
+        if week == 1 {
+            let action = tr("回到今天");
+            assert!(elements.iter().any(|e| {
+                e.key.as_deref() == Some("calendar-today")
+                    && e.label
+                        .as_deref()
+                        .is_some_and(|name| name.contains(&action))
+            }));
+        }
+        let key = if week == 0 {
+            "calendar-next"
+        } else {
+            "calendar-today"
+        };
+        let (x, y) = rt.find(key).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+    }
+    assert_eq!(rt.state.connector_widgets.calendar_week[0], 0);
+}
+
+#[test]
 fn manual_calendar_refresh_keeps_the_visible_week_and_expires_other_weeks_in_scope() {
     let mut s = shared_calendars();
     let path = calendar_path(&s, "calendar");

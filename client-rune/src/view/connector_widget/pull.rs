@@ -1096,7 +1096,7 @@ fn tabs_bar(s: &State, k: &Kit, pull: &Pull, _pull_data: &Value) -> El {
         crate::view::card_window::frame(s, CARD, [win_w, 760.0], theme::zoom(s))
             .map_or(win_w, |[_, _, w, _]| w)
     });
-    let iconic = pane_w < 300.0 + (s.font_size - 14.0).max(0.0) * 10.0;
+    let iconic = pane_w < 520.0;
     let mut strip = choices(k, STRIP, "PR 视图");
     for (tab, key, label, glyph) in [
         (
@@ -1148,8 +1148,7 @@ fn tabs_bar(s: &State, k: &Kit, pull: &Pull, _pull_data: &Value) -> El {
     };
     row()
         .w_full()
-        .gaps(6.0, 8.0)
-        .flex_wrap()
+        .justify_end()
         .center_y()
         .pl(pl)
         .pr(pr)
@@ -1817,12 +1816,14 @@ fn diff_block(
         if can_comment && let Some((ln, side)) = line.comment_target {
             let (target_path, lines_arc) =
                 (file_path.to_owned(), std::sync::Arc::clone(&parsed.lines));
-            shown_row = shown_row
+            let annotate = t("在第 {0} 行添加批注", &[&ln.to_string()]);
+            shown_row = crate::view::list_row::boxed(k, shown_row)
                 .key(format!("pull-diff-{file_path}-{side}-{ln}-{idx}"))
                 .role("button")
-                .label(t("在第 {0} 行添加批注", &[&ln.to_string()]))
+                .label(format!("{file_path}, {annotate}, {}", line.raw))
+                .expanded(active)
+                .focusable(true)
                 .cursor(rune::Cursor::Pointer)
-                .hover(theme::hover_fill(k))
                 .on_press(move |s: &mut State| {
                     let Some(c) = s.connector_widgets.pull.as_mut() else {
                         return;
@@ -2056,8 +2057,7 @@ fn files_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, private: bool) 
             &error,
             None,
         ));
-    }
-    if next_loading {
+    } else if next_loading {
         body = body.child(loading(k));
     } else if has_more {
         body = body.child(row().w_full().child(small_action(
@@ -2969,6 +2969,70 @@ mod tests {
     }
 
     #[test]
+    fn pull_tabs_fit() {
+        for width in [480.0, 519.0, 520.0, 720.0] {
+            let s = State::default();
+            s.popouts.width.set(Some(width));
+            let mut rt = rune::Runtime::new(
+                s,
+                |s, _| tabs_bar(s, &crate::theme::kit(false), &Pull::default(), &Value::Null),
+                (width, 80.0),
+                rune::Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let [x, _, w, _] = rt.presented("pull-card-tabs").unwrap().0;
+            assert!((width - x - w - 16.0).abs() < 1.0, "{width}");
+            let collapsed = crate::view::tabs::closed_strip_width(3);
+            assert_eq!(w > collapsed + 1.0, width >= 520.0);
+        }
+    }
+
+    #[test]
+    fn pull_diff_keys() {
+        let mut s = State {
+            developer: true,
+            ready: true,
+            ..State::default()
+        };
+        s.connector_widgets.pull = Some(Pull::new("github", "org/app".into(), 11, false, true));
+        let mut rt = rune::Runtime::new(
+            s,
+            |s, _| {
+                diff_block(
+                    s,
+                    &crate::theme::kit(false),
+                    s.connector_widgets.pull.as_ref().unwrap(),
+                    &json!({"head_sha": "abc"}),
+                    "lib.rs",
+                    "@@ -0,0 +1 @@\n+new",
+                    &[],
+                )
+            },
+            (480.0, 320.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.set_full_keyboard_access(true);
+        rt.window_focus(true);
+        rt.frame(0.0);
+        let line = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("pull-diff-lib.rs-RIGHT-1-1"))
+            .unwrap();
+        assert!(line.focusable);
+        assert_eq!(line.expanded, Some(false));
+        let name = line.label.unwrap();
+        assert!(name.contains("lib.rs") && name.contains("+new"));
+        rt.key(rune::KeyEvent::from(rune::Key::Tab));
+        rt.frame(0.0);
+        rt.key(rune::KeyEvent::from(rune::Key::Text(" ".into())));
+        rt.frame(0.0);
+        assert!(rt.find("pull-inline-editor").is_some());
+    }
+
+    #[test]
     fn files_tab_retry_reloads_only_files_path_without_wiping_project_updates_cache() {
         let mut s = State {
             developer: true,
@@ -3022,6 +3086,22 @@ mod tests {
         assert!(rt.state.panel_cache.contains_key(&feed_path));
         assert!(rt.state.panel_cache.contains_key(&detail));
         assert!(!rt.state.panel_cache.contains_key(&first_files));
+
+        rt.update(|s, _| {
+            let page = json!({"files": [{"path": "a.rs"}], "has_more": true});
+            super::super::answer(s, first_files, Ok(page));
+        });
+        crate::view::market::tests::tap(&mut rt, "pull-files-more");
+        let second = files_path("github", "org/app", 11, 2);
+        rt.update(|s, _| {
+            super::super::answer(s, second.clone(), Err("Timeout".into()));
+        });
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.find("pull-file-head-0").is_some());
+        assert!(rt.find("pull-files-more").is_none());
+        crate::view::market::tests::tap(&mut rt, "pull-files-retry-page");
+        assert!(rt.state.connector_widgets.reading.contains(&second));
     }
 
     #[test]

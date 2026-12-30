@@ -692,11 +692,10 @@ fn backup_row<H: usage::Host>(h: &H, k: &Kit, index: usize, item: &Value, offlin
         .as_i64()
         .and_then(format_backup_time)
         .unwrap_or_else(|| id.to_owned());
-    let size = item["size"]
+    let size_text = item["size"]
         .as_u64()
         .or_else(|| item["bytes"].as_u64())
-        .unwrap_or_default();
-    let size_text = crate::view::composer_attachments::file_size(size);
+        .map_or_else(|| "—".into(), crate::view::composer_attachments::file_size);
     let kind = item["kind"].as_str().unwrap_or("");
     let kind_label = backup_kind_label(kind);
     let includes_space = item["includes_space"] == true;
@@ -854,8 +853,8 @@ fn backup_kind_label(kind: &str) -> String {
     match kind {
         "daily" => tr("每日自动"),
         "upgrade" | "pre_upgrade" | "pre-upgrade" => tr("升级前"),
-        "manual" | "" => tr("手动备份"),
-        other => other.to_owned(),
+        "manual" => tr("手动备份"),
+        _ => "—".into(),
     }
 }
 
@@ -1219,15 +1218,50 @@ mod tests {
     }
 
     #[test]
+    fn backup_size_distinguishes_missing_from_zero() {
+        let state = State {
+            fixture: true,
+            ready: true,
+            ..State::default()
+        };
+        let mut rt = Runtime::new(
+            state,
+            |s, _| backup_section(s, &crate::theme::kit(false)),
+            (640.0, 500.0),
+            Env::new(false, 1.0),
+        );
+        for (mut item, expected) in [
+            (json!({}), "—"),
+            (json!({"size": -1}), "—"),
+            (json!({"size": 0, "bytes": 512}), "0 B"),
+            (json!({"bytes": 512}), "512 B"),
+            (json!({"size": null, "bytes": 1024}), "1.0 KB"),
+        ] {
+            item["kind"] = json!("daily");
+            rt.update(move |s, _| {
+                s.panel_cache
+                    .insert(BACKUPS.into(), json!({"backups": [item]}));
+            });
+            rt.frame(0.0);
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some(expected)),
+                "missing backup size {expected}"
+            );
+        }
+    }
+
+    #[test]
     fn only_workbench_backups_offer_export() {
-        for kind in [
-            "daily",
-            "manual",
-            "upgrade",
-            "pre_upgrade",
-            "pre-upgrade",
-            "",
-            "unknown",
+        for (kind, label) in [
+            ("daily", tr("每日自动")),
+            ("manual", tr("手动备份")),
+            ("upgrade", tr("升级前")),
+            ("pre_upgrade", tr("升级前")),
+            ("pre-upgrade", tr("升级前")),
+            ("", "—".into()),
+            ("unknown", "—".into()),
         ] {
             let mut state = State {
                 fixture: true,
@@ -1245,6 +1279,12 @@ mod tests {
                 Env::new(false, 1.0),
             );
             rt.frame(0.0);
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some(label.as_str())),
+                "missing backup label for {kind:?}"
+            );
             assert!(rt.find("backup-delete-sample").is_some(), "{kind}");
             assert_eq!(
                 rt.find("backup-export-sample").is_some(),

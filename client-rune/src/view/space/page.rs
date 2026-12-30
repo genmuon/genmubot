@@ -1911,6 +1911,18 @@ fn toc_sidebar(s: &State, k: &Kit, path: &str, entries: &[TocEntry], active: Opt
         ))
 }
 
+/// Name the edit action from the rendered words, keeping Markdown and link targets out.
+fn block_words(node: &El) -> Option<&str> {
+    if node.role_name() == "list-marker" || node.cold.a11y.unselectable {
+        return None;
+    }
+    node.text
+        .as_ref()
+        .map(|text| text.content.as_str().trim())
+        .filter(|words| !words.is_empty() && *words != "•")
+        .or_else(|| node.children.iter().find_map(block_words))
+}
+
 pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
     let page = col()
         .key("space-page")
@@ -2210,7 +2222,12 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
                 if writable {
                     let path = path.to_owned();
                     let composing = typing.is_some_and(|ed| ed.block.preedit().is_some());
+                    let label = match picture(words).or_else(|| block_words(&block)) {
+                        Some(target) => format!("{}, {target:.80}", tr("编辑")),
+                        None => format!("{}, {} {}", tr("编辑"), tr("段落"), i + 1),
+                    };
                     block = block
+                        .label(label)
                         .hover_fill(crate::theme::hover_fill(k))
                         .preserve_focus_on_press(!composing)
                         .on_press(move |s: &mut State| {
@@ -2442,7 +2459,14 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
     // Below the last block: a press there writes at the end.
     let mut rest = col().key("page-end").w_full().grow(1.0).min_h(120.0);
     if writable {
-        rest = rest.preserve_focus_on_press(!composing).on_press(start);
+        rest = rest
+            .label(tr(if all.is_empty() {
+                "开始写…"
+            } else {
+                "继续写"
+            }))
+            .preserve_focus_on_press(!composing)
+            .on_press(start);
     }
     let min = rune::memo::layout_size("page-scroll").map_or(0.0, |size| size[1]);
     let document_scroll = scroll(
@@ -2573,11 +2597,13 @@ fn code(k: &Kit, path: &str, editor: Option<&Editor>, r: &Replica, words: &str) 
     if editor.is_some_and(|ed| !ed.block.focused) {
         let path = path.to_owned();
         // A press below the last line writes at the end.
-        card = card.on_press(move |s: &mut State| {
-            if let Some(ed) = s.pages.get_mut(&path) {
-                enter(ed, (0, ed.edit.text.len()));
-            }
-        });
+        card = card
+            .on_press(move |s: &mut State| {
+                if let Some(ed) = s.pages.get_mut(&path) {
+                    enter(ed, (0, ed.edit.text.len()));
+                }
+            })
+            .role("group");
     }
     col()
         .key("page-code")

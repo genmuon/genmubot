@@ -9,6 +9,7 @@ struct TestHost {
     boxes: Vec<[f32; 4]>,
     bot: String,
     answer: Answer,
+    asking: bool,
     edit: TextEdit,
     notice: Option<String>,
     actions: Vec<Do>,
@@ -63,6 +64,57 @@ fn the_bar_sits_above_the_words_under_them_near_the_top_and_goes_when_they_leave
 fn old_picks_keep_only_their_first_ask() {
     let picks = ["translate", "bot:b", "ask", "bot:c", "copy"].map(String::from);
     assert_eq!(one_ask(picks.to_vec()), ["translate", "bot:b", "copy"]);
+}
+
+#[test]
+fn copy_preserves_selection() {
+    fn view(s: &State, _: &mut rune::Cx<State>) -> El {
+        let k = crate::theme::with_system(s, false);
+        col()
+            .child(
+                col().key("messages").selection_group(true).child(
+                    text(s.status.clone())
+                        .key("sample")
+                        .selectable(true)
+                        .h(28.0),
+                ),
+            )
+            .children(
+                s.selection
+                    .as_deref()
+                    .and_then(|words| bar(s, &k, words, None, vec![])),
+            )
+            .on_selection_change(|s: &mut State, change, _| heard(s, change))
+    }
+    let words = format!("  {}  ", "季度目标".repeat(3000));
+    let s = State {
+        status: words.clone(),
+        selection_bar: vec!["copy".into()],
+        ..Default::default()
+    };
+    let clipboard = rune::clipboard::memory();
+    let mut rt = rune::Runtime::new(s, view, (420.0, 160.0), rune::Env::new(false, 1.0));
+    rt.use_clipboard(&clipboard);
+    rt.frame(0.0);
+    let sample = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("sample"))
+        .unwrap();
+    let end = words.len();
+    rt.update(move |_, tx| tx.select_text(sample.path, 0..end));
+    rt.frame(0.0);
+    rt.frame(0.0);
+    assert_eq!(rt.selected_text().as_deref(), Some(words.as_str()));
+    assert_eq!(rt.state.selection.as_deref().map(str::len), Some(end));
+    let (x, y) = rt.find("selection-copy").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert_eq!(
+        clipboard.text().as_deref().map(String::as_str),
+        Some(words.as_str())
+    );
 }
 
 #[test]
@@ -287,6 +339,20 @@ fn popup_window_in_non_state_runtime_handles_markdown_links_code_copy_and_notice
     rt.use_clipboard(&clipboard);
     rt.frame(0.0);
 
+    for words in ["selected text", "解释一下"] {
+        let path = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.text.as_deref() == Some(words))
+            .unwrap()
+            .path;
+        rt.update(move |_, tx| tx.select_text(path, 0..words.len()));
+        rt.frame(0.0);
+        assert_eq!(rt.selected_text().as_deref(), Some(words));
+    }
+    rt.update(|_, tx| tx.clear_text_selection());
+    rt.frame(0.0);
+
     // 1. Click the Markdown link: must route through Do::OpenUrl without panicking.
     let link = rt
         .elements()
@@ -504,7 +570,7 @@ fn quick_ask_popup_ui_supports_bot_switching_multiline_shift_enter_send_and_esca
                 quick_ask: true,
                 answer: &h.answer,
                 sent: false,
-                asking: false,
+                asking: h.asking,
                 edit: &h.edit,
                 size: [432.0, 332.0],
                 notice: None,
@@ -584,6 +650,18 @@ fn quick_ask_popup_ui_supports_bot_switching_multiline_shift_enter_send_and_esca
     });
     rt.frame(0.0);
     assert!(rt.state.actions.contains(&Do::Send));
+
+    rt.update(|h, _| {
+        h.asking = true;
+        h.actions.clear();
+    });
+    rt.frame(0.0);
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Enter,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.0);
+    assert!(!rt.state.actions.contains(&Do::Send), "send is disabled");
 
     // Open-in-main-window and Escape close controls work.
     let (ox, oy) = rt.find("aside-open").unwrap();

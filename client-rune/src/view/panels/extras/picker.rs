@@ -56,8 +56,9 @@ pub(super) fn list(
     bot: &Value,
     groups: &[Value],
     current: &Value,
+    width: f32,
     mut option: impl FnMut(&Value, &Value, &str, bool) -> El,
-) -> (El, usize) {
+) -> (El, f32) {
     let available = |g: &&Value| g["unavailable"].is_null();
     let expanded = s.model_menu.expanded.clone().or_else(|| {
         let mut usable = groups.iter().filter(available);
@@ -69,11 +70,13 @@ pub(super) fn list(
     });
     let mut list = col().key("model-list").w_full();
     let mut rows = 0;
+    let mut reasons = 0.0;
     for (index, group) in groups.iter().enumerate() {
         let key = source_key(group);
         let name = source_name(group);
         rows += 1;
         if let Some(reason) = group["unavailable"].as_str() {
+            let reason = genmubot_client_core::i18n::t_server(reason);
             list = list.child(
                 line(
                     k,
@@ -90,8 +93,25 @@ pub(super) fn list(
                 .disabled(true)
                 .focusable(false)
                 .opacity(0.45)
-                .help(genmubot_client_core::i18n::t_server(reason)),
+                .help(reason.clone()),
             );
+            if crate::view::quota::PHONE || crate::view::island_dock::narrow(s) {
+                let style = font(k, 13.0, 400.0);
+                let wrap = rune::text::RichLayoutOptions::new().wrap_anywhere();
+                let (_, h) =
+                    rune::text::measure_with(&reason, &[], style, Some(width - 16.0), wrap);
+                reasons += h + 4.0;
+                list = list.child(
+                    text(reason)
+                        .key(format!("model-source-reason-{key}"))
+                        .font(style)
+                        .color(k.c.text_muted)
+                        .wrap_anywhere()
+                        .w_full()
+                        .px(8.0)
+                        .pb(4.0),
+                );
+            }
             continue;
         }
         let items = group["rows"].as_array().map_or(&[][..], Vec::as_slice);
@@ -119,7 +139,7 @@ pub(super) fn list(
         .h(ROW)
         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             s.model_menu.expanded = Some(if open { String::new() } else { key.clone() });
-            tx.scroll_to("model-list", 0.0, index as f32 * ROW);
+            tx.scroll_to("model-list", 0.0, index as f32 * ROW + reasons);
         });
         list = list.child(heading);
         if open {
@@ -156,7 +176,7 @@ pub(super) fn list(
             list = list.child(options);
         }
     }
-    (list, rows)
+    (list, rows as f32 * ROW + reasons)
 }
 
 pub(super) fn row_for(
