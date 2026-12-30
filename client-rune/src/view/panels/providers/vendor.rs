@@ -403,9 +403,7 @@ pub(super) fn row(
     }
     let refresh = (has_key || local || local_preset) && vendor.is_some() && !pending_changes(s, id);
     let in_heading = refresh && vendor.is_some_and(|v| choices::listed_models(v).next().is_some());
-    let save_label = if in_heading && !wide {
-        "刷新"
-    } else if refresh {
+    let save_label = if refresh {
         "刷新模型"
     } else if local_preset && vendor.is_none() {
         "连接本地模型"
@@ -414,19 +412,37 @@ pub(super) fn row(
     } else {
         "保存"
     };
-    let save_btn = keyed(
-        s,
-        k,
-        &format!("vendor-save-{id}"),
-        save_label,
-        if refresh {
-            ButtonVariant::Ghost
-        } else {
-            ButtonVariant::Submit
-        },
-        save.clone(),
-    )
-    .disabled(!pressable);
+    let key = format!("vendor-save-{id}");
+    // Use the same compact refresh key as the CLI heading when text would crowd the search.
+    let label_face = crate::theme::font(k, 12.0, 500.0);
+    let label_room = 128.0 / crate::theme::zoom(s).max(1.0);
+    let save_btn = if in_heading
+        && (!wide || rune::text::measure(&tr(save_label), &[], label_face, None).0 > label_room)
+    {
+        crate::view::icon_key::icon_key(
+            key,
+            tr("刷新模型"),
+            &crate::view::icons::REFRESH,
+            HEADING_KEY,
+            k,
+            crate::view::icon_key::Look::default().disabled(!pressable),
+            save.clone(),
+        )
+    } else {
+        keyed(
+            s,
+            k,
+            &key,
+            save_label,
+            if refresh {
+                ButtonVariant::Ghost
+            } else {
+                ButtonVariant::Submit
+            },
+            save.clone(),
+        )
+        .disabled(!pressable)
+    };
     let (mut form_action, model_action) = if in_heading {
         (None, Some(save_btn.help(tr("刷新模型"))))
     } else {

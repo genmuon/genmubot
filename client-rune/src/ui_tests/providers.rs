@@ -787,7 +787,15 @@ fn provider_groups_put_configured_entries_first_and_report_actual_visibility() {
     assert_texts(&rt, &["免费模型可用", "可用", "已显示 0 / 2"]);
     assert!(!rt.has_text("已登录"));
     rt.tap_key("vendor-toggle-openai");
-    assert!(rt.has_text("已显示 0 / 2") && rt.no("provider-preferred-openai-trigger"));
+    assert!(!rt.has_text("已显示 0 / 2"));
+    rt.hidden(&[
+        "provider-preferred-openai-trigger",
+        "provider-count-openai",
+        "field-provider-filter-openai",
+        "provider-openai-show-all",
+        "provider-openai-hide-all",
+    ]);
+    rt.shown(&["vendor-save-openai", "provider-visible-openai-one"]);
     assert_eq!(
         all_texts(&rt)
             .iter()
@@ -866,17 +874,23 @@ fn model_search_follows_keystrokes_in_the_open_provider() {
         "provider-visible-openai-gpt-1",
     ]);
     let search = "field-provider-filter-openai";
-    assert!(rect(&rt, search)[0] < rect(&rt, "provider-openai-show-all")[0]);
-    let count = rect(&rt, "provider-count-openai");
+    let field = rect(&rt, search);
     let refresh = rect(&rt, "vendor-save-openai");
-    assert!(count[1] < rect(&rt, search)[1]);
-    assert!(count[0] + count[2] <= refresh[0] && count[1] < refresh[1] + refresh[3]);
-    assert_texts(&rt, &["已开放 0 / 57", "开放 57 项", "刷新模型"]);
+    assert!(field[2] <= 220.0 && field[0] + field[2] < refresh[0]);
+    assert!((field[1] + field[3] * 0.5 - refresh[1] - refresh[3] * 0.5).abs() < 1.0);
+    assert!(rt.has_text("刷新模型") && !rt.has_text("已开放 0 / 57"));
+    rt.hidden(&[
+        "provider-count-openai",
+        "provider-openai-show-all",
+        "provider-openai-hide-all",
+    ]);
     rt.clear();
     rt.tap_key(search);
     key_press(&mut rt, Key::Text("5".into()));
     assert_eq!(rt.edit("provider-filter-openai"), "5");
-    assert_texts(&rt, &["匹配 12 项", "开放 12 项"]);
+    rt.hidden(&["provider-matches-openai"]);
+    assert_eq!(rect(&rt, search), field);
+    assert_eq!(rect(&rt, "vendor-save-openai"), refresh);
     rt.shown(&[
         "provider-visible-openai-gpt-5",
         "provider-visible-openai-gpt-15",
@@ -885,10 +899,10 @@ fn model_search_follows_keystrokes_in_the_open_provider() {
     key_press(&mut rt, Key::Text("6".into()));
     rt.shown(&["provider-visible-openai-gpt-56"]);
     rt.hidden(&["provider-visible-openai-gpt-5"]);
-    assert_texts(&rt, &["匹配 1 项", "开放 1 项"]);
     key_press(&mut rt, Key::Enter);
     key_press(&mut rt, Key::Text("7".into()));
-    assert_texts(&rt, &["匹配 0 项", "没有找到匹配的模型"]);
+    assert!(rt.has_text("没有找到匹配的模型"));
+    rt.hidden(&["provider-matches-openai", "provider-visible-openai-gpt-56"]);
     rt.hidden(&["provider-openai-show-all", "provider-openai-hide-all"]);
     key_press(&mut rt, Key::Backspace);
     key_press(&mut rt, Key::Backspace);
@@ -897,7 +911,7 @@ fn model_search_follows_keystrokes_in_the_open_provider() {
     rt.shown(&["provider-visible-openai-gpt-0"]);
     rt.paste(" GPT-56 ");
     rt.frame(0.0);
-    assert_texts(&rt, &["匹配 1 项"]);
+    rt.shown(&["provider-visible-openai-gpt-56"]);
     key_press(&mut rt, Key::Escape);
     assert_eq!(rt.edit("provider-filter-openai"), "");
     rt.shown(&["provider-visible-openai-gpt-0"]);
@@ -906,7 +920,7 @@ fn model_search_follows_keystrokes_in_the_open_provider() {
     assert_eq!(rt.edit("provider-filter-openai"), "");
     rt.shown(&["provider-visible-openai-gpt-0"]);
     key_press(&mut rt, Key::Text("56".into()));
-    assert_texts(&rt, &["匹配 1 项"]);
+    rt.shown(&["provider-visible-openai-gpt-56"]);
     assert!(!has_action(&rt, |a| matches!(
         a,
         Action::SaveVendor { .. } | Action::ProviderOperation { .. }
@@ -917,7 +931,7 @@ fn model_search_follows_keystrokes_in_the_open_provider() {
         if id == "openai" && body == &json!({"api_key":""}))
     );
     rt.clear();
-    rt.tap_key("provider-openai-show-all");
+    rt.tap_key("provider-visible-openai-gpt-56");
     let (id, op, _, body) = last_provider_op(&rt);
     assert_eq!((id, op), ("openai", "choices"));
     assert_eq!(body["team_revision"], "fixture");
@@ -925,7 +939,7 @@ fn model_search_follows_keystrokes_in_the_open_provider() {
 }
 
 #[test]
-fn filtered_bulk_actions_only_affect_matches_and_keep_the_total_at_phone_width() {
+fn filtered_cli_models_have_only_individual_switches_at_phone_width() {
     let mut s = provider_state();
     let provider = &mut s.panel_cache.get_mut("/providers").unwrap()["providers"][0];
     provider["models"] = (0..14).map(|i| json!({"id":format!("m{i}")})).collect();
@@ -934,58 +948,76 @@ fn filtered_bulk_actions_only_affect_matches_and_keep_the_total_at_phone_width()
     s.ed("providers-open", "codex");
     s.ed("provider-filter-codex", "m1");
     let mut rt = runtime(s, (380.0, 780.0));
-    assert_texts(
-        &rt,
-        &["已显示 12 / 14", "匹配 5 项", "显示 1 项", "隐藏 4 项"],
-    );
-    for key in [
-        "provider-preferred-codex-trigger",
+    rt.hidden(&[
         "provider-count-codex",
-        "field-provider-filter-codex",
         "provider-codex-show-all",
         "provider-codex-hide-all",
-    ] {
-        let bounds = rect(&rt, key);
-        assert!(
-            bounds[0] >= 12.0 && bounds[0] + bounds[2] <= 368.0,
-            "{key} {bounds:?}"
-        );
-    }
+        "provider-visible-codex-m5",
+    ]);
     let field = rect(&rt, "field-provider-filter-codex");
-    let buttons = rect(&rt, "provider-codex-hide-all");
-    assert!(buttons[1] >= field[1] + field[3]);
-    rt.tap_key("provider-codex-show-all");
+    let preferred = rect(&rt, "provider-preferred-codex-trigger");
+    assert!(field[0] >= 12.0 && field[0] + field[2] <= 368.0);
+    assert!(field[1] + field[3] <= preferred[1]);
+    rt.tap_key("provider-visible-codex-m1");
     assert_eq!(last_provider_op(&rt).3["hidden"], json!(["m5"]));
     rt.clear();
-    rt.tap_key("provider-codex-hide-all");
+    rt.tap_key("provider-visible-codex-m10");
     assert_eq!(
         last_provider_op(&rt).3["hidden"],
-        json!(["m1", "m5", "m10", "m11", "m12", "m13"])
+        json!(["m1", "m5", "m10"])
     );
 }
 
 #[test]
 #[ignore = "changes the process language; run localization_tests serially"]
-fn localization_tests_model_actions_leave_the_query_readable() {
+fn localization_tests_model_search_stays_beside_refresh() {
     use genmubot_client_core::i18n::{LANGUAGES, set_language};
     let mut clipped = Vec::new();
+    let models: Vec<_> = (0..14).map(|n| json!({"id":format!("item-{n}")})).collect();
     for &(lang, _) in &LANGUAGES {
         set_language(lang);
-        let mut s = provider_state();
-        s.language = lang.into();
-        s.ui_size = 80.0;
-        s.font_size = 18.0;
-        let p = &mut s.panel_cache.get_mut("/providers").unwrap()["providers"][0];
-        p["models"] = (0..14).map(|n| json!({"id":format!("item-{n}")})).collect();
-        p["hidden"] = json!(["item-1"]);
-        s.ed("providers-open", "codex");
-        s.ed("provider-filter-codex", "item");
-        let rt = runtime(s, (1180.0, 850.0));
-        let field = rect(&rt, "field-provider-filter-codex");
-        let count = rect(&rt, "provider-matches-codex");
-        // Leave room for the magnifier and the typed word, even with both actions.
-        if count[0] - field[0] < 80.0 {
-            clipped.push(lang);
+        for (width, zoom) in [
+            (320.0, 80.0),
+            (320.0, 130.0),
+            (480.0, 100.0),
+            (762.0, 130.0),
+            (1180.0, 80.0),
+            (1180.0, 130.0),
+        ] {
+            let mut s = provider_state();
+            s.language = lang.into();
+            s.ui_size = zoom;
+            s.font_size = 18.0;
+            let data = s.panel_cache.get_mut("/providers").unwrap();
+            data["presets"] = json!([{"id":"openai","name":"OpenAI","engine":"codex"}]);
+            data["vendors"] = json!([{"id":"openai","name":"OpenAI","has_key":true,
+                "hidden":["item-1"],"models":models}]);
+            s.ed("settings-mobile-reading", "on");
+            s.ed("providers-open", "openai");
+            s.ed("provider-filter-openai", "item");
+            let rt = runtime(s, (width, 850.0));
+            let field = rect(&rt, "field-provider-filter-openai");
+            let refresh = rect(&rt, "vendor-save-openai");
+            let title = crate::theme::tr("模型");
+            let elements = rt.elements();
+            let input = elements.iter().find(|e| {
+                e.path.contains("field-provider-filter-openai/") && e.path.ends_with("/input")
+            });
+            let aligned = elements.iter().any(|e| {
+                e.text.as_deref() == Some(&title)
+                    && e.rect[0] + e.rect[2] <= field[0]
+                    && (e.rect[1] + e.rect[3] * 0.5 - field[1] - field[3] * 0.5).abs() < 1.0
+            });
+            if !aligned
+                || input.is_none_or(|e| e.rect[2] < 38.0 || e.text.as_deref() != Some("item"))
+                || field[0] < 8.0
+                || field[2] < 120.0
+                || field[0] + field[2] > refresh[0]
+                || (field[1] + field[3] * 0.5 - refresh[1] - refresh[3] * 0.5).abs() > 1.0
+                || refresh[0] + refresh[2] > width - 8.0
+            {
+                clipped.push((lang, width, zoom, field, refresh));
+            }
         }
     }
     set_language("zh");
