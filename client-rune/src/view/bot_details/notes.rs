@@ -40,7 +40,7 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
                 tr("重试"),
                 k,
                 !s.ready || s.busy,
-                |s| select_tab(s, Tab::Memory),
+                |s| read_tab(s, Tab::Memory),
             )
             .self_start(),
         )

@@ -2448,6 +2448,30 @@ fn avatar_intros_follow_completed_work_without_fetching_pulls() {
 }
 
 #[test]
+fn intro_wraps_full_work_titles_and_summary() {
+    let mut s = state();
+    s.font_size = 21.;
+    super::bot_intro::preload(&mut s, "beta", "核对数据");
+    let mut rt = runtime(s, (1180., 800.));
+    hover(&mut rt, "bot-avatar-beta");
+    rest_on_avatar(&mut rt);
+    let line = rect(&rt, "bot-intro-text")[3];
+    let words = "核对各渠道的转化数据";
+    rt.upd(|s| {
+        super::bot_intro::preload_profile(
+            s,
+            "beta",
+            &json!({"intro":words.repeat(12), "recent":[words.repeat(4), "核对数据"]}),
+        );
+    });
+    settle_rt(&mut rt);
+    assert!(rect(&rt, "bot-intro-text")[3] > 6. * line + 1.);
+    let [_, top, _, height] = rect(&rt, "bot-intro-work-0");
+    let [_, next, _, short] = rect(&rt, "bot-intro-work-1");
+    assert!(height > short && next >= top + height - 0.5);
+}
+
+#[test]
 fn an_intro_can_refresh_in_place_but_cannot_follow_a_team_scope_change() {
     let mut s = state();
     s.bots[1]["team"] = json!({"role":"member","main_thread":"main-1"});

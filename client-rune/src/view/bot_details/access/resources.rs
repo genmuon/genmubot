@@ -64,13 +64,15 @@ fn disclosure(
             on_open(s);
         }
     });
-    // A tooltip on an expanded row would hide the first choice.
-    match key {
-        _ if open => line,
-        "delivery" => line.help(tr("仅允许经确认后另存副本。不会覆盖已有文件。")),
-        "private-members" => line.help(tr("仅增加私聊权限。主对话和审批权限仍按原设置执行。")),
-        _ => line,
-    }
+    let scope = match key {
+        "delivery" if open => tr("仅允许经确认后另存副本。不会覆盖已有文件。"),
+        "private-members" if open => tr("仅增加私聊权限。主对话和审批权限仍按原设置执行。"),
+        _ => return line,
+    };
+    col()
+        .w_full()
+        .child(line)
+        .child(muted(scope, k).min_w(0.).pl(34.).pr(10.).pb(6.))
 }
 
 fn fetch(s: &mut State, bot: &str, source: &'static str) {
@@ -101,6 +103,9 @@ fn folders_summary(s: &State, bot: &str, delivery: bool, links: bool, open: bool
     let mut total_targets = 0usize;
     for source in folder_sources(delivery, links) {
         let path = Resource::ResourceOptions(bot.to_owned(), source).path();
+        if s.bot_details.errors.contains_key(&path) {
+            return tr("不可用");
+        }
         if s.bot_details.reading.contains(&path) {
             any_reading = true;
         }
@@ -118,14 +123,14 @@ fn folders_summary(s: &State, bot: &str, delivery: bool, links: bool, open: bool
             total_targets += data.list("targets").len();
         }
     }
-    if any_loaded {
+    if any_reading {
+        tr("加载中")
+    } else if any_loaded {
         if total_targets > 0 || any_restricted {
             genmubot_client_core::i18n::t("已选 {0} 项", &[&total_targets.to_string()])
         } else {
             tr("沿用原权限")
         }
-    } else if any_reading {
-        tr("加载中")
     } else {
         String::new()
     }
@@ -364,7 +369,7 @@ pub(super) fn choices(
         let row = crate::view::list_row::switch_row_with(
             k,
             format!("bot-resource-{source}-{index}"),
-            title.clone(),
+            title,
             Some(content),
             active,
             disabled || (!active && chosen.len() >= 1000),
@@ -391,7 +396,7 @@ pub(super) fn choices(
                 save(s, &id, source, revision, next);
             },
         );
-        items.push(row.pl(34.0).min_h(32.).press_on_return().help(title));
+        items.push(row.pl(34.0).min_h(32.).press_on_return());
     }
     items.extend(toggle);
     items
@@ -466,7 +471,7 @@ pub(super) fn private_chat(s: &State, k: &Kit, bot: &Value, id: &str, disabled: 
             crate::view::list_row::switch_row_with(
                 k,
                 format!("bot-private-member-{i}"),
-                label.clone(),
+                label,
                 Some(content),
                 active,
                 locked(s),
@@ -480,8 +485,7 @@ pub(super) fn private_chat(s: &State, k: &Kit, bot: &Value, id: &str, disabled: 
             )
             .pl(34.0)
             .min_h(32.)
-            .press_on_return()
-            .help(label),
+            .press_on_return(),
         );
     }
     items.extend(toggle);
@@ -569,17 +573,14 @@ fn link_editor(
     for (index, link) in chosen.iter().take(visible).enumerate() {
         let id = bot.to_owned();
         let remove = link.clone();
-        let (_, fields) = identity(
-            k,
-            &[
-                link["name"].as_str().unwrap_or_default(),
-                link["address"].as_str().unwrap_or_default(),
-            ],
-        );
+        let name = link["name"].as_str().unwrap_or_default();
+        let address = link["address"].as_str().unwrap_or_default();
+        let (_, fields) = identity(k, &[name, address]);
+        let target = if name.is_empty() { address } else { name };
         items.push(line("", k).pl(34.).py(5.).child(fields).child(
             super::super::super::icon_button_off_corner(
                 format!("bot-remove-link-{index}"),
-                tr("移除"),
+                format!("{}, {target}", tr("移除")),
                 &super::super::super::icons::TRASH_2,
                 28.0,
                 crate::theme::radius::XS,
