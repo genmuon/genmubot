@@ -105,18 +105,28 @@ fn render_size(
     let target = Offscreen::with_format(&gpu.device, size.0, size.1, format);
     let mut renderer = Renderer::new(&gpu.device, format);
     renderer.set_srgb_blend(srgb);
+    draw(gpu, liquid, &mut rt, &mut renderer, &target)
+}
+
+fn draw(
+    gpu: &Gpu,
+    liquid: &mut Liquid,
+    rt: &mut Runtime<State>,
+    renderer: &mut Renderer,
+    target: &Offscreen,
+) -> Vec<u8> {
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     liquid.render(&mut Frame {
         device: &gpu.device,
         queue: &gpu.queue,
         encoder: &mut encoder,
         target: &target.view,
-        format,
-        size,
+        format: target.format(),
+        size: (target.width, target.height),
         dt: 0.0,
         update_ms: 0.0,
-        rt: &mut rt,
-        ui: &mut renderer,
+        rt,
+        ui: renderer,
     });
     target.copy(&mut encoder);
     gpu.queue.submit([encoder.finish()]);
@@ -125,6 +135,96 @@ fn render_size(
 
 fn pixel(bytes: &[u8], width: usize, x: usize, y: usize) -> &[u8] {
     &bytes[(y * width + x) * 4..][..4]
+}
+
+#[test]
+fn ripple_reveals_the_workspace_from_the_last_dancing_frame() {
+    let gpu = Gpu::headless();
+    for (material, width, dark) in [
+        ("flow", 860, false),
+        ("solid", 390, true),
+        ("clay", 860, true),
+    ] {
+        let mut s = State {
+            fixture: true,
+            ..State::default()
+        };
+        crate::fixtures::startup_update_downloading(&mut s);
+        s.glass_mode = material.into();
+        if width == 390 {
+            s.selected = None; // Include the narrow window's bottom navigation.
+        }
+        let mut rt = Runtime::new(
+            s,
+            crate::view::view,
+            (width as f32, 520.),
+            Env::new(dark, 1.),
+        );
+        rt.set_srgb_blend(true);
+        rt.track_marks = true;
+        let target = Offscreen::new(&gpu.device, width, 520);
+        let mut ui = Renderer::new(&gpu.device, target.format());
+        ui.set_srgb_blend(true);
+        let mut liquid = Liquid::default();
+        let mut render = |rt: &mut Runtime<State>| draw(&gpu, &mut liquid, rt, &mut ui, &target);
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        let _ = render(&mut rt);
+        rt.update(|s, _| s.update_percent = 100);
+        rt.frame(0.1);
+        let dancing = render(&mut rt);
+        assert!(rt.find("startup-bots").is_some());
+        rt.update(|s, _| {
+            s.startup_update = false;
+            s.update_notice = None;
+            s.onboarding = Default::default();
+        });
+        rt.frame(0.);
+        let first = render(&mut rt);
+        // Allow for rounding when a backdrop is sampled in linear light.
+        assert!(
+            dancing.iter().zip(&first).all(|(a, b)| a.abs_diff(*b) <= 3),
+            "{material}"
+        );
+        let changed = |frame: &[u8], region: &dyn Fn(u32, u32) -> bool| {
+            dancing
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(frame.as_chunks::<4>().0)
+                .enumerate()
+                .filter(|(i, (a, b))| {
+                    region(*i as u32 % width, *i as u32 / width)
+                        && a.iter().zip(*b).any(|(old, new)| old.abs_diff(*new) > 3)
+                })
+                .count()
+        };
+        let centre = |x: u32, y: u32| x.abs_diff(width / 2) < 70 && y.abs_diff(260) < 45;
+        let corners = |x, y| (x < 65 || x >= width - 65) && !(65..455).contains(&y);
+        // A slow first workspace submission must not use up the beginning of the wave.
+        rt.frame(0.35);
+        rt.update(|s, tx| {
+            crate::view::poll_motion(s, tx.clock(), tx);
+        });
+        assert_eq!(rt.state.motion.wave(rt.clock()), Some(0.));
+        for _ in 0..4 {
+            rt.frame(0.1);
+        }
+        let middle = render(&mut rt);
+        assert!(changed(&middle, &centre) > 200, "{material}");
+        assert_eq!(changed(&middle, &corners), 0, "{material}");
+        for _ in 0..12 {
+            rt.frame(0.1);
+            rt.update(|s, tx| {
+                crate::view::poll_motion(s, tx.clock(), tx);
+            });
+        }
+        rt.frame(0.);
+        let end = render(&mut rt);
+        assert!(changed(&end, &corners) > 200, "{material}");
+        assert!(liquid.last_startup.is_none() && liquid.departure.is_none());
+    }
 }
 
 #[test]

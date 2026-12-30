@@ -108,12 +108,26 @@ struct AnchorCache {
     current_commit: u64,
 }
 
+// Only the first direct handoff from the bouncing Bots to the workbench
+// gets a wave. Reconnecting or returning from setup is ordinary navigation.
+#[derive(Default, Clone, Copy)]
+enum Launch {
+    #[default]
+    Waiting,
+    Mounting,
+    Ripple(f64),
+    Done,
+}
+
+const WAVE_SECONDS: f64 = 1.16;
+
 pub struct MotionState {
     /// Keep a completed counter mounted until the last icon has landed.
     pub(crate) landing: HashMap<String, (usize, f64)>,
     pub glow: [Live<f32>; 2],
     settings: PageSlide,
     pub(super) workbench_mount: Cell<Option<u64>>,
+    launch: Cell<Launch>,
     chat_mount: Cell<Option<(u64, u64)>>,
     pins: RefCell<PinArrivals>,
     enabled: Cell<bool>,
@@ -137,6 +151,7 @@ impl Default for MotionState {
             glow: STEPS.map(|_| Live::new(RESTING_GLOW)),
             settings: PageSlide::default(),
             workbench_mount: Cell::default(),
+            launch: Cell::default(),
             chat_mount: Cell::default(),
             pins: RefCell::new(PinArrivals::default()),
             enabled: Cell::new(false),
@@ -221,6 +236,45 @@ impl MotionState {
             .set(enabled && width.is_finite() && width > 0.0);
         self.reduced.set(reduced);
     }
+    pub(super) fn handoff(&self, cx: &rune::Cx<State>) -> Option<El> {
+        if matches!(self.launch.get(), Launch::Waiting) {
+            self.launch.set(
+                if !cx.is_reduced_motion() && cx.layout_size("startup-surface").is_some() {
+                    Launch::Mounting
+                } else {
+                    Launch::Done
+                },
+            );
+        }
+        matches!(self.launch.get(), Launch::Mounting | Launch::Ripple(_)).then(|| {
+            rune::el()
+                .key("startup-ripple")
+                .absolute(0., 0.)
+                .w_full()
+                .h_full()
+                .effect(crate::liquid::RIPPLE)
+                .effect_backdrop(true)
+                .inert()
+                .a11y_hidden()
+                .transition(Transition::none())
+                .on_mount(|_: &mut State, tx| tx.wake_after(Duration::ZERO))
+        })
+    }
+
+    pub(crate) fn wave(&self, now: f64) -> Option<f32> {
+        if self.reduced_motion() {
+            return None;
+        }
+        match self.launch.get() {
+            Launch::Mounting => Some(0.),
+            Launch::Ripple(start) => {
+                let t = (now - start) / WAVE_SECONDS;
+                (t < 1.0).then_some(t.max(0.0) as f32)
+            }
+            _ => None,
+        }
+    }
+
     pub fn reduced_motion(&self) -> bool {
         self.reduced.get()
     }
@@ -523,6 +577,17 @@ pub fn poll(s: &mut State, time: f64, tx: &mut Tx) -> bool {
     if let Some(wait) = s.motion.step(time, visible) {
         tx.wake_after(wait);
     }
+    // The first workspace frame may compile the glass pipeline. Keep it fully
+    // covered and start the clock on the following tick, after that work.
+    if matches!(s.motion.launch.get(), Launch::Mounting) {
+        s.motion.launch.set(Launch::Ripple(tx.clock()));
+        tx.wake_after(Duration::from_secs_f64(WAVE_SECONDS));
+    }
+    let finished =
+        matches!(s.motion.launch.get(), Launch::Ripple(_)) && s.motion.wave(tx.clock()).is_none();
+    if finished {
+        s.motion.launch.set(Launch::Done);
+    }
     let count = s.motion.landing.len();
     let reduced = s.motion.reduced_motion();
     s.motion
@@ -534,7 +599,7 @@ pub fn poll(s: &mut State, time: f64, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    false
+    finished
 }
 
 #[cfg(test)]

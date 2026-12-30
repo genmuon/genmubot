@@ -163,16 +163,22 @@ pub(crate) fn startup(s: &State, k: &Kit, reduced: bool, (width, height): (f32, 
         .transition(rune::Transition::none())
         .w_full()
         .h_full();
-    crate::theme::desktop_canvas(canvas, s, k, [width, height]).child(
-        col()
-            .w_full()
-            .h_full()
-            .items_center()
-            .gap(12.0)
-            .child(el().h(0.0).grow(1.0))
-            .child(super::parts::bot_dots(s, k, reduced))
-            .child(status),
-    )
+    // The outgoing surface includes the dancers and the progress ticks. Take
+    // its one backdrop at the end, not between the wallpaper and the Bots.
+    canvas
+        .fill(k.c.page)
+        .child(crate::theme::aurora(s, k, width, height))
+        .child(
+            col()
+                .w_full()
+                .h_full()
+                .items_center()
+                .gap(12.0)
+                .child(el().h(0.0).grow(1.0))
+                .child(super::parts::bot_dots(s, k, reduced))
+                .child(status),
+        )
+        .children((!reduced).then(crate::liquid::startup_probe))
 }
 
 pub(super) fn notice(s: &State, k: &Kit, width: f32, reduced: bool) -> Option<El> {
@@ -882,6 +888,22 @@ mod tests {
             rt.frame(0.0);
             assert!(rt.find("startup-bots").is_none());
             assert!(rt.find("composer").is_some());
+            let wave = |rt: &Runtime<State>| rt.presented("startup-ripple").is_some();
+            assert_eq!(wave(&rt), !reduced);
+            assert_eq!(rt.state.motion.wave(rt.clock()).is_some(), !reduced);
+            for _ in 0..15 {
+                rt.frame(0.1);
+                rt.update(|s, tx| {
+                    crate::view::poll_motion(s, tx.clock(), tx);
+                });
+            }
+            rt.frame(0.);
+            assert!(!wave(&rt));
+            rt.update(|s, _| s.startup_update = true);
+            rt.frame(0.);
+            rt.update(|s, _| s.startup_update = false);
+            rt.frame(0.);
+            assert!(!wave(&rt));
         }
     }
 

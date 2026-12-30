@@ -34,10 +34,11 @@ fn plan_step(text: &str, status: &str, secs: u64, tools: &[&str]) -> crate::pres
     )
 }
 
-/// GENMUBOT_SCENE_PLAY=call|fan|plan|update: a scene's work moves on by the clock, for a
+/// GENMUBOT_SCENE_PLAY=call|fan|plan|update|launch: a scene's work moves on by the clock, for a
 /// `--strip` or `--video` of the marks in `view::working`. `call` has the first Bot at work
 /// call one tool after another, `fan` has it hand out three subtasks, `plan` walks its plan
-/// step by step with the chat's side panel open, and `update` fills a download.
+/// step by step with the chat's side panel open, `update` fills a download, and `launch`
+/// finishes the startup update and reveals the workspace.
 pub fn play(s: &mut State, time: f64, tx: &mut rune::Tx) -> bool {
     if s.fixture && s.boot["_desktop_bots"] == true {
         return view::island_dock::companions::poll(s, tx);
@@ -47,6 +48,9 @@ pub fn play(s: &mut State, time: f64, tx: &mut rune::Tx) -> bool {
         return false;
     };
     if !s.fixture {
+        return false;
+    }
+    if mode == "launch" && !s.startup_update {
         return false;
     }
     tx.wake_after(std::time::Duration::from_millis(50));
@@ -60,6 +64,14 @@ pub fn play(s: &mut State, time: f64, tx: &mut rune::Tx) -> bool {
     s.boot["_rune_fixture_play_beat"] = beat.into();
     let task = s.thinking.first().map(|(task, ..)| task.clone());
     match (mode.as_str(), task) {
+        ("launch", _) => {
+            s.update_percent = (t * 72.0).min(100.) as u8;
+            if t >= 1.6 {
+                s.startup_update = false;
+                s.update_notice = None;
+                s.onboarding = Default::default();
+            }
+        }
         ("call", Some(_)) => {
             const KINDS: [&str; 4] = ["search", "read", "command", "github"];
             let turn = (t / 2.0) as usize;

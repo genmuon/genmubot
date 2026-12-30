@@ -1198,6 +1198,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             ));
         }
     }
+    // Reveal the whole workspace, including compact navigation, beneath interactive menus.
+    window = window.children(s.motion.handoff(cx));
     if s.panel.is_none()
         && let Some(menu) = timeline::approvals::editor_menu(s, &k)
     {
