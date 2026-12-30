@@ -3294,6 +3294,14 @@ mod tests {
                     w.pointer_leave();
                     w.frame(0.);
                     let face = w.presented("widget-face").unwrap().0;
+                    if mode == Mode::Island && !theme::native_glass(&w.state) {
+                        let base = w
+                            .elements()
+                            .into_iter()
+                            .find(|e| e.key.as_deref() == Some("widget-compact"))
+                            .unwrap();
+                        assert_eq!(base.fill.a, 1.0, "{texture}");
+                    }
                     for keyboard in [false, true, false] {
                         w.update(move |_, tx| tx.focus("widget-face", keyboard));
                         w.frame(0.);

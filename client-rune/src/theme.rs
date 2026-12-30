@@ -484,14 +484,11 @@ pub fn raised_on(k: &Kit, e: El, fill: Color) -> El {
     }
     let ink = cast(k);
     let (depth, light) = if k.dark { (0.52, 0.20) } else { (0.15, 0.9) };
+    // The fill carries both lit edges without blurring each message twice.
     on_face(
-        e,
+        e.border_gradient(0.85, Color::WHITE.alpha(light), k.c.bg_accent.alpha(0.14)),
         fill,
-        [
-            shadow(0.0, 4.0, 12.0, -3.5, ink.alpha(depth), false),
-            shadow(-0.75, -0.75, 0.7, 0.0, k.c.bg_accent.alpha(0.14), true),
-            shadow(0.85, 1.0, 0.6, 0.0, Color::WHITE.alpha(light), true),
-        ],
+        [shadow(0.0, 4.0, 12.0, -3.5, ink.alpha(depth), false)],
     )
 }
 
@@ -2030,10 +2027,12 @@ pub(crate) fn compact_surface(
         .clip_rounded(radius);
     let face = sheet(s, k);
     if !native_glass(s) {
-        let outer = if is_clay(k) && !k.is_increased_contrast() {
+        let outer = outer.fill(face);
+        let outer = if matches!(material, rune::SystemMaterial::Popover) {
+            // Quick chat and its tail share one opaque surface, without a seam.
             outer
-                .fill(face)
-                .box_shadows_slice(&clay_layers(k, 1.3)[..2])
+        } else if is_clay(k) && !k.is_increased_contrast() {
+            outer.box_shadows_slice(&clay_layers(k, 1.3)[..2])
         } else if uses_flow(s) {
             // A gradient splits a border into a second outline over the focus ring.
             flow_sheen(
@@ -2043,7 +2042,7 @@ pub(crate) fn compact_surface(
                 if k.dark { 0.18 } else { 0.26 },
             )
         } else {
-            solid_face(outer, s, k)
+            outer.border(0.5, k.c.border_base)
         };
         return outer.child(content);
     }
@@ -2890,6 +2889,11 @@ mod tests {
                     let layers = pose.shadows();
                     if mode == "solid" {
                         assert!(layers.iter().all(|sh| sh.inset && sh.blur == 0.0), "{key}");
+                    } else if mode == "flow" && key == "message" {
+                        assert!(layers.iter().all(|sh| !sh.inset));
+                        assert!(rt.elements().iter().any(|e| {
+                            e.key.as_deref() == Some(key) && e.border_color.is_some()
+                        }));
                     } else if key == "entry" {
                         assert!(
                             layers
