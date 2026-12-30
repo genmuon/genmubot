@@ -25,6 +25,8 @@ mod tests;
 const PREFIX: u32 = 0x8000_0000;
 const PAGE: u32 = u32::MAX;
 pub(crate) const RIPPLE: u32 = PAGE - 1;
+// A capture only, never a glass surface (no PREFIX).
+const STARTUP: u32 = 0x424F_5400;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Weight {
@@ -88,6 +90,10 @@ pub fn page_probe() -> El {
         // A new element fades in by default, and a faded slot is drawn in its own layer.
         .transition(rune::Transition::none())
         .a11y_hidden()
+}
+
+pub(crate) fn startup_probe() -> El {
+    page_probe().effect(STARTUP).inert()
 }
 
 fn mark_of(i: &Instance) -> u32 {
@@ -378,6 +384,43 @@ fn target_supports_backdrop(tex: &wgpu::Texture) -> bool {
     tex.usage().intersects(readable)
 }
 
+// Both a fading sheet and the startup reveal need pixels from before the
+// renderer overwrites a shared backdrop. Reuse a matching sheet allocation.
+fn copy_for_effect(
+    device: &wgpu::Device,
+    enc: &mut wgpu::CommandEncoder,
+    from: &wgpu::Texture,
+    like: &wgpu::Texture,
+    reuse: Option<wgpu::TextureView>,
+) -> wgpu::TextureView {
+    let kept = reuse
+        .filter(|v| v.texture().size() == like.size() && v.texture().format() == like.format())
+        .unwrap_or_else(|| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("page behind transition"),
+                    size: like.size(),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: like.format(),
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        });
+    enc.copy_texture_to_texture(
+        from.as_image_copy(),
+        kept.texture().as_image_copy(),
+        wgpu::Extent3d {
+            width: from.width().min(like.width()),
+            height: from.height().min(like.height()),
+            depth_or_array_layers: 1,
+        },
+    );
+    kept
+}
+
 #[derive(Default)]
 pub struct Liquid {
     device: Option<DeviceKey>,
@@ -386,6 +429,10 @@ pub struct Liquid {
     /// The last unlayered slot's backdrop: the page as the previous frame left it (around each
     /// glass as that glass saw it, elsewhere as the page probe did; see `BACKDROP_REACH`).
     page: Option<wgpu::TextureView>,
+    // The final startup probe borrows Rune's backdrop until the next draw.
+    // Only a direct handoff needs a private copy while the workbench repaints.
+    last_startup: Option<wgpu::TextureView>,
+    departure: Option<wgpu::TextureView>,
     /// The frame as it stood under its first glass still fading in, in a texture of our own.
     /// `page` is the renderer's one backdrop, which every later slot copies over: by the end
     /// of the frame it shows the fading glass itself, and bending that again the next frame
@@ -414,9 +461,6 @@ impl Compositor<State> for Liquid {
         } else {
             None
         };
-        if wave.is_some() {
-            f.request_redraw();
-        }
         let marked = f.rt.core().paint.has_compositor_markers();
         let mounted = if marked {
             f.rt.instances.iter().filter(|i| is_slot(i)).count()
@@ -436,9 +480,23 @@ impl Compositor<State> for Liquid {
             self.fx = None;
             self.page = None;
             self.under = None;
+            self.last_startup = None;
+            self.departure = None;
             self.backdrop = None;
             self.video = Default::default();
             self.device = Some(key);
+        }
+        let previous = self.last_startup.take();
+        if wave.is_none() {
+            self.departure = None;
+        } else if let Some(last) = previous {
+            // Before prepare: the first sheet will overwrite the pooled texture.
+            let from = last.texture();
+            self.departure = Some(copy_for_effect(f.device, f.encoder, from, from, None));
+        }
+        let wave = wave.filter(|_| self.departure.is_some());
+        if wave.is_some() {
+            f.request_redraw();
         }
         // A remote screen is painted only by its host, even with several widget windows.
         let feed = if f
@@ -471,6 +529,7 @@ impl Compositor<State> for Liquid {
             self.backdrop = None;
             f.ui.prepare(device, queue, &mut f.rt.text.atlas, raw_instances, size);
             let page = &mut self.page;
+            let last_startup = &mut self.last_startup;
             f.ui.draw_with_backdrop(f.encoder, f.target, clear, &mut |phase, s| {
                 if s.mark == crate::video::MARK {
                     if let EffectPhase::Draw(pass) = phase {
@@ -478,8 +537,12 @@ impl Compositor<State> for Liquid {
                     }
                     return;
                 }
-                if s.mark == PAGE && matches!(phase, EffectPhase::Backdrop(_)) && !s.in_layer {
-                    *page = s.backdrop.cloned();
+                if matches!(phase, EffectPhase::Backdrop(_)) && !s.in_layer {
+                    match s.mark {
+                        PAGE => *page = s.backdrop.cloned(),
+                        STARTUP if primary => *last_startup = s.backdrop.cloned(),
+                        _ => {}
+                    }
                 }
             });
             return;
@@ -623,11 +686,11 @@ impl Compositor<State> for Liquid {
                 let r = i.radii.iter().fold(0.0f32, |a, v| a.max(v.abs())) / k;
                 let mark = mark_of(i);
                 if mark == RIPPLE {
-                    let reach = 0.54 * w.hypot(h);
-                    let width = (reach * 0.074).clamp(24., 64.);
+                    let radius = 0.5 * w.hypot(h);
+                    let width = (radius * 0.072).clamp(24., 64.);
                     return Fx::distort(rune_fx::DistortParams::Shockwave {
                         at: [x + w * 0.5, y + h * 0.5],
-                        reach,
+                        reach: radius + width,
                         width,
                         amount: width * 0.078,
                         chroma: 0.22,
@@ -635,6 +698,7 @@ impl Compositor<State> for Liquid {
                         duration: 1.,
                     })
                     .on(Shape::rounded(x, y, w, h, 0.))
+                    .source(0, rune_fx::Rect::new(x, y, w, h))
                     .at(wave.unwrap_or(0.).min(0.99999));
                 }
                 let clear = crate::theme::clear(surface_id(mark));
@@ -676,7 +740,7 @@ impl Compositor<State> for Liquid {
                 scale: 1.0,
                 layers: &layers,
                 backdrop: None,
-                sources: &[],
+                sources: self.departure.as_ref().as_slice(),
             },
             &placements,
         );
@@ -706,35 +770,13 @@ impl Compositor<State> for Liquid {
                     let from = target.texture();
                     if from.usage().contains(wgpu::TextureUsages::COPY_SRC) {
                         // The last stop under the fading glass: what it bends next frame.
-                        let like = like.texture();
-                        let kept = under
-                            .take()
-                            .filter(|v| v.texture().size() == like.size())
-                            .unwrap_or_else(|| {
-                                device
-                                    .create_texture(&wgpu::TextureDescriptor {
-                                        label: Some("page under fading glass"),
-                                        size: like.size(),
-                                        mip_level_count: 1,
-                                        sample_count: 1,
-                                        dimension: wgpu::TextureDimension::D2,
-                                        format: like.format(),
-                                        usage: wgpu::TextureUsages::TEXTURE_BINDING
-                                            | wgpu::TextureUsages::COPY_DST,
-                                        view_formats: &[],
-                                    })
-                                    .create_view(&Default::default())
-                            });
-                        enc.copy_texture_to_texture(
-                            from.as_image_copy(),
-                            kept.texture().as_image_copy(),
-                            wgpu::Extent3d {
-                                width: from.width().min(like.width()),
-                                height: from.height().min(like.height()),
-                                depth_or_array_layers: 1,
-                            },
-                        );
-                        *under = Some(kept);
+                        *under = Some(copy_for_effect(
+                            device,
+                            enc,
+                            from,
+                            like.texture(),
+                            under.take(),
+                        ));
                         *wrote_under = true;
                     }
                 }
@@ -748,6 +790,9 @@ impl Compositor<State> for Liquid {
             let Ok(k) = slots.binary_search_by_key(&s.index, |(at, _)| *at) else {
                 return;
             };
+            if s.mark == RIPPLE && wave.is_none() {
+                return;
+            }
             match phase {
                 EffectPhase::Backdrop(enc) => {
                     // A faded glass (a sheet or menu still springing in) is drawn inside an

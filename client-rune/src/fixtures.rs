@@ -34,10 +34,11 @@ fn plan_step(text: &str, status: &str, secs: u64, tools: &[&str]) -> crate::pres
     )
 }
 
-/// GENMUBOT_SCENE_PLAY=call|fan|plan|update: a scene's work moves on by the clock, for a
+/// GENMUBOT_SCENE_PLAY=call|fan|plan|update|launch: a scene's work moves on by the clock, for a
 /// `--strip` or `--video` of the marks in `view::working`. `call` has the first Bot at work
 /// call one tool after another, `fan` has it hand out three subtasks, `plan` walks its plan
-/// step by step with the chat's side panel open, and `update` fills a download.
+/// step by step with the chat's side panel open, `update` fills a download, and `launch`
+/// finishes the startup update and reveals the workspace.
 pub fn play(s: &mut State, time: f64, tx: &mut rune::Tx) -> bool {
     if s.fixture && s.boot["_desktop_bots"] == true {
         return view::island_dock::companions::poll(s, tx);

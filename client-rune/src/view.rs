@@ -1150,7 +1150,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         [canvas_left, canvas_top],
     ));
     window = window.children(widget::overlays(s, &k));
-    window = window.children(s.motion.handoff(cx));
     let drop_target = chat_drop::phone_target(s, &k);
     let showing_target = drop_target.is_some();
     window = window.children(drop_target);
@@ -1199,6 +1198,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             ));
         }
     }
+    // Reveal the whole workspace, including compact navigation, beneath interactive menus.
+    window = window.children(s.motion.handoff(cx));
     if s.panel.is_none()
         && let Some(menu) = timeline::approvals::editor_menu(s, &k)
     {

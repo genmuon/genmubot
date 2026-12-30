@@ -65,31 +65,41 @@ fn bend_at(t: f32) -> f32 {
     return tan(tilt - bent);
 }
 
-// A short, dispersing train of capillary waves. Displace the live scene by
-// the surface slope, with a thin reflection on the side facing the light.
+fn departure(p: vec2f, scale: f32) -> vec4f {
+    return bd_lin(textureSampleLevel(source, samp, p * scale / g.viewport, 0.0));
+}
+
+// The front separates two scenes. Ahead of it keep the last dancing frame;
+// behind the wake leave the live, undistorted workbench untouched.
 fn water(i: Inst, c: Ctx) -> vec4f {
+    if (c.reduced) { return vec4f(0.0); }
     let t = clamp(c.t, 0.0, 1.0);
     let rel = c.p - i.aux.xy;
     let r = length(rel);
     let normal = rel / max(r, 0.001);
-    let travel = i.p0.x * (1.0 - pow(1.0 - t, 1.48));
-    let d = (r - travel) / (i.p0.y * (0.68 + t * 0.72));
-    if (c.reduced || d < -4.6 || d > 1.25) { return vec4f(0.0); }
+    let travel = mix(-0.36 * i.p0.y, i.p0.x, 1.0 - pow(1.0 - t, 1.32));
+    let d = (r - travel) / (i.p0.y * (0.72 + t * 0.53));
+    if (d < -4.6) { return vec4f(0.0); }
+    if (d > 1.25 || t == 0.0) { return departure(c.p, c.scale); }
 
-    let envelope = smoothstep(0.0, 0.085, t) * (1.0 - smoothstep(0.40, 1.0, t))
+    let envelope = smoothstep(0.0, 0.085, t) * (1.0 - smoothstep(0.56, 1.0, t))
         * smoothstep(0.0, i.p0.y * 0.6, r);
-    let wake = exp(-max(-d, 0.0) * 0.74 - pow(max(d, 0.0), 2.0) * 4.4)
+    let wake = exp(-max(-d, 0.0) * 0.88 - pow(max(d, 0.0), 2.0) * 4.4)
         * smoothstep(-4.6, -3.35, d) * (1.0 - smoothstep(0.78, 1.25, d));
     let phase = 4.15 * d - 0.28 * d * d;
     let slope = wake * sin(phase) * envelope;
     let p = c.p + normal * i.p0.z * slope;
     let fringe = normal * i.p0.w * slope;
-    let scene = bd(p, c.scale);
-    let rgb = vec3f(bd(p + fringe, c.scale).r, scene.g, bd(p - fringe, c.scale).b);
+    let outer = departure(p, c.scale);
+    let inner = bd(p, c.scale);
+    let reveal = 1.0 - smoothstep(-0.52, 0.36, d);
+    let scene = mix(outer, vec4f(bd(p + fringe, c.scale).r, inner.g, bd(p - fringe, c.scale).b, inner.a), reveal);
     let light = 0.5 + 0.5 * dot(normal, vec2f(-0.55, -0.835));
     let caustic = pow(max(cos(phase + 0.5), 0.0), 8.0);
-    let gleam = wake * envelope * (caustic * (0.11 + 0.28 * light) + 0.028);
-    let refracted = rgb * (1.0 - 0.16 * abs(slope) + slope * (light - 0.5) * 0.21);
+    let brightness = dot(scene.rgb, vec3f(0.2126, 0.7152, 0.0722));
+    let sheen = mix(0.24, 1.0, smoothstep(0.02, 0.55, brightness));
+    let gleam = wake * envelope * sheen * (caustic * (0.11 + 0.28 * light) + 0.028);
+    let refracted = scene.rgb * (1.0 - 0.16 * abs(slope) + slope * (light - 0.5) * 0.21);
     return vec4f(mix(refracted, vec3f(0.85, 0.97, 1.0) * scene.a, gleam), scene.a);
 }
 

@@ -119,7 +119,7 @@ enum Launch {
     Done,
 }
 
-const WAVE_SECONDS: f64 = 1.06;
+const WAVE_SECONDS: f64 = 1.16;
 
 pub struct MotionState {
     /// Keep a completed counter mounted until the last icon has landed.
@@ -257,21 +257,22 @@ impl MotionState {
                 .inert()
                 .a11y_hidden()
                 .transition(Transition::none())
-                .on_mount(|s: &mut State, tx| {
-                    if matches!(s.motion.launch.get(), Launch::Mounting) {
-                        s.motion.launch.set(Launch::Ripple(tx.clock()));
-                        tx.wake_after(Duration::from_secs_f64(WAVE_SECONDS));
-                    }
-                })
+                .on_mount(|_: &mut State, tx| tx.wake_after(Duration::ZERO))
         })
     }
 
     pub(crate) fn wave(&self, now: f64) -> Option<f32> {
-        let Launch::Ripple(start) = self.launch.get() else {
+        if self.reduced_motion() {
             return None;
-        };
-        let t = (now - start) / WAVE_SECONDS;
-        (!self.reduced_motion() && t < 1.0).then_some(t.max(0.0) as f32)
+        }
+        match self.launch.get() {
+            Launch::Mounting => Some(0.),
+            Launch::Ripple(start) => {
+                let t = (now - start) / WAVE_SECONDS;
+                (t < 1.0).then_some(t.max(0.0) as f32)
+            }
+            _ => None,
+        }
     }
 
     pub fn reduced_motion(&self) -> bool {
@@ -575,6 +576,12 @@ pub fn poll(s: &mut State, time: f64, tx: &mut Tx) -> bool {
     s.motion.step_glass(time, visible);
     if let Some(wait) = s.motion.step(time, visible) {
         tx.wake_after(wait);
+    }
+    // The first workspace frame may compile the glass pipeline. Keep it fully
+    // covered and start the clock on the following tick, after that work.
+    if matches!(s.motion.launch.get(), Launch::Mounting) {
+        s.motion.launch.set(Launch::Ripple(tx.clock()));
+        tx.wake_after(Duration::from_secs_f64(WAVE_SECONDS));
     }
     let finished =
         matches!(s.motion.launch.get(), Launch::Ripple(_)) && s.motion.wave(tx.clock()).is_none();
