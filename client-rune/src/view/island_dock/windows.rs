@@ -1248,6 +1248,7 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
             s,
             &k,
             size,
+            zoom,
             [0., 0.],
             wk,
         ));

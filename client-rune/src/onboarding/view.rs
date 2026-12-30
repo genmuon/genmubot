@@ -1591,23 +1591,19 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
         });
         let heading = header(s, k, &heading, width - if refresh { 40.0 } else { 0.0 });
         let heading = if refresh {
-            heading.child(
-                crate::view::icon_key::icon_key_in(
-                    "onboarding-refresh",
-                    tr("刷新"),
-                    &crate::view::icons::REFRESH,
-                    28.0,
-                    k,
-                    crate::view::icon_key::Look::default().disabled(busy),
-                    |s: &mut State| {
-                        if !s.onboarding.busy {
-                            s.onboarding.call(Call::Hosts);
-                        }
-                    },
-                    |base| base,
-                )
-                .help(tr("刷新")),
-            )
+            heading.child(crate::view::icon_key::icon_key(
+                "onboarding-refresh",
+                tr("刷新"),
+                &crate::view::icons::REFRESH,
+                28.0,
+                k,
+                crate::view::icon_key::Look::default().disabled(busy),
+                |s: &mut State| {
+                    if !s.onboarding.busy {
+                        s.onboarding.call(Call::Hosts);
+                    }
+                },
+            ))
         } else {
             heading
         };
@@ -2393,23 +2389,19 @@ pub(super) fn team_heading(k: &Kit, heading: &str, busy: bool) -> El {
         .w_full()
         .gap(4.0)
         .center_y()
-        .child(
-            el().key("onboarding-team-back")
-                .role("button")
-                .label(tr("返回"))
-                .focusable(!busy)
-                .size(28.0, 28.0)
-                .radius(crate::theme::radius::SM)
-                .hover(crate::theme::hover_fill(k))
-                .focus_halo(k, crate::theme::radius::SM)
-                .center()
-                .child(icon(&crate::view::panels::icons::CHEVRON_LEFT, 16.0).color(k.c.icon_base))
-                .on_press(|s: &mut State| {
-                    if !s.onboarding.busy {
-                        s.onboarding.leave_team();
-                    }
-                }),
-        )
+        .child(crate::view::icon_key::icon_key(
+            "onboarding-team-back",
+            tr("返回"),
+            &crate::view::panels::icons::CHEVRON_LEFT,
+            28.0,
+            k,
+            crate::view::icon_key::Look::default().disabled(busy),
+            |s| {
+                if !s.onboarding.busy {
+                    s.onboarding.leave_team();
+                }
+            },
+        ))
         .child(sub_heading(k, heading.to_owned()).wrap_anywhere())
 }
 

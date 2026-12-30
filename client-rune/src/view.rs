@@ -868,6 +868,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .w_full()
             .h_full()
             .child(view.pt(caption_height))
+            .children(icon_key::name_layer(
+                s,
+                &k,
+                [width, height],
+                1.0,
+                [0., 0.],
+                None,
+            ))
             .children(lens::glass(s, &k, [0., 0.], 1.));
         #[cfg(windows)]
         let window = if caption_height > 0.0 {
@@ -1353,6 +1361,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         s,
         &k,
         [width, height],
+        zoom,
         [canvas_left, canvas_top],
         None,
     ));

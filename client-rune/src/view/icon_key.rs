@@ -181,6 +181,7 @@ pub(super) fn name_layer(
     s: &State,
     k: &Kit,
     window: [f32; 2],
+    zoom: f32,
     origin: [f32; 2],
     key: Option<&str>,
 ) -> Option<El> {
@@ -195,7 +196,6 @@ pub(super) fn name_layer(
         .wrap_anywhere();
     let wide = rune::text::measure(name, &[], face, None).0.ceil() + 16.0;
     let limit = (window[0] - 16.0).max(16.0);
-    let zoom = crate::theme::zoom(s);
     let at = [(at[0] - origin[0]) / zoom, (at[1] - origin[1]) / zoom];
     let x = (at[0] - wide / 2.0).clamp(8.0, (window[0] - wide - 8.0).max(8.0));
     // A wrapped file name needs the roomier side. Grow away from the finger.
@@ -417,7 +417,7 @@ mod tests {
                 .absolute(0.0, 59.0)
                 .size(400.0, 300.0)
                 .child(keys(s, cx))
-                .children(name_layer(s, &k, [400.0, 300.0], [0.0, 59.0], None));
+                .children(name_layer(s, &k, [400.0, 300.0], 1.0, [0.0, 59.0], None));
             rune::el().w_full().h_full().child(canvas)
         }
         let mut rt = Runtime::new(
@@ -457,7 +457,7 @@ mod tests {
             el().w_full()
                 .h_full()
                 .child(remove.absolute(284.0, 440.0))
-                .children(name_layer(s, &k, [320.0, 480.0], [0.0, 0.0], None))
+                .children(name_layer(s, &k, [320.0, 480.0], 1.0, [0.0, 0.0], None))
         }
         let mut rt = Runtime::new(State::default(), view, (320.0, 480.0), Env::new(false, 1.0));
         rt.frame(0.0);

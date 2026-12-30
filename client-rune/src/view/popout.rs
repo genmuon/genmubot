@@ -1070,7 +1070,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     canvas = canvas.children(retry_layer(s, &k, key));
     canvas = canvas.children(super::lens::glass(s, &k, [0., 0.], zoom));
     canvas = canvas.children(context_menu::text_layer(s, &k, size, zoom, [0., 0.], key));
-    canvas = canvas.children(super::icon_key::name_layer(s, &k, size, [0., 0.], key));
+    canvas = canvas.children(super::icon_key::name_layer(
+        s,
+        &k,
+        size,
+        zoom,
+        [0., 0.],
+        key,
+    ));
     s.popouts.width.set(None);
     resizable(
         el().key("card-window")

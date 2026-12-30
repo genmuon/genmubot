@@ -293,6 +293,17 @@ fn the_server_page_offers_the_teams_an_account_already_has() {
     });
     onboarding.reply(Kind::Hosts, Ok(hosts.clone()));
     let mut rt = team_runtime(onboarding);
+    let (x, y) = rt.find("onboarding-refresh").unwrap();
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    redraw(&mut rt);
+    assert!(
+        rt.state
+            .key_name
+            .as_ref()
+            .is_some_and(|name| name.0 == tr("刷新"))
+    );
+    assert!(rt.state.onboarding.take_request().is_none());
     assert!(rt.find("onboarding-team-create").is_none());
     // A greyed Connect says why in the row, not only in a tooltip.
     assert!(shown(&rt, "未连接服务器") && shown(&rt, "团队服务器不在线"));
@@ -2313,6 +2324,48 @@ fn press(rt: &mut rune::Runtime<State>, key: &str) {
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     redraw(rt);
+}
+
+#[test]
+fn team_back_reports_busy_then_explains_itself_without_leaving() {
+    let state = State {
+        fixture: true,
+        ui_size: 130.,
+        onboarding: Onboarding {
+            session: Some(3),
+            phase: Phase::Team,
+            busy: true,
+            ..Onboarding::default()
+        },
+        ..State::default()
+    };
+    let key = "onboarding-team-back";
+    let mut rt = rune::Runtime::new(
+        state,
+        crate::view::view,
+        (380., 760.),
+        rune::Env::new(false, 1.),
+    );
+    redraw(&mut rt);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some(key) && e.disabled)
+    );
+    press(&mut rt, key);
+    assert!(rt.state.onboarding.on_team_page());
+    rt.update(|s, _| s.onboarding.busy = false);
+    redraw(&mut rt);
+    let (x, y) = rt.find(key).unwrap();
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    redraw(&mut rt);
+    assert!(rt.state.onboarding.on_team_page());
+    assert!(shown(&rt, &tr("返回")));
+    let [left, top, width, height] = rt.presented("key-name").expect("the button name").0;
+    assert!(left <= x && x <= left + width);
+    let gap = if y > 72. { y - top - height } else { top - y };
+    assert!((gap - 28.).abs() < 1.);
 }
 
 #[test]
