@@ -65,8 +65,37 @@ fn bend_at(t: f32) -> f32 {
     return tan(tilt - bent);
 }
 
+// A short, dispersing train of capillary waves. Displace the live scene by
+// the surface slope, with a thin reflection on the side facing the light.
+fn water(i: Inst, c: Ctx) -> vec4f {
+    let t = clamp(c.t, 0.0, 1.0);
+    let rel = c.p - i.aux.xy;
+    let r = length(rel);
+    let normal = rel / max(r, 0.001);
+    let travel = i.p0.x * (1.0 - pow(1.0 - t, 1.48));
+    let d = (r - travel) / (i.p0.y * (0.68 + t * 0.72));
+    if (c.reduced || d < -4.6 || d > 1.25) { return vec4f(0.0); }
+
+    let envelope = smoothstep(0.0, 0.085, t) * (1.0 - smoothstep(0.40, 1.0, t))
+        * smoothstep(0.0, i.p0.y * 0.6, r);
+    let wake = exp(-max(-d, 0.0) * 0.74 - pow(max(d, 0.0), 2.0) * 4.4)
+        * smoothstep(-4.6, -3.35, d) * (1.0 - smoothstep(0.78, 1.25, d));
+    let phase = 4.15 * d - 0.28 * d * d;
+    let slope = wake * sin(phase) * envelope;
+    let p = c.p + normal * i.p0.z * slope;
+    let fringe = normal * i.p0.w * slope;
+    let scene = bd(p, c.scale);
+    let rgb = vec3f(bd(p + fringe, c.scale).r, scene.g, bd(p - fringe, c.scale).b);
+    let light = 0.5 + 0.5 * dot(normal, vec2f(-0.55, -0.835));
+    let caustic = pow(max(cos(phase + 0.5), 0.0), 8.0);
+    let gleam = wake * envelope * (caustic * (0.11 + 0.28 * light) + 0.028);
+    let refracted = rgb * (1.0 - 0.16 * abs(slope) + slope * (light - 0.5) * 0.21);
+    return vec4f(mix(refracted, vec3f(0.85, 0.97, 1.0) * scene.a, gleam), scene.a);
+}
+
 fn shade(i: Inst, px: vec2f) -> vec4f {
     let c = ctx(i, px);
+    if (c.variant == 1) { return water(i, c); }
     let s = c.scale;
 
     let d = lens_sd(c, i, c.q);

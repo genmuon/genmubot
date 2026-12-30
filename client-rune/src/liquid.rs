@@ -1,7 +1,7 @@
 //! Liquid glass: rune-fx's lens at every glass slot. The whole face is one curved, frosted sheet
 //! that bends and blurs what lies behind it, so every glass piece reads as the same material; dark
 //! glass dims it so white text reads, light glass lays a thin milk under dark text.
-//! Solid and Clay use ordinary surfaces and need no optical pipeline.
+//! Solid and Clay use ordinary surfaces outside the short startup wave.
 use crate::model::State;
 use rune::{
     Compositor, El, Frame,
@@ -24,6 +24,7 @@ mod tests;
 // Reserve the high bit for liquid slots and the low two bits for lens weight.
 const PREFIX: u32 = 0x8000_0000;
 const PAGE: u32 = u32::MAX;
+pub(crate) const RIPPLE: u32 = PAGE - 1;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Weight {
@@ -408,6 +409,14 @@ impl Compositor<State> for Liquid {
 
     fn render(&mut self, f: &mut Frame<'_, State>) {
         let primary = matches!(f.rt.window_key(), None | Some("main"));
+        let wave = if primary {
+            f.rt.state.motion.wave(f.rt.clock())
+        } else {
+            None
+        };
+        if wave.is_some() {
+            f.request_redraw();
+        }
         let marked = f.rt.core().paint.has_compositor_markers();
         let mounted = if marked {
             f.rt.instances.iter().filter(|i| is_slot(i)).count()
@@ -477,7 +486,8 @@ impl Compositor<State> for Liquid {
         }
         let kit = crate::theme::with_system(&f.rt.state, f.rt.env().system_dark);
         // An outgoing Flow layer can still be fading out after a texture switch.
-        let can_backdrop = optical && target_supports_backdrop(f.target.texture());
+        let can_backdrop =
+            (optical || wave.is_some()) && target_supports_backdrop(f.target.texture());
         let dark = kit.dark;
         let tint = (f.rt.state.glass_tint / 100.0).clamp(0.0, 1.0);
         // The fill rides right after its slot, so the frame's content still paints over it.
@@ -529,7 +539,9 @@ impl Compositor<State> for Liquid {
             }
             let begin = instances.len();
             instances.extend_from_slice(&raw_instances[from..=i]);
-            let insets = if mark_of(slot) != PAGE && raw_instances.len() == f.rt.marks.len() {
+            let insets = if !matches!(mark_of(slot), PAGE | RIPPLE)
+                && raw_instances.len() == f.rt.marks.len()
+            {
                 let end = raw_instances
                     .get(i + 1)
                     .is_some_and(|next| next.params[1] == rune::render::KIND_LAYER_END)
@@ -545,6 +557,9 @@ impl Compositor<State> for Liquid {
                 continue;
             }
             slots.push((at, *slot));
+            if mark_of(slot) == RIPPLE {
+                continue;
+            }
             let id = surface_id(mark_of(slot));
             if !matches!(id, crate::view::lens::GLASS | crate::view::lens::NAV_GLASS) {
                 let edge = f.rt.state.motion.glass_edge(id);
@@ -607,6 +622,21 @@ impl Compositor<State> for Liquid {
                 let [x, y, w, h] = i.rect.map(|v| v / k);
                 let r = i.radii.iter().fold(0.0f32, |a, v| a.max(v.abs())) / k;
                 let mark = mark_of(i);
+                if mark == RIPPLE {
+                    let reach = 0.54 * w.hypot(h);
+                    let width = (reach * 0.074).clamp(24., 64.);
+                    return Fx::distort(rune_fx::DistortParams::Shockwave {
+                        at: [x + w * 0.5, y + h * 0.5],
+                        reach,
+                        width,
+                        amount: width * 0.078,
+                        chroma: 0.22,
+                        t0: 0.,
+                        duration: 1.,
+                    })
+                    .on(Shape::rounded(x, y, w, h, 0.))
+                    .at(wave.unwrap_or(0.).min(0.99999));
+                }
                 let clear = crate::theme::clear(surface_id(mark));
                 Fx::lens(match surface_id(mark) {
                     crate::view::lens::GLASS => drop(dark, [w, h], false),

@@ -882,6 +882,22 @@ mod tests {
             rt.frame(0.0);
             assert!(rt.find("startup-bots").is_none());
             assert!(rt.find("composer").is_some());
+            let wave = |rt: &Runtime<State>| rt.presented("startup-ripple").is_some();
+            assert_eq!(wave(&rt), !reduced);
+            assert_eq!(rt.state.motion.wave(rt.clock()).is_some(), !reduced);
+            for _ in 0..15 {
+                rt.frame(0.1);
+                rt.update(|s, tx| {
+                    crate::view::poll_motion(s, tx.clock(), tx);
+                });
+            }
+            rt.frame(0.);
+            assert!(!wave(&rt));
+            rt.update(|s, _| s.startup_update = true);
+            rt.frame(0.);
+            rt.update(|s, _| s.startup_update = false);
+            rt.frame(0.);
+            assert!(!wave(&rt));
         }
     }
 

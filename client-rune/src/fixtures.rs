@@ -49,6 +49,9 @@ pub fn play(s: &mut State, time: f64, tx: &mut rune::Tx) -> bool {
     if !s.fixture {
         return false;
     }
+    if mode == "launch" && !s.startup_update {
+        return false;
+    }
     tx.wake_after(std::time::Duration::from_millis(50));
     let from = s.boot["_rune_fixture_play_from"].as_f64().unwrap_or(time);
     s.boot["_rune_fixture_play_from"] = from.into();
@@ -60,6 +63,14 @@ pub fn play(s: &mut State, time: f64, tx: &mut rune::Tx) -> bool {
     s.boot["_rune_fixture_play_beat"] = beat.into();
     let task = s.thinking.first().map(|(task, ..)| task.clone());
     match (mode.as_str(), task) {
+        ("launch", _) => {
+            s.update_percent = (t * 72.0).min(100.) as u8;
+            if t >= 1.6 {
+                s.startup_update = false;
+                s.update_notice = None;
+                s.onboarding = Default::default();
+            }
+        }
         ("call", Some(_)) => {
             const KINDS: [&str; 4] = ["search", "read", "command", "github"];
             let turn = (t / 2.0) as usize;
