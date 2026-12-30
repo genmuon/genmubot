@@ -18,6 +18,8 @@ only fits in one language, a hidden action or lost input takes priority over vis
 | Size | Check the actual pane at 1180 × 800 and 480 × 800 windows, plus the smallest supported phone layout for shared screens. At a breakpoint check both sides. Only the intended scroll area moves. |
 | Content | Try empty, loaded, long translated text, busy and failed states. No second error for one failure. Retry keeps the draft. |
 | Interaction | Reach the action by pointer and keyboard. Focus stays visible inside clips. Hover and focus leave neighbours in place. The selected state survives pointer exit. A disabled control cannot run. |
+| Task | Walk from the entry point through the decision to the result. Before sending, check the account, recipient and content together. With two pending requests, identify which one the focused key will decide. |
+| Continuity | Switch between sibling pages at the same pane width. Compare the title, first column, Back, Close and action positions. Keep shared controls anchored as content changes. Different tasks can use different widths. |
 | Appearance | Check Flow, Solid and Clay in light and dark, including the open menu. Check reduced motion during a change of page. |
 
 Capture and read native scenes. Check the relevant languages in the serial localization tests
@@ -26,11 +28,15 @@ regression test for the failing case and a passing control in [properties](prope
 
 ## Writing and layout
 
-- Cut every word a person can act without. No explanation under a title or a label: a useful
-  but secondary one goes in a tooltip (`.help(..)`), and only a consequence that cannot be undone
-  stays on the page. State a fact once per page.
+- Cut repeated explanations. Keep the target, permission scope and duration, cost and currency,
+  irreversible effects and conditions for enabling an action visible with the decision, including
+  on touch screens. Reserve tooltips (`.help(..)`) for optional help.
 - Use the terms in [product terms](product-terms.md), one per thing, and no code names.
   A button names its action (Create Bot), never Submit, OK or Confirm.
+- Keep an approval's target and key figures beside its decision. Use the operation the preview
+  can verify, such as Mark as read or Send email. Include the target or count in the accessible
+  name when known. Keep an explicit permission duration. Use a neutral approval label when the
+  operation is unknown. A request's own words never choose the button's action.
 - Give separate pieces of metadata their own layout instead of joining them with `·`, `|` or
   `/`. Set them at the two ends of a row, or 8pt apart with the lesser one muted. Screen-reader
   text uses a comma. Preserve punctuation in content, filenames, paths, dates and ratios.
@@ -61,6 +67,10 @@ regression test for the failing case and a passing control in [properties](prope
   labels, because a filled field no longer shows its hint.
 - A file's name is cut in the middle (`truncate_middle`), so its kind still shows; other names
   are cut at the end. An amount or a date is never cut.
+- Use one localized format for like values in a list. Use a date for a calendar day, relative
+  time for recency and a full timestamp for an event someone must verify. Show the time zone
+  when it changes the meaning, especially for schedules. Keep a date-only value on its day.
+  Keep each amount with its unit or currency and use consistent precision within a column.
 - A mark that lies over a picture, such as the pencil on a face, stands on an opaque ground.
 - The window toolbar and the side panel share one set of keys: each tab of the panel is a key of the
   toolbar, raised while its tab shows and closing the panel when pressed again. The panel has a title
@@ -74,27 +84,43 @@ regression test for the failing case and a passing control in [properties](prope
 - A form's primary key stays lit while something is still to fill in. Pressing it goes to the
   first missed field and marks it (`view::field::ask_for`). It is disabled only when pressing it
   could not help: no permission, offline, a wrong value already marked.
-- One dominant element and one filled primary key per view. Leave out counts, times, totals and
-  share bars nobody can act on. A badge marks an exception, never the normal state.
+- Lead with the answer while reading, the target and effect while deciding, and the way to
+  recover after a failure. Use one primary action per task. Independently actionable requests
+  keep their own decisions inside each card. Keep keyboard focus visible on one control as new
+  requests arrive. Leave out counts and badges that do not help a decision.
+- A visible change, such as a switch moving, is its own confirmation. Confirm results that
+  happen elsewhere, such as a copy, export or remote write, and give the destination when useful.
+  On failure, keep the input and give the reason and next step in place. If a write times out
+  with an unknown outcome, say so and offer to check the result before sending it again.
 - Put facts, figures, empty states and errors in their section's card. A page title, navigation,
   a list to pick from, dates, message times and the live thinking indicator may stand on the
   background. Keep execution steps, tool calls and elapsed time in the conversation panel.
   Keep the answer and any decision the reader must make in the conversation.
 - Borders are few and never nested. No coloured left edge, no decorative icon, and no
   `icons::SPARKLES` for AI, skills or memory.
+- Use the shared icons for system controls. Emoji in messages, reactions and avatars belong to
+  their authors. Show the service and account for first connections, grants and account choices.
+  Reserve numbering for ordered steps and items people can refer to by number.
 - A row opening a detail has one press target across its width, a chevron and an accessible
   name. Use `list_row::pressable` or `list_row::boxed` inside a clipped list. A separate action
   such as Copy keeps its own hit area and must never trigger the row. A row toggling a setting
-  exposes its value and toggles once. Static rows have no chevron or hover.
+  exposes its value and toggles once. Static rows have no chevron or hover fill.
+  Repeat a label in a hover hint only when the label is clipped.
 - Nothing shifts on load, hover or selection, except a strip of glyphs that opens out the pointed
   one's name inside itself (`tabs::named`). The first load shows one still skeleton in the
   shape of the final layout, then the content. Data already held stays on screen instead.
 - A dialog never opens another. Ask inside the same one, open the choice in place, or go to a
   next page with a way back.
-- Pages, tabs and filters are kept on the device, so reopening returns to the same place.
+- Keep pages, tabs and filters on the device. Check both reopening a pane and restarting the app.
+  Restore a routine filter only for the same account and workbench. A reconnect keeps the
+  current choice. An unknown filter opens All. If nothing matches, keep a way back to All.
 - Long lists show the first few and "Show more", except those made for browsing (messages, mail,
   files).
-- Charts use straight segments and square marks, and draw isolated points.
+- Charts use straight segments and square marks, and draw isolated points. Preserve an unreadable
+  sample's place as a gap. Use a dash in text and copies, and announce an unknown value in chart
+  hints and accessible labels. Show one hint per point. Only a measured zero may read as zero.
+  Show a fraction only when both the amount and its scale are known. Apply the same rule to
+  saved cards and history.
 - At 1180 × 800 keep the title, navigation and primary action reachable. Scroll long records and
   lists inside the pane. Reserve horizontal scrolling for content such as wide tables and code.
 - When a control goes, its state, API, translations and tests go with it.
@@ -193,8 +219,8 @@ desktop behind it: the window is opaque.
 Primary keys use `theme::primary_fill`, a step deeper than the accent in light and lighter in
 dark.
 
-The one key component has two sizes. The standard key (32, or 40) is for a row of decisions (an
-approval card's Reject, Edit, Approve; a form's or a dialog's Cancel and Save), a key beside a
+The one key component has two sizes. The standard key (32, or 40) is for a row of decisions (a
+mail approval's Reject, Edit and Send email, or a form's Cancel and Save), a key beside a
 field, and a list row's Install. The compact key (`Button::compact`, which is
 `ControlSize::Mini`; `view::compact_off`, `panels::line_action`) shares a line with words or
 capsules: the keys inside a reply bubble, the key on a strip that says what went wrong, the key at
@@ -221,6 +247,8 @@ that does not: text is 12, 13, 14, 15, 20 or 32; icons 14, 16, 20 or 24 (13, 15,
 key); controls 24, 28, 32 or 36 high. A size off its scale for a reason is a named constant
 with the reason beside it (an emoji's glyph, the composer's 34pt keys). The first-run pages set
 their own type. A text key is 32 high and a large one 40, an icon key 28, a widget rail row 32.
+Start an ordinary card with at most three type roles for the title, body and secondary text.
+Use a larger figure when the figure itself is the point of the card.
 Running text sets itself (`app_spec::workbench`, `view/markdown.rs`): a sixth of an em stands
 between Chinese or Japanese and Latin letters or digits, a number stays on one line with its unit,
 and a finished paragraph doesn't end on a lone word. Never type a space to get the first.
@@ -307,16 +335,20 @@ The selected tab shows its name until another is hovered. Below 520pt of **pane*
 only glyphs with accessible names and hints. Below 500pt move the strip under the title, still
 right aligned. Keep Close in place. Tools go below the tabs, or beside the title on a page
 without tabs if they fit. List filters stay with their list. A filter in a search field shares
-its well and has a separate hit area. Keep the filter's name available when compact.
+its well and has a separate hit area. A routine filter strip has its own row. Keep its selected
+name and count visible when the row can fit those and a hovered label (`tabs::named_width`).
+Preserve accessible names and hints when only the icons fit.
 
 In a Bot's reply a card's title is the key that keeps it (`title_chip`, `view/widget/answers.rs`).
 Its data stands on cards of its own (`board`, `view/widget/nodes.rs`): a few short figures large
 and side by side, or a table. Every table names all its columns. The names come from the Bot
 (`heads`), and without them they are general but always true (Name, Amount, Value, Content,
-Description). A table with one line, and the large figures, need no head. Every cell and every
-name starts at the left of its column, figures too, in cards, Markdown tables and the usage page
-alike; the last column takes the room that is left. A rule between columns runs unbroken from
-the names to the last line, and one kind of content is one table, in one size of type:
+Description). A table with one line, and the large figures, need no head. Keep names, states and
+mixed content left aligned, including ordinary card and Markdown columns. In a column of
+comparable quantities with the same unit, such as run counts or tokens in Usage, align the
+heading and tabular figures to the right. Compare the last digit at both widths. The last column
+takes the remaining room. A rule between columns runs unbroken from the names to the last line,
+and one kind of content is one table, in one size of type:
 
 - Figures (`Columns`): name, figure, and the note from the figure's brackets. Without room for
   the note's column it follows the figure, and the head names both.
@@ -353,9 +385,10 @@ still under reduced motion:
   together. When space is tight, omit the link and use a 28 × 24 pt slot for both animations.
   Keep the last message and status in place as tools or the reported model change. The live
   globe opens the browser inside the existing slot. A shortened model name has a hover hint.
-- Several subtasks at once draw `fan` under the line: a source, a curve to each track, a bar that
-  creeps while its subtask runs and fills only when it is done, a curve home, and a count that
-  becomes a tick when all are in. A failed track is in the danger colour and leaves no tick.
+- Several subtasks draw `fan` under the line. A running track shows activity, or a still clock
+  under reduced motion. Elapsed time never determines a fraction. A successful track connects
+  to the completed count. A failure shows an alert and stays out of that count. Show completed
+  over total, including hidden tracks, and the final tick only when all have succeeded.
 - A plan's steps are `trail` beside the checklist's name: a tick for each step done, a pill with
   a turning arc and its place (2/4) for the one at work, a grey dot for each ahead, joined by
   lines that fill as the plan moves on. A step done draws its pill in to a tick as the next opens.

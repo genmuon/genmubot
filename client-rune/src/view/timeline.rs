@@ -3667,7 +3667,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
         body.extend(parts.body);
         if pending {
             body.extend(approvals::rule_preview(s, action, k));
-            footer = approvals::foot(s, action, &id, &payload_hash, true, k);
+            footer = approvals::foot(s, action, &id, &payload_hash, true, parts.confirm, k);
         }
     } else if pending {
         body.push(
@@ -3761,7 +3761,7 @@ pub(super) fn waiting_card(s: &State, action: &Value, from: Option<&str>, k: &Ki
     body.extend(approvals::why(action, k));
     body.extend(parts.body);
     body.extend(approvals::rule_preview(s, action, k));
-    let footer = approvals::foot(s, action, id, hash, false, k);
+    let footer = approvals::foot(s, action, id, hash, false, parts.confirm, k);
     super::action_card::ActionCard {
         key: format!("waiting-{id}"),
         app: parts.app,

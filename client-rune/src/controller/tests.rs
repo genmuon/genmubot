@@ -1560,6 +1560,45 @@ fn what_was_not_sent_is_kept_after_a_pause_and_let_go_once_it_is() {
 }
 
 #[test]
+fn the_routine_filter_survives_reopen_and_reconnect_only_in_its_workbench() {
+    use crate::view::panels::{
+        self,
+        routines::{self, Filter},
+    };
+    let (mut state, _commands, events) = connected();
+    let disk = json!({"routineFilter":"paused"});
+    send_reconnect(&events, 1, "a", "first", disk.clone());
+    poll_once(&mut state);
+    assert_eq!(state.routines.filter, Filter::Paused);
+    routines::open(&mut state);
+    let before = preferences_fingerprint(&state);
+    state.routines.filter = Filter::Failing;
+    assert_ne!(before, preferences_fingerprint(&state));
+    panels::close(&mut state);
+    routines::open(&mut state);
+    assert_eq!(state.routines.filter, Filter::Failing);
+    let mut restarted = State::default();
+    apply_ev(&mut restarted, restored_preferences(0, saved(&state)));
+    assert_eq!(restarted.routines.filter, Filter::Failing);
+    send_reconnect(&events, 2, "a", "first", disk);
+    poll_once(&mut state);
+    assert_eq!(state.routines.filter, Filter::Failing);
+    send_reconnect(&events, 3, "a", "second", json!({}));
+    poll_once(&mut state);
+    assert_eq!(state.routines.filter, Filter::All);
+    state.routines.filter = Filter::Enabled;
+    send_reconnect(
+        &events,
+        4,
+        "b",
+        "second",
+        json!({"routineFilter":"removed"}),
+    );
+    poll_once(&mut state);
+    assert_eq!(state.routines.filter, Filter::All);
+}
+
+#[test]
 fn what_this_device_kept_is_taken_up_when_the_app_starts_and_not_after_a_reconnect() {
     let (mut state, _commands, events) = connected();
     let path = "mine/a.md";

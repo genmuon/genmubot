@@ -1477,14 +1477,19 @@ fn meters(cx: &Cx, nodes: &[&Value]) -> El {
         .map(|n| text_width_ceil(str_of(n, "label").unwrap_or_default(), font(k, 13.0, 500.0)));
     let name = name.fold(0.0, f32::max).min(room * 0.5);
     col().w_full().gap(6.0).children(items.iter().map(|n| {
-        let (label, said) = (str_of(n, "label"), share_figure(n));
+        let label = str_of(n, "label");
+        let share = share_figure(n);
+        let said = share
+            .as_ref()
+            .map_or_else(|| tr("未知"), |(_, v)| v.clone());
         let tone = series_color(k, props(n)["tone"].as_str());
-        let filled = el()
-            .absolute(0.0, 0.0)
-            .w_frac(share_percent(props(n)).0)
-            .h_full()
-            .fill(tone.alpha(if k.dark { 0.3 } else { 0.22 }))
-            .a11y_hidden();
+        let filled = share.as_ref().map(|(frac, _)| {
+            el().absolute(0.0, 0.0)
+                .w_frac(*frac)
+                .h_full()
+                .fill(tone.alpha(if k.dark { 0.3 } else { 0.22 }))
+                .a11y_hidden()
+        });
         let words = label.map(|l| {
             wtxt(k, 13.0, 500.0, k.c.text_base, l.to_owned())
                 .wrap_anywhere()
@@ -1493,12 +1498,16 @@ fn meters(cx: &Cx, nodes: &[&Value]) -> El {
         let line = row().w_full().gap(16.0).px(SIDE).py(10.0).items_start();
         cx.block()
             .clip_rounded(R::MD)
-            .child(filled)
+            .children(filled)
             .child(
                 line.children(words)
                     .child(flex(amount(k, said.clone(), "", 13.0))),
             )
-            .role("progressbar")
+            .role(if share.is_some() {
+                "progressbar"
+            } else {
+                "group"
+            })
             .label(progress_a11y_label(cx, label, &said))
     }))
 }
@@ -4013,29 +4022,9 @@ fn bind_chart_hover(e: El, hk: String, idx: usize) -> El {
     })
 }
 
-/// The plot, any anchored hover tooltip, and its labels under it.
-fn chart_frame(
-    cx: &Cx,
-    node: &Value,
-    key: &str,
-    mut plot: El,
-    active_tip: Option<(String, String)>,
-    bar_count: Option<usize>,
-) -> El {
-    if let Some((anchor, words)) = active_tip {
-        let tip = super::super::parts::tooltip(
-            cx.k,
-            stxt(tnum_font(cx.k, 12.0, 500.0), cx.k.c.text_base, words)
-                .max_w(cx.room.max(120.0))
-                .wrap_anywhere(),
-        )
-        .key(format!("{key}-tooltip"))
-        .role("tooltip")
-        .a11y_hidden()
-        .anchored_fit(anchor, rune::Side::Top, rune::Align::Center, 4.0);
-        plot = plot.child(tip);
-    }
-    vcol(4.0).child(plot).children(labels(cx, node, bar_count))
+/// Keep one native hint per slot, including the gaps between observations.
+fn chart_point(e: El, tip: String) -> El {
+    e.help(tip).help_above().help_delay(0.0)
 }
 
 fn labels(cx: &Cx, node: &Value, bars: Option<usize>) -> Option<El> {
@@ -4145,18 +4134,16 @@ fn chart_label(cx: &Cx, node: &Value, values: &[Option<f64>], count: usize) -> S
         &[]
     };
     let unit = str_of(node, "unit");
-    values
-        .iter()
-        .enumerate()
-        .filter_map(|(i, v)| {
-            let v = format_grouped_number((*v)?, None).replace(',', "");
-            let v = format_with_unit(v, unit);
-            Some(
-                labels
-                    .get(i)
-                    .and_then(Value::as_nonempty_str)
-                    .map_or(v.clone(), |n| format!("{n}: {v}")),
-            )
+    (0..count)
+        .map(|i| {
+            let v = values.get(i).copied().flatten().map_or_else(
+                || tr("未知"),
+                |v| format_with_unit(format_grouped_number(v, None).replace(',', ""), unit),
+            );
+            labels
+                .get(i)
+                .and_then(Value::as_nonempty_str)
+                .map_or_else(|| v.clone(), |n| format!("{n}: {v}"))
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -4164,7 +4151,12 @@ fn chart_label(cx: &Cx, node: &Value, values: &[Option<f64>], count: usize) -> S
 
 fn sample(cx: &Cx, node: &Value, key: &str, values: &[(usize, f64)]) -> El {
     if values.is_empty() {
-        return wmuted(cx.k, 13.0, tr("暂无记录"));
+        let absent = props(node).list("values").is_empty();
+        return named_chart(
+            cx,
+            node,
+            wmuted(cx.k, 13.0, tr(if absent { "暂无记录" } else { "未知" })),
+        );
     }
     let labels = props(node).list("labels");
     let name = labels
@@ -4212,7 +4204,8 @@ fn bars(cx: &Cx, node: &Value, key: &str) -> El {
         .enumerate()
         .filter_map(|(i, v)| v.map(|n| (i, n)))
         .collect();
-    if present.len() <= 1 {
+    // Keep the time axis when a single measurement sits between missing days.
+    if present.is_empty() || present.len() == 1 && (!cx.is_reply() || values.len() == 1) {
         return sample(cx, node, key, &present);
     }
     let (top, low) = (
@@ -4263,11 +4256,18 @@ fn bars(cx: &Cx, node: &Value, key: &str) -> El {
         })
         .role("img")
         .label(chart_label(cx, node, &values, count));
-    let mut active_tip = None;
     band = band.children(values.iter().enumerate().map(|(i, opt_v)| {
-        let bar_key = format!("{key}-bar-{i}");
+        let val_str = opt_v.map_or_else(
+            || tr("未知"),
+            |v| format_with_unit(format_grouped_number(v, None), unit),
+        );
+        let tip = chart_point_help(node, &val_str, i, count);
+        let slot = chart_point(
+            flex(el().key(format!("{key}-bar-{i}")).center_y()).h(bh),
+            tip,
+        );
         let Some(v) = opt_v else {
-            return flex(el().key(bar_key)).h(bh);
+            return bind_chart_hover(slot, hk.clone(), i);
         };
         let (h, y) = scale.bar_box(*v as f32, bh, flat);
         let fill = match hovered {
@@ -4278,29 +4278,22 @@ fn bars(cx: &Cx, node: &Value, key: &str) -> El {
         // Beside an axis nothing is drawn for nothing.
         let h = if slim.is_some() && *v == 0.0 { 0.0 } else { h };
         let bar = el().h(h).fill(fill);
-        let val_str = format_with_unit(format_grouped_number(*v, None), unit);
-        let tip = chart_point_help(node, &val_str, i, count);
-        if hovered == Some(i) {
-            active_tip = Some((bar_key.clone(), tip.clone()));
-        }
         bind_chart_hover(
-            flex(el().key(bar_key).help(tip).center_y())
-                .h(bh)
-                .children(show_zeros.then(|| {
-                    ntxt(k, 12.0, 400.0, k.c.text_muted, "0")
-                        .w_full()
-                        .align(rune::Align::Center)
-                        .self_center()
-                        .a11y_hidden()
-                }))
-                .child(match slim {
-                    Some(w) => row()
-                        .absolute(0.0, y)
-                        .w_full()
-                        .justify_center()
-                        .child(bar.w(w)),
-                    None => bar.absolute(0.0, y).w_full(),
-                }),
+            slot.children(show_zeros.then(|| {
+                ntxt(k, 12.0, 400.0, k.c.text_muted, "0")
+                    .w_full()
+                    .align(rune::Align::Center)
+                    .self_center()
+                    .a11y_hidden()
+            }))
+            .child(match slim {
+                Some(w) => row()
+                    .absolute(0.0, y)
+                    .w_full()
+                    .justify_center()
+                    .child(bar.w(w)),
+                None => bar.absolute(0.0, y).w_full(),
+            }),
             hk.clone(),
             i,
         )
@@ -4310,7 +4303,9 @@ fn bars(cx: &Cx, node: &Value, key: &str) -> El {
         .h(bh)
         .children(axis.iter().flat_map(|axis| axis.rules(k, bh, y)))
         .child(band);
-    let plot = chart_frame(cx, node, key, plot, active_tip, Some(count));
+    let plot = vcol(4.0)
+        .child(plot)
+        .children(labels(cx, node, Some(count)));
     let shown = match &axis {
         Some(axis) => axis.beside(k, bh, y, plot),
         None => plot,
@@ -4333,15 +4328,14 @@ fn line(cx: &Cx, node: &Value, key: &str) -> El {
         .map(|s| s.iter().filter(|v| v.is_some()).count())
         .max()
         .unwrap_or(0);
-    if max_present <= 1 {
+    let max_len = series.iter().map(Vec::len).max().unwrap_or(0);
+    if max_present == 0 || max_present == 1 && (!cx.is_reply() || max_len == 1) {
         let present: Vec<(usize, f64)> = series
             .iter()
             .flat_map(|s| s.iter().enumerate().filter_map(|(i, v)| v.map(|n| (i, n))))
             .collect();
         return sample(cx, node, key, &present);
     }
-    let max_len = series.iter().map(Vec::len).max().unwrap_or(0);
-    let hk = edit_key(cx, key);
     let (top, low) = (
         series
             .iter()
@@ -4441,8 +4435,6 @@ fn line(cx: &Cx, node: &Value, key: &str) -> El {
         .child(canvas(shape).w_full().h(bh).role("img").label(said))
         .children(marks);
     let unit = str_of(node, "unit");
-    let hovered = chart_hovered(cx, &hk, max_len);
-    let mut active_tip = None;
     if max_len > 0 {
         let slots = max_len.min(64);
         plot = plot.child(
@@ -4459,32 +4451,24 @@ fn line(cx: &Cx, node: &Value, key: &str) -> El {
                     let edge = cx.is_reply() && (slot == 0 || slot + 1 == slots);
                     let vals: Vec<_> = series
                         .iter()
-                        .filter_map(|s| {
-                            s.get(idx)
-                                .copied()
-                                .flatten()
-                                .map(|v| format_with_unit(format_grouped_number(v, None), unit))
+                        .map(|s| {
+                            s.get(idx).copied().flatten().map_or_else(
+                                || tr("未知"),
+                                |v| format_with_unit(format_grouped_number(v, None), unit),
+                            )
                         })
                         .collect();
-                    let pt_key = format!("{key}-pt-{slot}");
-                    let mut hit = el()
-                        .key(pt_key.clone())
+                    let hit = el()
+                        .key(format!("{key}-pt-{slot}"))
                         .grow(if edge { 0.5 } else { 1.0 })
                         .w(0.0)
                         .min_w(0.0)
                         .h(bh);
-                    if !vals.is_empty() {
-                        let tip = chart_point_help(node, &vals.join(", "), idx, max_len);
-                        if hovered == Some(idx) {
-                            active_tip = Some((pt_key, tip.clone()));
-                        }
-                        hit = hit.help(tip);
-                    }
-                    bind_chart_hover(hit, hk.clone(), idx)
+                    chart_point(hit, chart_point_help(node, &vals.join(", "), idx, max_len))
                 })),
         );
     }
-    let plot = chart_frame(cx, node, key, plot, active_tip, None);
+    let plot = vcol(4.0).child(plot).children(labels(cx, node, None));
     let shown = match &axis {
         Some(axis) => axis.beside(k, bh, y, plot),
         None => plot,
@@ -4502,11 +4486,14 @@ pub(crate) fn arc(cx: f32, cy: f32, r: f32, from: f32, to: f32) -> Vec<[f32; 2]>
         .collect()
 }
 
-fn share_percent(p: &Value) -> (f32, String) {
-    let frac = (f32_prop(p, "value", 0.0)
-        / p["max"].as_f64().filter(|m| *m > 0.0).unwrap_or(100.0) as f32)
+/// A missing measurement takes precedence over even a supplied center caption.
+fn share_figure(node: &Value) -> Option<(f32, String)> {
+    let p = props(node);
+    let frac = (p["value"].as_f64()? / p["max"].as_f64().filter(|m| *m > 0.0).unwrap_or(100.0))
         .clamp(0.0, 1.0);
-    (frac, format!("{}%", (frac * 100.0).round()))
+    let fig = str_of(node, "center")
+        .map_or_else(|| format!("{}%", (frac * 100.0).round()), str::to_owned);
+    Some((frac as f32, fig))
 }
 
 fn progress_a11y_label(cx: &Cx, caption: Option<&str>, value: &str) -> String {
@@ -4524,7 +4511,14 @@ fn ring(cx: &Cx, node: &Value) -> El {
         return meters(cx, &[node]);
     }
     let (k, p) = (cx.k, props(node));
-    let (share, pct) = share_percent(p);
+    let Some((share, center)) = share_figure(node) else {
+        return readout(
+            cx,
+            str_of(node, "label").unwrap_or_default(),
+            tr("未知"),
+            0.0,
+        );
+    };
     let size = f32_clamped(p, "size", 56.0, 44.0, 128.0);
     let (stroke, half) = ((size * 6.0 / 56.0).clamp(4.5, 10.0), size / 2.0);
     let track = el()
@@ -4546,7 +4540,6 @@ fn ring(cx: &Cx, node: &Value) -> El {
             series_color(k, p["tone"].as_str()),
         );
     }
-    let center = str_of(node, "center").unwrap_or(&pct).to_owned();
     let face = tnum_font(k, if size >= 84.0 { 15.0 } else { 12.0 }, 600.0);
     let circle = row()
         .size(size, size)
@@ -4569,21 +4562,15 @@ fn ring(cx: &Cx, node: &Value) -> El {
         .label(progress_a11y_label(cx, caption, &center))
 }
 
-/// How far along something is, in the words that were sent with it or as a percentage.
-fn share_figure(node: &Value) -> String {
-    str_of(node, "center").map_or_else(|| share_percent(props(node)).1, str::to_owned)
-}
-
-fn share_bar(k: &Kit, node: &Value) -> El {
-    let p = props(node);
+fn share_bar(k: &Kit, node: &Value, share: f32) -> El {
     T::groove(k, row())
         .w_full()
         .h(6.0)
         .radius(R::PILL)
         .clip_rounded(R::PILL)
         .child(
-            T::groove_fill(el(), series_color(k, p["tone"].as_str()))
-                .w_frac(share_percent(p).0)
+            T::groove_fill(el(), series_color(k, props(node)["tone"].as_str()))
+                .w_frac(share)
                 .h(6.0)
                 .radius(R::PILL),
         )
@@ -4593,10 +4580,13 @@ fn progress(cx: &Cx, node: &Value) -> El {
     if cx.is_reply() {
         return meters(cx, &[node]);
     }
-    let (fig, caption) = (share_figure(node), str_of(node, "label"));
+    let caption = str_of(node, "label");
+    let Some((share, fig)) = share_figure(node) else {
+        return readout(cx, caption.unwrap_or_default(), tr("未知"), 0.0);
+    };
     vcol(6.0)
         .children(caption.map(|l| readout(cx, l, fig.clone(), 0.0)))
-        .child(share_bar(cx.k, node))
+        .child(share_bar(cx.k, node, share))
         .role("progressbar")
         .label(progress_a11y_label(cx, caption, &fig))
 }
@@ -5606,6 +5596,7 @@ mod tests {
         rt.frame(0.0);
         let helps: Vec<String> = rt.elements().into_iter().filter_map(|e| e.help).collect();
         assert!(helps.contains(&"Tue: 25".to_owned()), "{helps:?}");
+        one_tip(&mut rt, "widget-bars-r-bar-1", "Tue: 25");
 
         fn line_view(s: &State, _: &mut rune::Cx<State>) -> El {
             let node = json!({
@@ -5622,6 +5613,21 @@ mod tests {
         rt.frame(0.0);
         let helps: Vec<String> = rt.elements().into_iter().filter_map(|e| e.help).collect();
         assert!(helps.contains(&"B: 4.25".to_owned()), "{helps:?}");
+        one_tip(&mut rt, "widget-line-r-pt-1", "B: 4.25");
+
+        fn one_tip(rt: &mut rune::Runtime<State>, key: &str, value: &str) {
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_move(x, y);
+            rt.frame(0.01);
+            rt.frame(0.9);
+            let native = rt.help_tooltip().is_some_and(|(text, _)| text == value);
+            let inline = rt
+                .elements()
+                .iter()
+                .filter(|e| e.text.as_deref() == Some(value))
+                .count();
+            assert_eq!(usize::from(native) + inline, 1, "{key}");
+        }
     }
 
     #[test]
@@ -5917,6 +5923,62 @@ mod tests {
             let chart = json!([{"t":kind,"p":{"label":"Weekly orders","values":[1, 2, 3]}}]);
             at(&shown(chart, 560.), "Weekly orders");
         }
+    }
+
+    #[test]
+    fn missing_card_values_leave_gaps_and_never_announce_zero() {
+        let mut rt = rune::Runtime::new(
+            State::default(),
+            |s, _| {
+                let k = crate::theme::kit(false);
+                let card = json!({"t":"card","p":{},"c":[
+                    {"t":"ring","p":{"label":"A","value":null,"center":"0%"}},
+                    {"t":"progress","p":{"label":"B","value":0}},
+                    {"t":"line","p":{"labels":["X","Y","Z"],"values":[12,null,37]}},
+                {"t":"line","p":{"labels":["A","B","C"],"values":[null,0,null]}},
+                {"t":"bars","p":{"labels":["A","B","C"],"values":[null,0,null]}},
+                {"t":"line","p":{"labels":["D","E"],"values":[[12],[0,3]]}},
+                    {"t":"bars","p":{"labels":["X","Y","Z"],"values":[12,null,37]}}
+                ]});
+                answer(s, &k, (&Arc::new(card), ""), "", "r", 400.0, None)
+            },
+            (400.0, 900.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.);
+        let all = rt.elements();
+        let labels: Vec<_> = all.iter().filter_map(|e| e.label.as_deref()).collect();
+        let unknown = tr("未知");
+        assert!(
+            labels.contains(&format!("A: {unknown}").as_str()),
+            "{labels:?}"
+        );
+        assert!(labels.contains(&"B: 0%"));
+        assert!(
+            labels.contains(&format!("D: 12, E: {unknown}; D: 0, E: 3").as_str()),
+            "{labels:?}"
+        );
+        assert_eq!(
+            labels
+                .iter()
+                .filter(|v| **v == format!("A: {unknown}, B: 0, C: {unknown}"))
+                .count(),
+            2,
+            "{labels:?}"
+        );
+        assert_eq!(
+            labels
+                .iter()
+                .filter(|v| **v == format!("X: 12, Y: {unknown}, Z: 37"))
+                .count(),
+            2
+        );
+        assert_eq!(
+            all.iter()
+                .filter(|e| e.text.as_deref() == Some("0%"))
+                .count(),
+            1
+        );
     }
 
     #[test]

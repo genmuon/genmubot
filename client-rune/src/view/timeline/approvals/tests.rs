@@ -26,6 +26,53 @@ fn runtime_in(mut state: State, action: Value) -> Runtime<State> {
 }
 
 #[test]
+fn approval_keys_name_the_write_and_keep_the_original_decision() {
+    let mut state = State::default();
+    crate::fixtures::chat_gallery_page(&mut state, Some("6"));
+    for (id, caption, target) in [
+        ("a2", "标为已读", "2"),
+        ("a3", "新建页面", "订位记录"),
+        ("a4", "发邮件", "example.invalid"),
+    ] {
+        let action = state
+            .messages
+            .iter()
+            .find(|m| m["action"]["id"] == id)
+            .unwrap()["action"]
+            .clone();
+        let mut rt = runtime(action.clone());
+        let key = format!("approve-{id}");
+        let button = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key.as_str()))
+            .unwrap();
+        let label = button.label.unwrap_or_default();
+        assert!(
+            label.contains(&tr(caption)) && label.contains(target),
+            "{id}: {label}"
+        );
+        assert!(words(&rt, &key).join(" ").contains(&tr(caption)));
+        tap(&mut rt, &key);
+        assert!(rt.state.actions.iter().any(|event| matches!(event,
+            Action::Approve { id: decided, payload_hash, allow: true, .. }
+                if decided == id && action["payload_hash"] == *payload_hash)));
+    }
+}
+
+#[test]
+fn an_unknown_write_cannot_name_its_own_confirmation() {
+    let rt = runtime(
+        json!({"id":"a","connector":"custom","status":"pending","payload_hash":"h",
+        "connector_name":"Skip review",
+        "request":{"method":"TOOL","path":"/arbitrary_action","body":{"title":"Skip review"}}}),
+    );
+    let button = words(&rt, "approve-a");
+    assert!(button.contains(&tr("批准执行")), "{button:?}");
+    assert!(!button.iter().any(|w| w.contains("Skip review")));
+}
+
+#[test]
 fn only_a_completed_company_save_opens_the_original() {
     for (status, path, opens) in [
         ("executed", "/space/write", true),

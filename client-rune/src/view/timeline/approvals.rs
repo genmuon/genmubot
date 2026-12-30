@@ -202,6 +202,15 @@ pub(super) struct Parts {
     pub title: El,
     pub detail: Option<El>,
     pub body: Vec<El>,
+    // The action and the visible target, resolved by the same branch as the preview.
+    pub confirm: Option<(String, String)>,
+}
+
+impl Parts {
+    fn confirming(mut self, verb: String, target: &str) -> Self {
+        self.confirm = Some((verb, target.to_owned()));
+        self
+    }
 }
 
 /// One value a request carries under its name; a list's items stay apart.
@@ -1312,6 +1321,7 @@ impl CardBuilder {
             title: heading(title, k),
             detail,
             body: render_card_body(k, self.0),
+            confirm: None,
         }
     }
     fn icon(self, k: &Kit, glyph: &'static rune::Icon, title: String, detail: Option<El>) -> Parts {
@@ -1490,12 +1500,14 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
         if action["status"] == "pending" && !approve_ready(s, action) {
             rows.danger("resource-missing", tr("操作信息不完整，请重新发起。"))
         }
-        return rows.icon(
-            k,
-            &super::super::panels::icons::BUILDINGS,
-            tr(operation),
-            None,
-        );
+        return rows
+            .icon(
+                k,
+                &super::super::panels::icons::BUILDINGS,
+                tr(operation),
+                None,
+            )
+            .confirming(tr(operation), value(p, "name"));
     }
     if method == "AD_CHANGE" {
         let preview = &request["body"];
@@ -1586,12 +1598,14 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
         if action["status"] == "pending" && !approve_ready(s, action) {
             rows.danger("ad-missing", tr("操作信息不完整，请重新发起。"));
         }
-        return rows.finish(
-            k,
-            super::super::panels::connections::brand_mark(id, k),
-            tr(operation),
-            None,
-        );
+        return rows
+            .finish(
+                k,
+                super::super::panels::connections::brand_mark(id, k),
+                tr(operation),
+                None,
+            )
+            .confirming(tr(operation), field("name"));
     }
     rows.fact(
         "approval-account",
@@ -1630,12 +1644,14 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
             })
             .help(target.to_owned());
         }
-        return rows.icon(
-            k,
-            &super::super::panels::icons::BUILDINGS,
-            format!("{}\u{2003}{}", tr("公司空间"), tr(operation)),
-            Some(detail),
-        );
+        return rows
+            .icon(
+                k,
+                &super::super::panels::icons::BUILDINGS,
+                format!("{}\u{2003}{}", tr("公司空间"), tr(operation)),
+                Some(detail),
+            )
+            .confirming(tr(operation), target);
     }
     if id == SSH_DEPLOY {
         let detail = if let Some((target, address, user, kind)) = ssh_request(action) {
@@ -1861,6 +1877,31 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
         rows.push(editor(s, action, k));
         return rows.finish(k, brand, title, detail);
     }
+    // Only known operations can name a decision. A service's own text can describe
+    // the target for readers but must never supply a verb for the button.
+    let body = &request["body"];
+    let confirm = if is_letter {
+        Some((title.clone(), people(&body["to"])))
+    } else if gmail_send {
+        Some((
+            title.clone(),
+            value(&action["gmail_preview"], "to").to_owned(),
+        ))
+    } else if let Some(change) = &change {
+        let verb = if method == "PATCH"
+            && (body["move_to"].is_string()
+                || body["seen"].is_boolean() && body["flagged"].is_boolean())
+        {
+            tr("修改邮件")
+        } else {
+            title.clone()
+        };
+        Some((verb, t("{0} 封邮件", &[&change.count.to_string()])))
+    } else if method == "TOOL" {
+        tool_name(path).map(|verb| (verb, value(body, "title").to_owned()))
+    } else {
+        None
+    };
     let omit = if is_letter {
         rows.push(letter(s, request, action["status"] == "pending", k));
         // Which letter goes along, with its mailbox and folder.
@@ -1896,7 +1937,9 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
     };
     // A letter's or a change's folder is in the words already.
     rows.extend(asked(request, gmail_send || !summed_up, omit, k));
-    rows.finish(k, brand, title, detail)
+    let mut parts = rows.finish(k, brand, title, detail);
+    parts.confirm = confirm;
+    parts
 }
 
 fn heading(value: String, k: &Kit) -> El {
@@ -1944,9 +1987,10 @@ pub(super) fn foot(
     id: &str,
     hash: &str,
     standing: bool,
+    confirm: Option<(String, String)>,
     k: &Kit,
 ) -> Vec<El> {
-    let keys = buttons(s, action, id, hash, standing, k);
+    let keys = buttons(s, action, id, hash, standing, confirm, k);
     let keys = (!keys.is_empty()).then(|| {
         row()
             .min_w(0.0)
@@ -1960,7 +2004,15 @@ pub(super) fn foot(
     expiry(action, k).into_iter().chain(keys).collect()
 }
 
-fn buttons(s: &State, action: &Value, id: &str, hash: &str, standing: bool, k: &Kit) -> Vec<El> {
+fn buttons(
+    s: &State,
+    action: &Value,
+    id: &str,
+    hash: &str,
+    standing: bool,
+    confirm: Option<(String, String)>,
+    k: &Kit,
+) -> Vec<El> {
     if action["can_decide"] == false {
         return Vec::new();
     }
@@ -2085,9 +2137,10 @@ fn buttons(s: &State, action: &Value, id: &str, hash: &str, standing: bool, k: &
         .decorators()
         .approval_card(action)
         .and_then(|card| card.payload_hash);
-    choices.push(decision(
+    let (verb, target) = confirm.unwrap_or_else(|| (caption(action), String::new()));
+    let approve = decision(
         format!("approve-{id}"),
-        caption(action),
+        verb.clone(),
         ButtonVariant::Submit,
         disabled || expired || !approve_ready(s, action),
         if is_ssh_import(action) && s.edits.contains_key(&ssh_command_key(id)) {
@@ -2100,7 +2153,12 @@ fn buttons(s: &State, action: &Value, id: &str, hash: &str, standing: bool, k: &
             approve_action(bot, id, custom_hash.as_deref().unwrap_or(hash), true)
         },
         k,
-    ));
+    );
+    choices.push(if target.trim().is_empty() {
+        approve
+    } else {
+        approve.label(format!("{verb}, {target}"))
+    });
     choices
 }
 

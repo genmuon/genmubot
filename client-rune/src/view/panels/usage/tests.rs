@@ -387,6 +387,49 @@ fn usage_statement_aligns_labels_and_amounts_across_widget_and_sheet_widths() {
 }
 
 #[test]
+fn a_static_usage_row_does_not_light_up_under_the_pointer() {
+    let mut rt = Runtime::new(
+        (),
+        |_, _| {
+            table_row(
+                &["Sample".into(), "12".into()],
+                false,
+                None,
+                None,
+                &crate::theme::kit(false),
+            )
+            .key("record")
+            .w_full()
+        },
+        (360., 80.),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.);
+    let record = rt.presented("record").unwrap().0;
+    let fills = |rt: &Runtime<()>| {
+        rt.instances
+            .iter()
+            .filter(|inst| {
+                inst.fill[3] > 0.01
+                    && inst
+                        .rect
+                        .iter()
+                        .zip(record)
+                        .all(|(a, b)| (a - b).abs() < 1.)
+            })
+            .count()
+    };
+    let before = fills(&rt);
+    rt.pointer_move(60., record[1] + record[3] / 2.);
+    for _ in 0..8 {
+        rt.frame(0.05);
+    }
+    assert_eq!(fills(&rt), before);
+    rt.frame(0.8);
+    assert!(rt.help_tooltip().is_none());
+}
+
+#[test]
 fn long_words_stay_inside_their_own_column() {
     let lines = vec![Line {
         key: "long".into(),
@@ -431,6 +474,20 @@ fn long_words_stay_inside_their_own_column() {
         assert!(pair[0][0] + pair[0][2] <= pair[1][0] + 0.5, "{words:?}");
     }
     assert!(words.iter().all(|w| w[0] + w[2] <= 460.5), "{words:?}");
+    let ink = rt.core().presented_ink_bounds_by_path();
+    for name in ["状态", "运行", "Token", "28", "1.1M"] {
+        let cell = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.text.as_deref() == Some(name))
+            .unwrap();
+        let [left, _, width, _] = ink[&cell.path];
+        if name == "状态" {
+            assert!(left < 1.0);
+        } else {
+            assert!((left + width - cell.rect[2]).abs() < 1.0, "{name}");
+        }
+    }
 }
 
 #[test]

@@ -1805,9 +1805,6 @@ fn table_row(
             32.0
         })
         .gap(6.0);
-    if !header {
-        line = line.hover(crate::theme::hover_fill(k));
-    }
     for (i, value) in cells.iter().enumerate() {
         let role = if header {
             "columnheader"
@@ -1830,10 +1827,12 @@ fn table_row(
         if i > 0 {
             line = line.child(crate::theme::column_rule(k, 0.0));
             // Only the live status is prose. Preserve every digit in numeric columns.
-            let words = if !header && cells.len() == 4 && i == 1 {
-                words.max_lines(1).help(value.clone())
-            } else {
+            let words = if cells.len() != 4 || i != 1 {
+                words.align(Align::End).wrap_anywhere()
+            } else if header {
                 words.wrap_anywhere()
+            } else {
+                words.max_lines(1).help_when_truncated(value.clone())
             };
             line = line.child(
                 row()
@@ -1848,7 +1847,7 @@ fn table_row(
         let words = if header {
             words.wrap_anywhere()
         } else {
-            words.max_lines(1).help(value.clone())
+            words.max_lines(1).help_when_truncated(value.clone())
         };
         let mut name = row().gap(6.0).center_y().min_w(0.0);
         if let Some(mark) = mark.take() {

@@ -305,6 +305,13 @@ fn md_part(node: &Value, out: &mut Vec<String>, choices: bool) {
                     .map(|t| format!("**{t}**")),
             );
             let (labels, raw) = (list(&p["labels"]), list(&p["values"]));
+            let observation = |v: &Value| {
+                if v.is_number() {
+                    words(v)
+                } else {
+                    "—".into()
+                }
+            };
             let series = raw.first().is_some_and(Value::is_array);
             let values = if series {
                 &raw[..raw.len().min(8)]
@@ -324,12 +331,11 @@ fn md_part(node: &Value, out: &mut Vec<String>, choices: bool) {
                 let nums = if series {
                     values
                         .iter()
-                        .filter_map(|v| v.get(i))
-                        .map(words)
+                        .map(|v| observation(&v[i]))
                         .collect::<Vec<_>>()
                         .join(" / ")
                 } else {
-                    words(&values[i])
+                    observation(&values[i])
                 };
                 out.push(format!("- {name}{nums}"));
             }
@@ -388,12 +394,11 @@ fn md_part(node: &Value, out: &mut Vec<String>, choices: bool) {
         }
         "stat" => out.push(format!("{}{}", pre("label"), words(&p["value"]))),
         "ring" | "progress" => {
-            let val = p["value"].as_f64().map_or("0".into(), |n| amount(n, None));
-            out.push(format!(
-                "{}{val}/{}",
-                pre("label"),
-                p["max"].as_f64().unwrap_or(100.0)
-            ));
+            let share = p["value"].as_f64().map_or_else(
+                || "—".to_owned(),
+                |n| format!("{}/{}", amount(n, None), p["max"].as_f64().unwrap_or(100.0)),
+            );
+            out.push(format!("{}{share}", pre("label")));
         }
         "slider" | "input" | "filter" | "select" => {
             let lbl = s("label")
@@ -1353,11 +1358,19 @@ fn valid_drawing(p: &Map<String, Value>) -> bool {
     })
 }
 
-fn project_numbers(v: &mut Value, fields: &Map<String, Value>, limit: f64) {
+/// Charts keep every slot, including gaps. A shape needs all its coordinates.
+fn project_numbers(v: &mut Value, fields: &Map<String, Value>, limit: f64) -> bool {
     if let Some(a) = v.as_array_mut() {
-        a.iter_mut().for_each(|n| project_numbers(n, fields, limit));
+        let mut complete = true;
+        for n in a {
+            complete &= project_numbers(n, fields, limit);
+        }
+        complete
     } else if v.is_object() {
-        *v = json!(calculate(v, fields).unwrap_or(0.).clamp(-limit, limit));
+        *v = json!(calculate(v, fields).map(|n| n.clamp(-limit, limit)));
+        v.is_number()
+    } else {
+        true
     }
 }
 
@@ -1379,9 +1392,14 @@ fn project(node: &mut Value, fields: &Map<String, Value>, history: bool) {
             p["value"] = v.clone();
         }
     } else if draw {
-        for item in p["shapes"].as_array_mut().into_iter().flatten() {
-            if let Some(&key) = GEOMETRY.iter().find(|k| item.get(**k).is_some()) {
-                project_numbers(&mut item[key], fields, 10000.);
+        if let Some(shapes) = p["shapes"].as_array_mut() {
+            shapes.retain_mut(|item| {
+                let Some(&key) = GEOMETRY.iter().find(|k| item.get(**k).is_some()) else {
+                    return false;
+                };
+                if !project_numbers(&mut item[key], fields, 10000.) {
+                    return false;
+                }
                 let sizes = match key {
                     "rect" => 2,
                     "circle" | "arc" => 1,
@@ -1392,14 +1410,15 @@ fn project(node: &mut Value, fields: &Map<String, Value>, history: bool) {
                         item[key][i] = json!(0);
                     }
                 }
-            }
+                true
+            });
         }
     } else if chart {
         project_numbers(&mut p["values"], fields, 1e12);
     } else if (display || numeric) && p["value"].is_object() {
         let n = calculate(&p["value"], fields);
         p["value"] = if numeric {
-            json!(n.unwrap_or_default())
+            json!(n)
         } else {
             let digits = p["value"]["digits"].as_u64().map(|d| d.min(6) as usize);
             let suffix = p["value"]["suffix"].as_str().unwrap_or_default();
@@ -1760,6 +1779,55 @@ mod tests {
     }
 
     #[test]
+    fn missing_observations_stay_distinct_from_zero_in_views_and_history() {
+        let field = json!({"field":"n"});
+        let raw = json!({"t":"card","c":[
+            {"t":"input","p":{"key":"n","value":""}},
+            {"t":"line","p":{"values":[[12,field,37],[1,2,3]]}},
+            {"t":"bars","p":{"values":[field,0]}},
+            {"t":"ring","p":{"label":"Daily","value":field}},
+            {"t":"progress","p":{"label":"Goal","value":field,"max":8}}
+        ]});
+        let tree = parse(&raw.to_string()).unwrap();
+        for input in ["", "?", "1000000000001"] {
+            let edits = json!({"n":input});
+            let shown = resolve(&tree, Some(&edits), false);
+            assert_eq!(
+                shown["c"][1]["p"]["values"],
+                json!([[12, null, 37], [1, 2, 3]])
+            );
+            assert_eq!(shown["c"][2]["p"]["values"], json!([null, 0]));
+            let text = markdown(&shown);
+            assert!(
+                text.contains("- — / 2\n- 37 / 3\n- —\n- 0\nDaily: —\nGoal: —"),
+                "{text}"
+            );
+        }
+        for input in ["0", "7"] {
+            let edits = json!({"n":input});
+            let shown = resolve(&tree, Some(&edits), false);
+            let text = markdown(&shown);
+            assert!(
+                text.contains(&format!(
+                    "- {input} / 2\n- 37 / 3\n- {input}\n- 0\nDaily: {input}/100\nGoal: {input}/8"
+                )),
+                "{text}"
+            );
+            let original = markdown(&resolve(&tree, Some(&edits), true));
+            assert!(original.contains("Daily: —\nGoal: —"), "{original}");
+        }
+    }
+
+    #[test]
+    fn a_short_series_keeps_its_column_in_copied_values() {
+        let lines = json!({"t":"card","c":[{"t":"line","p":{
+            "labels":["Mon","Tue"],"values":[[12],[0,3]]
+        }}]});
+        let text = markdown(&lines);
+        assert!(text.contains("- Mon: 12 / 0\n- Tue: — / 3"), "{text}");
+    }
+
+    #[test]
     fn a_number_where_text_belongs_is_shown_and_details_keep_their_content() {
         let card = json!({"t":"card","p":{"title":"Server","hero":42},"c":[
             {"t":"pairs","p":{"items":[["CPU",42],["Memory",8.5]]}},
@@ -1782,7 +1850,7 @@ mod tests {
         assert_eq!(markdown(&bare), "5\n2.5");
         assert_eq!(
             markdown(&resolve(&card, None, true)),
-            "**Server**\n# 42\n- CPU: 42\n- Memory: 8.5\n- 2022: 3\n- 2023: 5\n1 → **2**\n5\nDone: 0/100\n**Assumptions**\nRate 3%\n**More**\nTerm 30 years\n```diff\n- old\n+ new\n```"
+            "**Server**\n# 42\n- CPU: 42\n- Memory: 8.5\n- 2022: 3\n- 2023: 5\n1 → **2**\n5\nDone: —\n**Assumptions**\nRate 3%\n**More**\nTerm 30 years\n```diff\n- old\n+ new\n```"
         );
     }
 
@@ -1803,6 +1871,13 @@ mod tests {
             67.
         );
         assert!(markdown(&tree).contains("Utilization"));
+        let mut drawing = json!({"t":"draw","p":p});
+        drawing["p"]["shapes"] =
+            json!([{"circle":[1,2,{"field":"missing"}]},{"line":[[0,0],[1,1]]}]);
+        assert_eq!(
+            resolve(&drawing, None, false)["p"]["shapes"],
+            json!([{"line":[[0,0],[1,1]]}])
+        );
         p["shapes"][0]["fill"] = json!("#111111");
         assert!(!valid_drawing(p.as_object().unwrap()));
         p["shapes"] = json!([{"line":vec![json!([0,1]);513]}]);
