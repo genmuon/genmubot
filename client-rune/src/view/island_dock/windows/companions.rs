@@ -36,6 +36,8 @@ pub(crate) struct Desktop {
     faces: BTreeMap<String, Face>,
     drag: Option<DragFace>,
     panel: Option<panel::Open>,
+    // Receipts can arrive after the originating window has gone away.
+    rollbacks: BTreeMap<String, panel::RollbackDraft>,
     capture: Option<capture::Selection>,
     pub(in crate::view) over: Option<String>,
     strip: Option<[f32; 4]>,
@@ -605,6 +607,7 @@ pub(super) fn poll_on(
     let desk = &mut s.island_dock.companions;
     if desk.session != session {
         desk.clear();
+        desk.rollbacks.clear();
         desk.session = session;
     }
     if let Some(d) = &s.island_dock.companions.drag

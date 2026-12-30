@@ -20,12 +20,13 @@ const TAIL: f32 = 13.0;
 const MIN_HEIGHT: f32 = 128.0;
 const MAX_HEIGHT: f32 = 384.0;
 
-struct RollbackDraft {
+pub(super) struct RollbackDraft {
     scope: AttachmentScope,
     text: String,
     attachments: Vec<Value>,
     repositories: Vec<String>,
     references: crate::composition::References,
+    sent_cursor: u64,
 }
 
 pub(super) struct Open {
@@ -39,11 +40,9 @@ pub(super) struct Open {
     pub(super) error: Option<String>,
     focus_seen: bool,
     voice_on_mount: bool,
-    awaiting_receipt: bool,
     request_key: Option<String>,
     reply_task: Option<String>,
     sent_cursor: u64,
-    rollback: Option<RollbackDraft>,
 }
 
 enum Page {
@@ -85,7 +84,7 @@ impl Desktop {
 
 impl Open {
     pub(super) fn pending(&self) -> bool {
-        !self.pending.is_empty() || self.awaiting_receipt || matches!(self.page, Page::Hint(_))
+        !self.pending.is_empty() || self.request_key.is_some() || matches!(self.page, Page::Hint(_))
     }
 
     pub(super) fn announces(&self, id: &str) -> bool {
@@ -339,9 +338,9 @@ fn open(s: &mut State, id: &str, page: Page, tx: &mut Tx) {
     let size = at.logical_content_size();
     let scheme = theme::color_scheme(s);
     let edit = initial_draft(s, &page);
-    let sent_cursor = bot(s, id)
-        .and_then(|b| b["unread_cursor"].as_u64())
-        .unwrap_or(0);
+    let request_key = desk.rollbacks.iter().find_map(|(key, rb)| {
+        matches!(&page, Page::Ask(scope) if scope == &rb.scope).then(|| key.clone())
+    });
     let spec = popout::shared_window(key(), tr("桌面 Bot"), size, view)
         .color_scheme(scheme)
         .window_placement(at)
@@ -402,11 +401,9 @@ fn open(s: &mut State, id: &str, page: Page, tx: &mut Tx) {
         error: None,
         focus_seen: false,
         voice_on_mount: false,
-        awaiting_receipt: false,
-        request_key: None,
+        request_key,
         reply_task: None,
-        sent_cursor,
-        rollback: None,
+        sent_cursor: 0,
     });
 }
 
@@ -487,66 +484,40 @@ pub(super) fn receive(s: &mut State, id: &str, tx: &mut Tx, input: Input) {
     poll(s, tx);
 }
 
+fn take_rollback(s: &mut State, key: &str) -> Option<RollbackDraft> {
+    let rb = s.island_dock.companions.rollbacks.remove(key)?;
+    (s.backend_session.or(s.fixture.then_some(0)) == Some(rb.scope.session)).then_some(rb)
+}
+
 /// Pair a mini-composer turn with its own server receipt. A second tab or
 /// teammate may receive a reply in the same Bot at the same time.
 pub(crate) fn accepted(s: &mut State, key: &str, task: Option<String>) -> bool {
+    let Some(rb) = take_rollback(s, key) else {
+        return false;
+    };
     if let Some(p) = &mut s.island_dock.companions.panel
-        && p.awaiting_receipt
         && p.request_key.as_deref() == Some(key)
     {
         p.reply_task = task;
-        p.awaiting_receipt = false;
+        p.sent_cursor = rb.sent_cursor;
         p.request_key = None;
-        p.rollback = None;
-        return true;
     }
-    false
+    true
 }
 
 pub(crate) fn failed(s: &mut State, key: &str, message: &str) {
-    let Some(p) = s
-        .island_dock
-        .companions
-        .panel
-        .as_mut()
-        .filter(|p| p.request_key.as_deref() == Some(key))
-    else {
+    let Some(rb) = take_rollback(s, key) else {
         return;
     };
-    p.awaiting_receipt = false;
-    p.request_key = None;
-    p.error = Some(genmubot_client_core::i18n::t_server(message));
-    if let Some(rb) = p.rollback.take() {
-        let restored = if p.edit.text.is_empty() {
-            rb.text
-        } else if rb.text.is_empty() {
-            p.edit.text.clone()
-        } else {
-            format!("{}\n{}", rb.text, p.edit.text)
-        };
-        p.edit = rune::TextEdit::new(restored.clone());
-        s.drafts.insert(rb.scope.key.clone(), restored.clone());
-        if !rb.attachments.is_empty() {
-            s.draft_attachments
-                .entry(rb.scope.key.clone())
-                .or_default()
-                .splice(0..0, rb.attachments);
-        }
-        if !rb.repositories.is_empty() {
-            s.draft_repositories
-                .entry(rb.scope.key.clone())
-                .or_default()
-                .splice(0..0, rb.repositories);
-        }
-        let conv = crate::composition::Conversation::new(&rb.scope.bot, rb.scope.thread.as_deref());
-        let current_refs = s.composition.references(&conv);
-        if current_refs.reply.is_none() && current_refs.mentions.is_none() {
-            let _ = s.composition.set_reply(conv.clone(), rb.references.reply);
-            let _ = s.composition.set_mentions(conv, rb.references.mentions);
-        }
-        if s.attachment_scope().as_ref() == Some(&rb.scope) && s.composer.preedit().is_none() {
-            s.composer = rune::TextEdit::new(restored);
-        }
+    let conv = crate::composition::Conversation::new(&rb.scope.bot, rb.scope.thread.as_deref());
+    s.restore_turn_edit_media(&rb.scope.key, rb.attachments, rb.repositories);
+    s.lend_references(&conv, rb.references);
+    s.restore_sent_text(rb.scope.key, &rb.text);
+    if let Some(p) = &mut s.island_dock.companions.panel
+        && p.request_key.as_deref() == Some(key)
+    {
+        p.request_key = None;
+        p.error = Some(genmubot_client_core::i18n::t_server(message));
     }
 }
 
@@ -948,7 +919,7 @@ fn can_send(s: &State, scope: &AttachmentScope, p: &Open) -> bool {
         && !s.busy
         && !s.onboarding.active()
         && !s.local_execution_unavailable()
-        && !p.awaiting_receipt
+        && p.request_key.is_none()
         && p.pending.is_empty()
         && p.edit.preedit().is_none()
         && s.attachments_ready_for(&scope.key)
@@ -1040,18 +1011,20 @@ fn send(s: &mut State, tx: &mut Tx) {
     if let Some(p) = &mut s.island_dock.companions.panel {
         p.edit = rune::TextEdit::new("");
         p.error = None;
-        p.awaiting_receipt = true;
         p.request_key = Some(req_key.clone());
         p.reply_task = None;
-        p.sent_cursor = sent_cursor;
-        p.rollback = Some(RollbackDraft {
+    }
+    s.island_dock.companions.rollbacks.insert(
+        req_key.clone(),
+        RollbackDraft {
+            sent_cursor,
             scope: scope.clone(),
             text: draft_text,
             attachments: saved_attachments,
             repositories: saved_repos,
             references: saved_refs,
-        });
-    }
+        },
+    );
     s.actions.push(Action::Send {
         origin: SendOrigin::Widget,
         session: scope.session,
@@ -1064,23 +1037,31 @@ fn send(s: &mut State, tx: &mut Tx) {
     });
 }
 
-fn active_task<'a>(s: &'a State, p: &'a Open, id: &str) -> Option<&'a str> {
-    if let Some(task) = p.reply_task.as_deref()
-        && (s.thinking.iter().any(|(t, _, _)| t == task)
-            || bot(s, id).is_some_and(|b| face::status(s, b) == face::Status::Working))
-    {
-        return Some(task);
-    }
-    s.thinking
+fn active_task<'a>(s: &'a State, p: &Open) -> Option<&'a str> {
+    let Page::Ask(scope) = &p.page else {
+        return None;
+    };
+    let mut running = s
+        .thinking
         .iter()
-        .find(|(_, owner, _)| owner == id)
-        .map(|(t, _, _)| t.as_str())
+        .filter(|(id, owner, _)| owner == &scope.bot && !id.is_empty());
+    if let Some(task) = p.reply_task.as_deref()
+        && let Some((id, _, _)) = running.clone().find(|(id, _, _)| id == task)
+    {
+        return Some(id);
+    }
+    // The Bot-wide working flag cannot tell us which task or tab to stop.
+    if s.attachment_scope().as_ref() != Some(scope) {
+        return None;
+    }
+    let (id, _, _) = running.next()?;
+    running.next().is_none().then_some(id.as_str())
 }
 
 fn progress(s: &State, p: &Open, b: &Value, k: &Kit) -> Option<El> {
     let id = b["id"].as_str().unwrap_or_default();
-    let working_now = p.awaiting_receipt
-        || active_task(s, p, id).is_some()
+    let working_now = p.request_key.is_some()
+        || active_task(s, p).is_some()
         || face::status(s, b) == face::Status::Working;
     if !working_now {
         return None;
@@ -1121,7 +1102,11 @@ fn answer(s: &State, p: &Open, b: &Value, k: &Kit) -> Option<El> {
             m["role"] == "assistant" && m["task_id"] == task && m.str_nonempty("text").is_some()
         }) {
         reply["text"].as_str()
-    } else if p.reply_task.is_some() && b["unread_cursor"].as_u64().unwrap_or(0) > p.sent_cursor {
+    } else if p.reply_task.is_some()
+        && let Page::Ask(scope) = &p.page
+        && b["unread_tab"].as_str() == Some(scope.thread.as_deref().unwrap_or(""))
+        && b["unread_cursor"].as_u64().unwrap_or(0) > p.sent_cursor
+    {
         b.str_nonempty("unread_preview")
     } else {
         None
@@ -1234,7 +1219,7 @@ fn protect(s: &mut State, paste: Option<&str>) -> bool {
 
 fn editor(s: &State, p: &Open, b: &Value, scope: &AttachmentScope, name: &str, k: &Kit) -> El {
     let label = t("给 {0} 发消息", &[name]);
-    let busy = p.awaiting_receipt
+    let busy = p.request_key.is_some()
         || (s.attachment_scope().as_ref() == Some(scope) && s.long_send_active());
     let paste_scope = scope.clone();
     let input = conversation::chat_text_input(
@@ -1321,7 +1306,7 @@ fn editor(s: &State, p: &Open, b: &Value, scope: &AttachmentScope, name: &str, k
     )
     .px(8.0)
     .py(6.0);
-    let stop_task = active_task(s, p, &scope.bot).map(str::to_owned);
+    let stop_task = active_task(s, p).map(str::to_owned);
     let ok = can_send(s, scope, p);
     let mut controls = row()
         .w_full()
@@ -1358,8 +1343,9 @@ fn editor(s: &State, p: &Open, b: &Value, scope: &AttachmentScope, name: &str, k
             28.0,
             k,
             Look::inline(),
-            move |s, _| {
-                if s.ready {
+            move |s, tx| {
+                if s.ready && current(s, tx).and_then(|p| active_task(s, p)) == Some(task.as_str())
+                {
                     s.dispatch(Action::Stop(task.clone()));
                 }
             },

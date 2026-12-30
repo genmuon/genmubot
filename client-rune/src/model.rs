@@ -2709,12 +2709,18 @@ impl State {
             return true;
         }
         self.lend_references(&pending.snapshot.scope.conversation, refs);
+        self.restore_sent_text(pending.key, &pending.sent);
+        true
+    }
+
+    pub(crate) fn restore_sent_text(&mut self, key: String, sent: &str) {
+        let current = self.draft_key() == key;
         let now = if current {
             self.composer.text.as_str()
         } else {
-            self.drafts.get(&pending.key).map_or("", String::as_str)
+            self.drafts.get(&key).map_or("", String::as_str)
         };
-        let restored = words_ahead(&pending.sent, now);
+        let restored = words_ahead(sent, now);
         if current && self.composer.text != restored {
             let end = restored.len();
             self.composer.amend_text(restored.clone());
@@ -2722,8 +2728,7 @@ impl State {
             self.composer.clear_history();
             self.composer_edited();
         }
-        self.drafts.insert(pending.key, restored);
-        true
+        self.drafts.insert(key, restored);
     }
 
     pub(crate) fn optimistic_send_message(&self) -> Option<Value> {
@@ -2898,7 +2903,7 @@ impl State {
         true
     }
     /// Puts files and repositories back into a draft, ahead of those it holds by now.
-    fn restore_turn_edit_media(
+    pub(crate) fn restore_turn_edit_media(
         &mut self,
         key: &str,
         mut files: Vec<Value>,

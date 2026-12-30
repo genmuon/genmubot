@@ -451,8 +451,21 @@ fn quick_chat_sends_from_the_desktop_bot_shows_stop_and_answer_and_rolls_back_on
     );
     rt.state.actions.clear();
     rt.state.thinking.clear();
+    rt.state.bots[1]["working"] = true.into();
     rt.state.bots[1]["unread"] = true.into();
     rt.state.bots[1]["unread_cursor"] = 9.into();
+    rt.state.bots[1]["unread_tab"] = "other".into();
+    rt.state.bots[1]["unread_preview"] = "另一标签的回复".into();
+    sync(&mut rt);
+    rt.with_window(&editor, |w| {
+        w.frame(0.0);
+        assert!(w.find("desktop-working").is_some());
+        assert!(w.find("desktop-stop").is_none());
+        assert!(w.find("desktop-answer").is_none());
+    })
+    .unwrap();
+    rt.state.bots[1]["unread_tab"] = "".into();
+    rt.state.bots[1]["unread_cursor"] = 10.into();
     rt.state.bots[1]["unread_preview"] = "今日已完成三项任务。".into();
     sync(&mut rt);
     rt.with_window(&editor, |w| {
@@ -461,6 +474,106 @@ fn quick_chat_sends_from_the_desktop_bot_shows_stop_and_answer_and_rolls_back_on
     })
     .unwrap();
     assert_eq!(rt.state.selected.as_deref(), Some("art"));
+
+    // A confirmed successor in the same tab can be stopped, never its predecessor.
+    rt.state.selected = Some("home".into());
+    rt.state.composer = rune::TextEdit::new("");
+    rt.state
+        .thinking
+        .push(("task-43".into(), "home".into(), "search:docs".into()));
+    sync(&mut rt);
+    rt.with_window(&editor, |w| press(w, "desktop-stop"))
+        .unwrap();
+    assert!(
+        rt.state
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::Stop(t) if t == "task-43"))
+    );
+    assert!(
+        !rt.state
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::Stop(t) if t == "task-42"))
+    );
+}
+
+#[test]
+fn quick_chat_late_failure_restores_the_closed_draft_only_in_its_original_session() {
+    for stale in [false, true] {
+        let mut rt = setup();
+        let face = first(&rt);
+        rt.state
+            .queue_reply(7, crate::composition::ReplyFrom::Bot, "original", None);
+        let quote = rt.state.selected_references();
+        assert!(quote.reply.is_some());
+        let file = json!({"id":"first","name":"first.txt"});
+        rt.state
+            .draft_attachments
+            .insert("home".into(), vec![file.clone()]);
+        rt.state
+            .draft_repositories
+            .insert("home".into(), vec!["org/first".into()]);
+        rt.with_window(&face, |w| {
+            w.frame(0.0);
+            w.drop_text("summarise today", Some((40.0, 40.0)));
+            w.frame(0.0);
+        })
+        .unwrap();
+        sync(&mut rt);
+        let editor = popup(&rt, &face);
+        rt.with_window(&editor, |w| press(w, "desktop-send"))
+            .unwrap();
+        sync(&mut rt);
+        let key = rt
+            .state
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Send { key, bot, .. } if bot == "home" => Some(key.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(rt.state.selected_references().reply.is_none());
+        assert!(rt.state.attachments_for("home").is_empty());
+        assert!(rt.state.repositories_for("home").is_empty());
+        rt.with_window(&editor, |w| press(w, "desktop-close"))
+            .unwrap();
+        sync(&mut rt);
+        assert!(!rt.shared_window_keys().contains(&editor.as_str()));
+
+        if stale {
+            rt.state.backend_session = Some(1);
+        }
+        rt.state.selected = Some("art".into());
+        rt.state.composer = rune::TextEdit::new("unrelated");
+        rt.state.drafts.insert("home".into(), "new words".into());
+        let next = json!({"id":"next","name":"next.txt"});
+        rt.state
+            .draft_attachments
+            .insert("home".into(), vec![next.clone()]);
+        rt.state
+            .draft_repositories
+            .insert("home".into(), vec!["org/next".into()]);
+        crate::view::selection_bar::outcome(&mut rt.state, &key, Err("网络异常".into()));
+        companions::failed(&mut rt.state, &key, "duplicate");
+        assert_eq!(rt.state.composer.text, "unrelated");
+        assert!(rt.state.selected_references().reply.is_none());
+        if stale {
+            assert_eq!(rt.state.drafts["home"], "new words");
+            assert_eq!(rt.state.attachments_for("home"), &[next]);
+            assert_eq!(rt.state.repositories_for("home"), &["org/next"]);
+            assert!(rt.state.references_for("home", None).reply.is_none());
+        } else {
+            assert_eq!(rt.state.drafts["home"], "summarise today\n\nnew words");
+            assert_eq!(rt.state.attachments_for("home"), &[file, next]);
+            assert_eq!(
+                rt.state.repositories_for("home"),
+                &["org/first", "org/next"]
+            );
+            assert_eq!(rt.state.references_for("home", None), quote);
+        }
+    }
 }
 
 #[test]
