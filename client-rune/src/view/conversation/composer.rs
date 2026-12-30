@@ -1049,7 +1049,7 @@ fn composer_send_controls(
             .focusable(true)
             .focus_halo(k, crate::theme::radius::PILL)
             .size(width, if narrow { key } else { 28.0 })
-            .help(tr(label))
+            .help(tr("发送选项"))
             .gap(3.0)
             .center()
             .radius(crate::theme::radius::PILL)

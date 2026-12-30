@@ -123,6 +123,7 @@ impl Carry {
                 bot["id"] == self.bot && !super::conversation::is_legacy_room(bot)
             })
             && self.item.available(s)
+            && !self.item.included(s)
             && (matches!(self.item, Item::Card { .. })
                 || s.selected.is_none()
                 || (s.attachments_ready()

@@ -6729,6 +6729,8 @@ mod tests {
             .expect("the second day's event");
         assert!(drag_to_chat(&mut rt, row), "no veil while carrying");
         let reply = rt.state.selected_references().reply.expect("quoted");
+        assert!(!drag_to_chat(&mut rt, row), "already quoted");
+        assert_eq!(rt.state.selected_references().reply.as_ref(), Some(&reply));
         assert_eq!(reply.from, crate::composition::ReplyFrom::Island);
         let event = reply.card.as_ref().unwrap();
         assert_eq!(event.title, "合成出差");

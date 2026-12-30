@@ -1295,6 +1295,50 @@ fn team_bot_admin_cannot_edit_meta_on_private_member_threads_and_unnamed_private
 }
 
 #[test]
+fn narrow_header_actions() {
+    let s = State {
+        ready: true,
+        bots: vec![json!({"id":"b1","name":"助手"})],
+        selected: Some("b1".into()),
+        ..State::default()
+    };
+    let mut rt = rune::Runtime::new(
+        s,
+        |s, _| {
+            navigation_header(
+                s,
+                &crate::theme::kit(false),
+                "b1",
+                s.bots.first(),
+                true,
+                390.0,
+            )
+        },
+        (390.0, 200.0),
+        rune::Env::default(),
+    );
+    rt.frame(0.0);
+    assert_eq!(
+        starter_help(&rt, "chat-bot-avatar"),
+        Some(format!("助手, {}", tr("Bot 设置")))
+    );
+    for (ready, busy) in [(true, false), (false, false), (true, true)] {
+        rt.update(|s, _| {
+            s.bots[0]["members"] = json!(["a", "b"]);
+            s.ready = ready;
+            s.busy = busy;
+        });
+        rt.frame(0.0);
+        let heading = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("chat-heading-btn"))
+            .unwrap();
+        assert_eq!(heading.disabled, !ready || busy);
+    }
+}
+
+#[test]
 fn navigation_header_syncs_bookmarks_when_side_panel_is_closed_and_on_narrow() {
     use rune::{Env, Runtime};
 
@@ -1982,6 +2026,32 @@ fn up_arrow_in_empty_composer_edits_latest_editable_user_message() {
     rt.key(KeyEvent::from(Key::Up));
     rt.frame(0.0);
     assert!(!rt.state.editing_current_turn());
+}
+
+#[test]
+fn summary_spoken_facts() {
+    let mut rt = rune::Runtime::new(
+        State::default(),
+        |s, _| {
+            let m = json!({"task_id":"t","activity":{"elapsed_secs":12},
+                "run_steps":[{"kind":"read","status":"done"}]});
+            let k = crate::theme::kit(false);
+            task_summary_indexed(s, &m, &k, None, Some("Review"), None).unwrap()
+        },
+        (380.0, 200.0),
+        rune::Env::default(),
+    );
+    rt.frame(0.0);
+    let header = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("plan-done-t"))
+        .unwrap();
+    let count = genmubot_client_core::i18n::t("{0} 步", &["1"]);
+    assert_eq!(
+        header.label,
+        Some(format!("Review, {}, {count}", duration(12)))
+    );
 }
 
 #[test]

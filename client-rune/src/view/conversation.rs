@@ -377,6 +377,7 @@ fn chat_tools(
             .label(format!("{caption}, {}", tr("成员和名称")))
             .help(format!("{caption}, {}", tr("成员和名称")))
             .focusable(s.ready && !s.busy)
+            .disabled(!s.ready || s.busy)
             .focus_halo(k, crate::theme::radius::SM)
             .radius(crate::theme::radius::SM)
             .px(4.0)
@@ -492,13 +493,13 @@ fn phone_face(
     }
     let id = bot_id.to_owned();
     let label = format!("{name}, {}", tr("Bot 设置"));
-    strip_key(k, "chat-bot-avatar", label, 32.0, false, (glyph, FACE))
-        .help(name)
-        .on_press(move |s: &mut State| {
+    strip_key(k, "chat-bot-avatar", label, 32.0, false, (glyph, FACE)).on_press(
+        move |s: &mut State| {
             if s.selected.as_deref() == Some(id.as_str()) {
                 super::bot_details::open(s, &id, settings_width);
             }
-        })
+        },
+    )
 }
 
 /// The Bot's face in the toolbar.
@@ -2019,6 +2020,7 @@ pub(super) fn task_summary_indexed(
     }
     if expandable {
         let flag = key.clone();
+        let title = fields.join(", ");
         header = super::icon_key::keeps_typing(header, super::quota::PHONE)
             .role("button")
             .label(match question {
