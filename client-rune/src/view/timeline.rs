@@ -2817,14 +2817,15 @@ pub(super) fn tools_menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
             })
             .icon(&icons::REPLY)
             .item_tx("message-copy", tr("复制"), |s, tx| {
-                let picked = s
-                    .message_menu
-                    .as_ref()
-                    .and_then(|menu| menu.selected.clone());
-                if let Some(text) =
-                    picked.or_else(|| tools_target(s).map(|(_, message)| message_text(message)))
-                {
-                    tx.copy(text);
+                if let Some((menu, message)) = tools_target(s) {
+                    let text = menu
+                        .selected
+                        .clone()
+                        .unwrap_or_else(|| message_text(message));
+                    if !text.is_empty() {
+                        tx.copy(text);
+                        s.mark_copied(&format!("message-copy-{}", menu.entry));
+                    }
                     super::panels::close(s);
                 }
             })

@@ -68,6 +68,20 @@ fn commander_room_proposal_needs_confirmation_and_fits_the_composer() {
 }
 
 #[test]
+fn board_shows_completed_ratio() {
+    for (width, phase, ratio) in [(480., "running", "1/4"), (1180., "done", "4/4")] {
+        let rt = open((width, 800.), phase);
+        let count = format!("{ratio} {}", tr("已完成"));
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some(count.as_str())),
+            "{width}pt board missing {count}"
+        );
+    }
+}
+
+#[test]
 fn opening_from_the_collaboration_list_keeps_whole_lanes_in_view() {
     for (width, visible) in [(1440., 5), (1180., 3), (390., 2), (320., 1)] {
         let mut rt = open((width, 900.), "running");

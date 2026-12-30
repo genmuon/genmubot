@@ -73,6 +73,21 @@ fn an_unknown_write_cannot_name_its_own_confirmation() {
 }
 
 #[test]
+fn unknown_approvals_stay_neutral() {
+    for (connector, method, path, verb) in [
+        ("custom-0123456789ab", "TOOL", "/create_page", "新建页面"),
+        (COMPANY_SPACE, "POST", "/space/other", "保存"),
+    ] {
+        let rt = runtime(json!({
+            "id":"u","connector":connector,"status":"pending","payload_hash":"hash",
+            "request":{"method":method,"path":path,"body":{"path":"Drafts","title":"Record"}}
+        }));
+        assert!(words(&rt, "approve-u").contains(&tr("批准执行")), "{path}");
+        assert!(!words(&rt, "approval-target").contains(&tr(verb)), "{path}");
+    }
+}
+
+#[test]
 fn only_a_completed_company_save_opens_the_original() {
     for (status, path, opens) in [
         ("executed", "/space/write", true),
@@ -1211,6 +1226,36 @@ fn connector_target_and_mail_delete_render_before_decision() {
             .unwrap_or_default()
             .contains("DELETE")
     );
+}
+
+#[test]
+fn partial_mail_keeps_the_count() {
+    let mut state = State::default();
+    let mut mailbox = Mailbox::default();
+    mailbox.pages.insert(
+        mailbox.key(),
+        Page {
+            list: vec![Summary {
+                id: "7".into(),
+                subject: Some("Weekly".into()),
+                ..Summary::default()
+            }],
+            ..Page::default()
+        },
+    );
+    state.mail.boxes.insert("box".into(), mailbox);
+    let mut rt = runtime_in(
+        state,
+        json!({"id":"a","connector":"mail","status":"pending","payload_hash":"h",
+            "request":{"method":"DELETE","path":"/box/messages/7,8"}}),
+    );
+    rt.set_viewport((375., 800.), 1.);
+    rt.frame(0.);
+    rt.settle_all();
+    rt.frame(0.);
+    let shown = words(&rt, "approval-mail-change");
+    assert!(shown.iter().any(|word| word == "Weekly"));
+    assert!(shown.contains(&t("{0} 封邮件", &["2"])), "{shown:?}");
 }
 
 #[test]

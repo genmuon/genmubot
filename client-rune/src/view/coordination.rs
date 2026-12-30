@@ -755,7 +755,7 @@ pub(super) fn content(
     let n = tasks.iter().filter(|t| t["status"] == "completed").count();
     let count = reporting(p)
         .map(tr)
-        .unwrap_or_else(|| format!("{n}\u{2003}{}\u{2003}{}", tasks.len(), tr("已完成")));
+        .unwrap_or_else(|| format!("{n}/{} {}", tasks.len(), tr("已完成")));
     let heading = header(s, k, p, width, &count, n as f32 / tasks.len() as f32);
     let page = col()
         .key("coord-work")

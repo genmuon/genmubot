@@ -1375,10 +1375,16 @@ fn contact_list(
     } else {
         (0, 0)
     };
-    let batch_confirm = s
-        .waiting_batch_confirm
-        .as_ref()
-        .map(|(mode, items)| (mode.as_str(), items.len()));
+    // Both trays can arm a batch of the same size with different targets.
+    let batch_confirm = s.waiting_batch_confirm.as_ref().map(|(mode, items)| {
+        let mut fp = FastFingerprint::new();
+        for item in items {
+            fp.str(&item.id);
+            fp.str(&item.payload_hash);
+            fp.str(item.bot.as_deref().unwrap_or_default());
+        }
+        (mode.as_str(), fp.finish())
+    });
     list.virtual_rows_version((
         (rows_version, count, start, in_team, narrow, width.to_bits()),
         (
@@ -1735,6 +1741,46 @@ pub(crate) fn batch_approve_eligible(action: &Value) -> bool {
     }
 }
 
+/// The two trays can be open together. Keep the original targets even if more arrive.
+fn tray_confirmation(
+    s: &State,
+    rooms: bool,
+) -> Option<&(String, Vec<crate::model::BatchActionItem>)> {
+    let batch @ (mode, items) = s.waiting_batch_confirm.as_ref()?;
+    let approve = match mode.as_str() {
+        "approve" => true,
+        "reject" => false,
+        _ => return None,
+    };
+    let eligible = |item: &crate::model::BatchActionItem| {
+        s.waiting.iter().any(|action| {
+            if action["id"] != item.id
+                || action["payload_hash"] != item.payload_hash
+                || !action_pending(action)
+                || action["connector"] == "question"
+                || (approve && !batch_approve_eligible(action))
+            {
+                return false;
+            }
+            let home = waiting_home(action);
+            let bot = action.str_nonempty("bot_id").unwrap_or(home);
+            let team = s
+                .bots
+                .iter()
+                .find(|b| b["id"] == bot && b["team"].is_object());
+            item.bot.as_deref() == team.map(|_| bot)
+                && s.bots.iter().any(|b| {
+                    b["id"] == home
+                        && b["members"].is_array() == rooms
+                        && b["hidden"] != true
+                        && b["deleted"] != true
+                })
+                && (rooms || !approval_outside_chat(s, action))
+        })
+    };
+    (items.len() >= 2 && items.iter().all(eligible)).then_some(batch)
+}
+
 fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
     let group_key = if rooms {
         ROOMS_WAITING_TRAY_GROUP
@@ -1750,6 +1796,13 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
         "rooms-waiting-tray-item"
     } else {
         "waiting-tray-item"
+    };
+    let batch_key = |name: &str| {
+        if rooms {
+            format!("rooms-waiting-batch-{name}")
+        } else {
+            format!("waiting-batch-{name}")
+        }
     };
     let pane = if rooms { COLLAB } else { BOT };
     let open = !s.folded_groups.contains(group_key);
@@ -1789,7 +1842,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
         .on_press(move |s: &mut State| {
             if !s.folded_groups.remove(group_key) {
                 s.folded_groups.insert(group_key.into());
-                if !rooms {
+                if tray_confirmation(s, rooms).is_some() {
                     s.waiting_batch_confirm = None;
                 }
             }
@@ -1838,12 +1891,12 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
             .unwrap_or("Bot")
             .to_owned();
         let summary = tray_action_summary(s, action);
-        let a11y_label = format!("{bot_name}: {summary}");
+        let a11y_label = format!("{bot_name}, {summary}");
         card = card
             .child(crate::theme::hairline(k))
             .child(super::list_row::boxed(
                 k,
-                col()
+                row()
                     .key(format!("{item_prefix}-{id}"))
                     .role("button")
                     .label(a11y_label)
@@ -1852,19 +1905,19 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
                     .min_h(28.0)
                     .px(TRAY_PAD)
                     .py(6.0)
-                    .gap(2.0)
-                    .child(
+                    .gap(8.0)
+                    .center_y()
+                    .child(super::titled(
+                        k,
                         text(bot_name)
                             .font(font(k, 12.0, 600.0))
                             .color(k.c.text_base)
-                            .max_lines(1),
-                    )
-                    .child(
-                        text(summary)
-                            .font(font(k, 12.0, 400.0))
-                            .color(k.c.text_muted)
-                            .max_lines(1),
-                    )
+                            .max_lines(1)
+                            .truncate(),
+                        &summary,
+                        k.c.text_muted,
+                    ))
+                    .child(mark(super::disclosure_chevron(k, false)))
                     .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                         reveal_from(s, pane);
                         // A click in the chat already open should scroll to the actual question
@@ -1891,12 +1944,11 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
     }
     if decidable_reject_items.len() >= 2 {
         let disabled = !s.ready || s.busy;
-        let confirm = s.waiting_batch_confirm.as_ref().filter(|(mode, items)| {
-            matches!(mode.as_str(), "approve" | "reject") && !items.is_empty()
-        });
         card = card.child(crate::theme::hairline(k));
-        if let Some((mode, snapshot_items)) = confirm {
+        if let Some(snapshot) = tray_confirmation(s, rooms) {
+            let (mode, snapshot_items) = snapshot;
             let approve = mode == "approve";
+            let armed = snapshot.clone();
             let prompt = if approve {
                 genmubot_client_core::i18n::t(
                     "确认全部批准 {0} 项？",
@@ -1910,14 +1962,14 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
             };
             card = card.child(
                 col()
-                    .key("waiting-batch-confirm-bar")
+                    .key(batch_key("confirm-bar"))
                     .w_full()
                     .px(TRAY_PAD)
                     .py(8.0)
                     .gap(6.0)
                     .child(
                         text(prompt)
-                            .key("waiting-batch-confirm-prompt")
+                            .key(batch_key("confirm-prompt"))
                             .font(font(k, 12.0, 500.0))
                             .color(if approve {
                                 k.c.text_base
@@ -1936,62 +1988,46 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
                                 s,
                                 k,
                                 rune_kit::ButtonVariant::Ghost,
-                                "waiting-batch-cancel",
+                                &batch_key("cancel"),
                                 "取消",
                                 disabled,
-                                |s| {
-                                    s.waiting_batch_confirm = None;
+                                move |s| {
+                                    if tray_confirmation(s, rooms).is_some() {
+                                        s.waiting_batch_confirm = None;
+                                    }
                                 },
                             ))
-                            .child(if approve {
-                                super::panels::beside_chat(
-                                    s,
-                                    k,
-                                    rune_kit::ButtonVariant::Submit,
-                                    "waiting-batch-confirm",
-                                    "全部批准",
-                                    disabled,
-                                    |s| {
-                                        let Some((mode, items)) = s.waiting_batch_confirm.take()
-                                        else {
-                                            return;
-                                        };
-                                        if s.ready && !s.busy && !items.is_empty() {
-                                            s.dispatch(Action::BatchActions {
-                                                items,
-                                                approve: mode == "approve",
-                                            });
-                                        }
-                                    },
-                                )
-                            } else {
-                                super::panels::beside_chat(
-                                    s,
-                                    k,
-                                    rune_kit::ButtonVariant::Neutral,
-                                    "waiting-batch-confirm",
-                                    "全部拒绝",
-                                    disabled,
-                                    |s| {
-                                        let Some((mode, items)) = s.waiting_batch_confirm.take()
-                                        else {
-                                            return;
-                                        };
-                                        if s.ready && !s.busy && !items.is_empty() {
-                                            s.dispatch(Action::BatchActions {
-                                                items,
-                                                approve: mode == "approve",
-                                            });
-                                        }
-                                    },
-                                )
-                            }),
+                            .child(super::panels::beside_chat(
+                                s,
+                                k,
+                                if approve {
+                                    rune_kit::ButtonVariant::Submit
+                                } else {
+                                    rune_kit::ButtonVariant::Neutral
+                                },
+                                &batch_key("confirm"),
+                                if approve {
+                                    "全部批准"
+                                } else {
+                                    "全部拒绝"
+                                },
+                                disabled,
+                                move |s| {
+                                    if s.ready
+                                        && !s.busy
+                                        && tray_confirmation(s, rooms) == Some(&armed)
+                                        && let Some((_, items)) = s.waiting_batch_confirm.take()
+                                    {
+                                        s.dispatch(Action::BatchActions { items, approve });
+                                    }
+                                },
+                            )),
                     ),
             );
         } else {
             let reject_items = decidable_reject_items;
             let mut actions_row = row()
-                .key("waiting-batch-actions")
+                .key(batch_key("actions"))
                 .w_full()
                 .px(TRAY_PAD)
                 .py(8.0)
@@ -2002,7 +2038,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
                     s,
                     k,
                     rune_kit::ButtonVariant::Neutral,
-                    "waiting-batch-reject",
+                    &batch_key("reject"),
                     "全部拒绝",
                     disabled,
                     move |s| {
@@ -2015,7 +2051,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
                     s,
                     k,
                     rune_kit::ButtonVariant::Submit,
-                    "waiting-batch-approve",
+                    &batch_key("approve"),
                     "全部批准",
                     disabled,
                     move |s| {
@@ -3677,6 +3713,93 @@ mod tests {
         assert!(rt.state.search.location.is_none());
         tap(&mut rt, "waiting-tray-item-secret");
         assert_eq!(rt.state.thread.as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn waiting_batch_confirmation_stays_in_its_own_tray() {
+        let mut s = waiting_state();
+        s.bots.push(json!({
+            "id":"room", "name":"Room", "members":["alpha","beta"], "pending_actions":2
+        }));
+        for (index, id) in ["r1", "r2"].into_iter().enumerate() {
+            let mut action = s.waiting[index].clone();
+            action["id"] = json!(id);
+            action["home"] = json!("room");
+            s.waiting.push(action);
+        }
+        let mut rt = Runtime::new(s, crate::view::view, (1180., 800.), Env::new(false, 1.));
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        tap(&mut rt, "waiting-batch-approve");
+        tap(&mut rt, "island-bookmark-collaboration");
+        assert!(rt.find("waiting-tray-item-a1").is_some());
+        assert!(rt.find("rooms-waiting-tray-item-r1").is_some());
+        assert_eq!(
+            rt.elements()
+                .iter()
+                .filter(|e| e
+                    .key
+                    .as_deref()
+                    .is_some_and(|k| k.ends_with("waiting-batch-confirm")))
+                .count(),
+            1,
+            "opening the other tray must not offer the same confirmation twice"
+        );
+        tap(&mut rt, "rooms-waiting-tray-toggle");
+        assert!(rt.find("waiting-batch-confirm").is_some());
+        tap(&mut rt, "rooms-waiting-tray-toggle");
+        tap(&mut rt, "rooms-waiting-batch-approve");
+        assert!(rt.find("waiting-batch-confirm").is_none());
+        assert!(rt.find("waiting-batch-approve").is_some());
+        assert!(
+            !rt.state
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::BatchActions { .. }))
+        );
+        tap(&mut rt, "rooms-waiting-batch-confirm");
+        assert!(matches!(
+            rt.state.actions.iter().find(|a| matches!(a, Action::BatchActions { .. })),
+            Some(Action::BatchActions { items, approve: true })
+                if items.len() == 2 && items[0].id == "r1" && items[1].id == "r2"
+        ));
+    }
+
+    #[test]
+    fn waiting_tray_row_names_its_target_and_opens_it_from_the_keyboard() {
+        let s = waiting_state();
+        let name = s.bots[1]["name"].as_str().unwrap();
+        let label = format!("{name}, {}", tray_action_summary(&s, &s.waiting[1]));
+        let mut rt = Runtime::new(
+            s,
+            |s, _| {
+                sidebar(s, &crate::theme::kit(false), false, 280.)
+                    .w_full()
+                    .h_full()
+            },
+            (280., 720.),
+            Env::new(false, 1.),
+        );
+        rt.set_full_keyboard_access(true);
+        rt.frame(0.);
+        rt.update(|_, tx| tx.focus("waiting-tray-item-a2", true));
+        rt.frame(0.);
+        let row = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("waiting-tray-item-a2"))
+            .unwrap();
+        assert_eq!(row.role, "button");
+        assert_eq!(row.label.as_deref(), Some(label.as_str()));
+        assert!(row.focused);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Text(" ".into()),
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.);
+        assert_eq!(rt.state.selected.as_deref(), Some("beta"));
+        assert_eq!(rt.state.thread.as_deref(), Some("thread-42"));
     }
 
     #[test]

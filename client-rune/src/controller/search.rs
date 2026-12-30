@@ -107,6 +107,10 @@ fn poll_find(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     };
     let changed = !same;
     if changed {
+        // Keep any history read in flight, but drop its destination and old highlight.
+        state.search.location = None;
+        state.search.highlight = None;
+        state.search.highlight_card = None;
         state.search.find.hits = None;
         state.search.find.due = valid.as_ref().map(|_| now + DEBOUNCE.as_secs_f64());
         state.search.find.read = valid.map(|scope| {
@@ -1003,6 +1007,18 @@ mod tests {
         assert!(rt.state.search.highlight.is_some_and(|(id, _)| id == 4));
         assert_visible_hit(&rt, "message-4");
         assert_eq!(rt.state.composer.text, "unfinished");
+        assert!(rt.state.error.is_none());
+
+        // The same page can still arrive after the reader has changed the search.
+        let mut rt = find_chat(None, (1180.0, 800.0));
+        open_find(&mut rt);
+        found_in(&mut rt, "天气", &[5]);
+        let reads = older_reads(&rt.state);
+        found_in(&mut rt, "预报", &[]);
+        page(&mut rt, reads[0].clone());
+        assert_eq!(rt.state.messages.len(), 67);
+        assert!(rt.state.search.location.is_none());
+        assert!(rt.state.search.highlight.is_none());
         assert!(rt.state.error.is_none());
 
         // A page that comes after the bar closed is kept without a jump or an error.

@@ -638,15 +638,17 @@ fn tool_name(path: &str) -> Option<String> {
     }))
 }
 
+fn use_tool(path: &str) -> String {
+    t(
+        "使用工具 {0}",
+        &[&path.trim_start_matches('/').replace('_', " ")],
+    )
+}
+
 /// What a request does, as one verb. A widget's own confirm card says it the same way.
 pub(in crate::view) fn doing(method: &str, path: &str) -> String {
     match method {
-        "TOOL" => tool_name(path).unwrap_or_else(|| {
-            t(
-                "使用工具 {0}",
-                &[&path.trim_start_matches('/').replace('_', " ")],
-            )
-        }),
+        "TOOL" => tool_name(path).unwrap_or_else(|| use_tool(path)),
         "POST" => tr("提交"),
         "PUT" | "PATCH" => tr("修改"),
         "DELETE" => tr("删除"),
@@ -1612,15 +1614,16 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
         "账号",
         value(action, "connector_account"),
     );
-    if id == COMPANY_SPACE {
-        let change = &request["body"];
-        let operation = match path {
-            "/space/table" => "修改",
-            "/space/delete" => "删除",
-            "/space/move" if change["to"].is_string() => "移动",
-            "/space/move" => "重命名",
-            _ => "保存",
-        };
+    let change = &request["body"];
+    let operation = match (id, path) {
+        (COMPANY_SPACE, "/space/write") => Some("保存"),
+        (COMPANY_SPACE, "/space/table") => Some("修改"),
+        (COMPANY_SPACE, "/space/delete") => Some("删除"),
+        (COMPANY_SPACE, "/space/move") if change["to"].is_string() => Some("移动"),
+        (COMPANY_SPACE, "/space/move") => Some("重命名"),
+        _ => None,
+    };
+    if let Some(operation) = operation {
         for (key, caption) in [("to", "移动到…"), ("name", "名称")] {
             if let Some(val) = change[key].as_str() {
                 rows.fact(
@@ -1860,10 +1863,22 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
     };
     // A letter or a change says in words what it does; its path is a mailbox's inner name.
     let summed_up = is_letter || gmail_send || change.is_some();
+    // An added service can choose the very same tool name as a built-in one.
+    let unverified_tool = method == "TOOL"
+        && !s
+            .boot
+            .list("connectors")
+            .iter()
+            .any(|entry| entry["id"] == id && entry["custom"].is_null());
     let detail = if summed_up {
         (!name.is_empty()).then(|| label(name, k).key("approval-target"))
     } else {
-        Some(label(doing(method, path), k).key("approval-target"))
+        let description = if unverified_tool {
+            use_tool(path)
+        } else {
+            doing(method, path)
+        };
+        Some(label(description, k).key("approval-target"))
     };
     let brand = if id == "mail" {
         rune::icon(&super::super::panels::icons::MAIL, 20.0).color(k.c.icon_base)
@@ -1897,7 +1912,7 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
             title.clone()
         };
         Some((verb, t("{0} 封邮件", &[&change.count.to_string()])))
-    } else if method == "TOOL" {
+    } else if method == "TOOL" && !unverified_tool {
         tool_name(path).map(|verb| (verb, value(body, "title").to_owned()))
     } else {
         None
@@ -2791,14 +2806,17 @@ impl MailChange {
                 more: from.map(|from| (String::new(), from)).into_iter().collect(),
             })
             .collect();
+        let mut name = tr("邮件");
         if letters.is_empty() {
             letters.push(Said {
                 words: t("{0} 封邮件", &[&self.count.to_string()]),
                 more: Vec::new(),
             });
+        } else if letters.len() < self.count {
+            name = t("{0} 封邮件", &[&self.count.to_string()]);
         }
         let mail = Fact {
-            name: tr("邮件"),
+            name,
             said: letters,
         };
         let facts = [
