@@ -594,13 +594,14 @@ pub(super) fn overlay(s: &State, d: &Data, doc: &Doc) -> Option<El> {
     let key = d.key.clone();
     Some(
         crate::theme::surface(
-            crate::view::clip_inside(menu.build(k), [crate::theme::corner(s, 17); 4]),
+            crate::view::clip_inside(menu.rows(k), [crate::theme::corner(s, 17); 4]),
             s,
             k,
             17,
         )
         .key("sheet-menu")
         .role("menu")
+        .focus_group()
         .label(tr(label))
         .w(size[0])
         .h(size[1])

@@ -168,6 +168,12 @@ the same sidebar and workbench state. Its conversations live in the right panel,
 name in Overview. A narrow window opens the same list directly from the right panel key.
 The conversation field and other selects share the same 32pt trigger and menu rows.
 
+Expose one named menu to screen readers. Keep its rows in a focus group. A tap on the
+backdrop can close the menu without making the backdrop a button. The same applies to
+empty space that moves the caret in an editor. With a menu open, narrow the window until
+its trigger disappears. Keep the commands reachable in a bottom sheet or dismiss the
+menu and release the underlying controls.
+
 One colour theme sets every colour of the interface (`theme::THEMES`). A theme is a paper and an
 accent; `Tones` derives the page, sheets, words, icons, keys, switches and page light from the
 two, at the same lightness in every theme. The light mode (system, dark, light) and the texture

@@ -326,14 +326,12 @@ impl<S: 'static> Menu<S> {
     }
 
     pub fn build(self, k: &Kit) -> El {
-        // Up and Down move between the items and wrap; the modal layer focuses the first one.
-        let mut list = col()
-            .key("menu-list")
-            .role("menu")
-            .focus_group()
-            .w_full()
-            .padding(PAD)
-            .gap(self.gap);
+        self.rows(k).role("menu").focus_group()
+    }
+
+    // A surrounding menu surface owns both the accessible name and the keyboard focus group.
+    pub(super) fn rows(self, k: &Kit) -> El {
+        let mut list = col().key("menu-list").w_full().padding(PAD).gap(self.gap);
         let row_height = self.row;
         let cap = self.cap;
         let linger = self.linger.clone();

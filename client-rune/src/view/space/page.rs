@@ -2597,11 +2597,13 @@ fn code(k: &Kit, path: &str, editor: Option<&Editor>, r: &Replica, words: &str) 
     if editor.is_some_and(|ed| !ed.block.focused) {
         let path = path.to_owned();
         // A press below the last line writes at the end.
-        card = card.on_press(move |s: &mut State| {
-            if let Some(ed) = s.pages.get_mut(&path) {
-                enter(ed, (0, ed.edit.text.len()));
-            }
-        });
+        card = card
+            .on_press(move |s: &mut State| {
+                if let Some(ed) = s.pages.get_mut(&path) {
+                    enter(ed, (0, ed.edit.text.len()));
+                }
+            })
+            .role("group");
     }
     col()
         .key("page-code")

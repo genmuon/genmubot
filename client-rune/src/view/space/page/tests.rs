@@ -1120,6 +1120,13 @@ fn a_press_below_the_code_writes_at_its_end() {
         Env::new(false, 1.0),
     );
     rt.frame(0.0);
+    let nodes = rt.accessibility_tree().nodes;
+    assert!(nodes.iter().any(|(_, node)| {
+        node.author_id() == Some("page-field") && node.label() == Some("a.json")
+    }));
+    assert!(nodes.iter().all(|(_, node)| {
+        node.role() != rune::rune_a11y::Role::Button || node.label().is_some_and(|s| !s.is_empty())
+    }));
     let (x, y) = rt.find("page-code").unwrap();
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);

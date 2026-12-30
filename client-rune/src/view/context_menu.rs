@@ -210,7 +210,7 @@ impl TextMenu {
                 .scroll(rune::ScrollSpec {
                     stick_bottom: false,
                 })
-                .child(menu.build(k)),
+                .child(menu.rows(k)),
         );
         let radius = [crate::theme::corner(look, 10); 4];
         let cancel = move |s: &mut S, tx: &mut Tx| {
@@ -222,11 +222,13 @@ impl TextMenu {
                 .absolute(0.0, 0.0)
                 .size(view[0], view[1])
                 .on_press(cancel)
+                .role("presentation")
                 .modal_tx(true, cancel)
                 .child(
                     crate::theme::surface(super::clip_inside(list, radius), look, k, 10)
                         .key("standard-text-menu")
                         .role("menu")
+                        .focus_group()
                         .label(tr("菜单"))
                         .absolute(left, top)
                         .size(width, height),
@@ -518,6 +520,7 @@ mod tests {
                     let (w, h) = cx.window_size();
                     let field = rune::text_input(&s.composer, crate::theme::font(&k, 13., 400.))
                         .key("input")
+                        .label("Message")
                         .size(160., 32.)
                         .on_edit(|s: &mut State| &mut s.composer);
                     el().child(field)
@@ -534,6 +537,17 @@ mod tests {
             rt.secondary_down(x, y);
             rt.secondary_up(x, y);
             rt.frame(0.);
+            let nodes = rt.accessibility_tree().nodes;
+            let mut menus = nodes
+                .iter()
+                .filter(|(_, n)| n.role() == rune::rune_a11y::Role::Menu);
+            let (_, menu) = menus.next().expect("text menu");
+            assert_eq!(menu.label(), Some(tr("菜单").as_str()));
+            assert!(menus.next().is_none());
+            assert!(!nodes.iter().any(|(_, n)| {
+                n.author_id() == Some("standard-text-menu-layer")
+                    && n.role() == rune::rune_a11y::Role::Button
+            }));
             let (x, y) = rt.find("standard-text-menu").unwrap();
             rt.wheel(x, y, -400.);
             rt.frame(0.);

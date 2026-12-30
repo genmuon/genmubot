@@ -2629,7 +2629,7 @@ fn overlay(s: &State, k: &Kit, data: &Rows) -> Option<El> {
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
-            .child(list.build(k)),
+            .child(list.rows(k)),
     );
     let path = path.to_owned();
     Some(
@@ -2641,6 +2641,7 @@ fn overlay(s: &State, k: &Kit, data: &Rows) -> Option<El> {
         )
         .key("grid-menu")
         .role("menu")
+        .focus_group()
         .label(tr(label))
         .w(size[0])
         .h(size[1])
