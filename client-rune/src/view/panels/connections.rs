@@ -39,7 +39,7 @@ enum Kind {
     Wait,
     /// A server of the owner's own, by its address or local command. Its id comes back from the server.
     Add,
-    /// Batch import of personal MCP servers from a Claude Desktop / Cursor JSON config.
+    /// Import server definitions from a JSON object containing mcpServers.
     Import,
 }
 
@@ -452,6 +452,11 @@ fn credential_fields(item: &Value) -> &[Value] {
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default()
+}
+
+// A token may be optional for browser sign-in, but the token form cannot save an empty draft.
+fn optional_credential(item: &Value, field: &Value) -> bool {
+    field["optional"] == true && credential_fields(item).len() > 1
 }
 
 fn oauth_client(item: &Value) -> bool {
@@ -2033,7 +2038,7 @@ fn credential_form(s: &State, k: &Kit, item: &Value, phone: bool) -> El {
         rows.push(super::super::field::field(
             k,
             label,
-            field["optional"] == true,
+            optional_credential(item, field),
             input.key(name),
         ));
     }
@@ -2076,7 +2081,8 @@ fn save_or_ask(s: &mut State) {
                 .edits
                 .get(key)
                 .is_none_or(|edit| edit.text.trim().is_empty());
-            let needed = field["optional"] != true && (field["filled"] != true || !typed(s));
+            let needed =
+                !optional_credential(item, field) && (field["filled"] != true || !typed(s));
             (blank && needed).then(|| (key.to_owned(), field["multiline"] == true))
         })
     });
@@ -2359,10 +2365,11 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
     if let Some(notice) = state.notice.as_deref() {
         body = body.child(crate::view::notice::success(k, notice).key("connection-notice"));
     }
-    for error in [item["error"].as_str(), state.error.as_deref()]
-        .into_iter()
-        .flatten()
-    {
+    let latest = state.error.as_deref();
+    let saved = item
+        .str_nonempty("error")
+        .filter(|error| Some(*error) != latest);
+    for error in [saved, latest].into_iter().flatten() {
         body = body.child(crate::view::notice::danger(k, error));
     }
     let mut help = ((keyed && !connected) || editing_oauth)
@@ -2786,10 +2793,7 @@ fn add_form(s: &State, k: &Kit, width: f32) -> El {
         }
         AddMode::Json => {
             let example = r#"{"mcpServers": {"playwright": {"command": "npx", "args": ["-y", "@playwright/mcp@latest"]}}}"#;
-            let placeholder = format!(
-                "{}\n{example}",
-                tr("粘贴 Claude Desktop / Cursor 格式的 JSON（包含 mcpServers）")
-            );
+            let placeholder = format!("{}\n{example}", tr("粘贴包含 mcpServers 的 JSON"));
             fields.push(
                 add_textarea_field(
                     s,
@@ -2859,7 +2863,7 @@ fn repositories(s: &State, k: &Kit) -> El {
 
 fn confirm(s: &State, k: &Kit, item: &Value) -> El {
     let working = s.connections.pending.is_some();
-    let name = item["name"].as_str().unwrap_or_default();
+    let name = t_server(item["name"].as_str().unwrap_or_default());
     let custom = own(item);
     let title = t(
         if custom {
@@ -2867,16 +2871,24 @@ fn confirm(s: &State, k: &Kit, item: &Value) -> El {
         } else {
             "断开 {0}？"
         },
-        &[name],
+        &[&name],
     );
     let words = tr(if item["vault"] == "google" {
         "Gmail、云端硬盘和日历会一起断开，主服务器上的授权会删除。"
     } else {
         "主服务器上的授权会删除，Bot 不能再用它。"
     });
-    crate::view::confirm_dialog::Confirm::ask(
-        k,
-        (&title, &words, &tr(if custom { "移除" } else { "断开" })),
+    use crate::view::confirm_dialog::{Confirm, consequence};
+    let account = item
+        .str_nonempty("account")
+        .filter(|_| item["status"] == "connected");
+    let body = col()
+        .w_full()
+        .gap(8.0)
+        .children(account.map(|account| consequence(k, account.to_owned())))
+        .child(consequence(k, words));
+    Confirm::body(
+        (&title, body, &tr(if custom { "移除" } else { "断开" })),
         (
             "connection-disconnect-cancel",
             "connection-disconnect-confirm",

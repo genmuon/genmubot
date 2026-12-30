@@ -2483,7 +2483,7 @@
     "粗体": "Gras",
     "粘贴": "Coller",
     "粘贴 API Key": "Coller la clé API",
-    "粘贴 Claude Desktop / Cursor 格式的 JSON（包含 mcpServers）": "Collez une configuration JSON au format Claude Desktop / Cursor (avec mcpServers)",
+    "粘贴包含 mcpServers 的 JSON": "Collez le JSON contenant mcpServers",
     "粘贴 Express API Key 或 GCP 服务账号 JSON": "Coller une clé API Express ou un JSON de compte de service GCP",
     "粘贴 Google AI Studio API Key": "Coller la clé API Google AI Studio",
     "粘贴从其他 AI 导出的记忆": "Collez la mémoire exportée d'une autre IA",

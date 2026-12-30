@@ -2483,7 +2483,7 @@
     "粗体": "太字",
     "粘贴": "貼り付け",
     "粘贴 API Key": "API Key を貼り付け",
-    "粘贴 Claude Desktop / Cursor 格式的 JSON（包含 mcpServers）": "Claude Desktop / Cursor 形式の JSON（mcpServers を含む）を貼り付け",
+    "粘贴包含 mcpServers 的 JSON": "mcpServers を含む JSON を貼り付けてください",
     "粘贴 Express API Key 或 GCP 服务账号 JSON": "Express API Key または GCP サービスアカウント JSON を貼り付け",
     "粘贴 Google AI Studio API Key": "Google AI Studio API Key を貼り付け",
     "粘贴从其他 AI 导出的记忆": "他の AI から書き出した記憶を貼り付け",

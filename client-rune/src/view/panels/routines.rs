@@ -999,6 +999,12 @@ pub(super) fn list(s: &State, k: &Kit, width: f32) -> El {
         .filter(|r| matches_filter(r, s.routines.filter))
         .collect();
 
+    if eligible_bots(s).is_empty() {
+        body = body.child(super::super::empty_note(k, "暂无可创建定时任务的 Bot"));
+        if filtered.is_empty() && s.routines.filter == Filter::All {
+            return body;
+        }
+    }
     if filtered.is_empty() {
         let empty = match s.routines.filter {
             Filter::All => "还没有定时任务",
@@ -2146,6 +2152,33 @@ mod tests {
                 && body["name"] == "早报整理 v2"
                 && body["schedule"] == "15 8 * * *"
         )));
+    }
+
+    #[test]
+    fn no_routine_bot_is_explained_without_hover() {
+        let mut s = sample_state();
+        s.bots
+            .retain(|bot| bot["members"].is_array() || !bot["special"].is_null());
+        let mut rt = Runtime::new(s, render, (360., 800.), Env::new(false, 1.));
+        let reason = tr("暂无可创建定时任务的 Bot");
+        let explained = |rt: &mut Runtime<State>| {
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            rt.elements()
+                .into_iter()
+                .any(|e| e.text.as_ref() == Some(&reason))
+        };
+        assert!(explained(&mut rt));
+        assert!(rt.find("routines-card-r-daily").is_some());
+        rt.update(|s, _| {
+            s.panel_cache.insert(PATH.into(), json!({"routines":[]}));
+        });
+        assert!(explained(&mut rt));
+        rt.update(|s, _| s.bots.push(json!({"id":"bot-a", "name":"小助"})));
+        assert!(!explained(&mut rt));
+        tap(&mut rt, "routines-new");
+        assert!(rt.state.routines.form.is_some());
     }
 
     #[test]

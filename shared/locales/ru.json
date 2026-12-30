@@ -2483,7 +2483,7 @@
     "粗体": "Жирный",
     "粘贴": "Вставить",
     "粘贴 API Key": "Вставьте API-ключ",
-    "粘贴 Claude Desktop / Cursor 格式的 JSON（包含 mcpServers）": "Вставьте JSON в формате Claude Desktop / Cursor (с mcpServers)",
+    "粘贴包含 mcpServers 的 JSON": "Вставьте JSON с полем mcpServers",
     "粘贴 Express API Key 或 GCP 服务账号 JSON": "Вставьте Express API Key или JSON сервисного аккаунта GCP",
     "粘贴 Google AI Studio API Key": "Вставьте API-ключ Google AI Studio",
     "粘贴从其他 AI 导出的记忆": "Вставьте память из другого ИИ",
