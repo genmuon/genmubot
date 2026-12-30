@@ -35,6 +35,17 @@ fn poll_once(state: &mut State) {
 }
 
 #[test]
+fn review_done_expiry_redraws() {
+    let (mut s, _commands, _events) = connected();
+    s.review_done_until = Some(Instant::now() + Duration::from_secs(30));
+    poll_once(&mut s);
+    assert!(!poll_updates(&mut s, 0.0, &mut Tx::default()));
+    s.review_done_until = Some(Instant::now());
+    assert!(poll_updates(&mut s, 0.0, &mut Tx::default()));
+    assert!(s.review_done_until.is_none());
+}
+
+#[test]
 fn compact_drop_waits_for_the_current_draft_and_resumes_only_once() {
     for case in ["ok", "changed", "error", "full"] {
         let mut s = State::default();
@@ -508,6 +519,18 @@ fn checklist_tracks_real_replies_and_keeps_the_result_outside_its_history() {
         assert!(rt.find(&format!("{id}-item-1")).is_some());
         update(&mut rt, 2);
         assert_eq!(rt.state.motion.landing.contains_key("report"), !reduced);
+        if width == 1180.0 {
+            let list = format!("{id}-list");
+            assert!(rt.find(&list).is_some());
+            rt.set_system_reduced_motion(true);
+            rt.frame(0.0);
+            assert!(rt.find(&list).is_none());
+            assert!(rt.find(id).is_some());
+            rt.update_if(|s, tx| crate::view::poll_motion(s, 0.0, tx));
+            rt.set_system_reduced_motion(false);
+            rt.frame(0.0);
+            assert!(rt.find(&list).is_none());
+        }
         for _ in 0..50 {
             rt.frame(0.02);
         }

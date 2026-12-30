@@ -107,6 +107,7 @@ impl Reply<'_> {
                     json!({
                         "created_at": anchor.map(|(_, row)| &row["created_at"]),
                         "timestamp": anchor.map(|(_, row)| &row["timestamp"]),
+                        "speaker": anchor.map(|(_, row)| &row["speaker"]),
                     })
                 },
                 |(_, part)| part.clone(),

@@ -1958,7 +1958,8 @@ pub(crate) fn dialogue_with_models_and_tasks(
             if matches!(
                 string(&row, "role"),
                 "assistant" | "changes" | "file" | "plan"
-            ) && row["notice"] != true
+            ) && (row["notice"] != true
+                || presented.room_turns.contains(string(&row, "task_id")))
                 && let Some(speaker) = tasks
                     .get(string(&row, "task_id"))
                     .and_then(|task| task["bot_id"].as_str())

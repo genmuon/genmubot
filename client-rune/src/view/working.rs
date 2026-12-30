@@ -592,8 +592,15 @@ pub(crate) fn ticks(
 ) -> El {
     let value = value.clamp(0.0, 1.0);
     let count = count.max(1);
-    let filled = (value * count as f32).round() as usize;
-    let whole = filled == count;
+    // Keep the flat endpoints and the completion animation for actual endpoints.
+    let whole = value == 1.0;
+    let filled = if whole {
+        count
+    } else if value > 0.0 && count > 1 {
+        ((value * count as f32).round() as usize).clamp(1, count - 1)
+    } else {
+        0
+    };
     let mut bar = row()
         .role("progressbar")
         .label(label)
@@ -695,6 +702,30 @@ mod tests {
             step("edit", "running"),
         ];
         assert!(side_by_side(&moved_on).is_none());
+    }
+
+    #[test]
+    fn download_ticks_stay_in_progress_until_the_last_percent() {
+        for (value, head) in [(0.0, None), (0.01, Some(0)), (0.99, Some(38)), (1.0, None)] {
+            let mut rt = rune::Runtime::new(
+                value,
+                |value, _| {
+                    let k = crate::theme::kit(false);
+                    ticks(&k, *value, 40, k.c.bg_accent, "Update".into(), true)
+                },
+                (280., 40.),
+                rune::Env::new(false, 1.0),
+            );
+            rt.frame(0.);
+            let heights: Vec<_> = rt
+                .elements()
+                .into_iter()
+                .filter(|e| e.key.as_deref().is_some_and(|key| key.starts_with("tick-")))
+                .map(|e| e.rect[3])
+                .collect();
+            assert_eq!(heights.len(), 40);
+            assert_eq!(heights.iter().position(|&h| h == TALL), head, "{value}");
+        }
     }
 
     #[test]

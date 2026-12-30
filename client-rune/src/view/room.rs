@@ -278,8 +278,11 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                             .truncate(),
                     )
                     .children(member_model_tag(s, bot, k, show_models, leader))
-                    .children(
-                        leader.then(|| rune::icon(&icons::CHECK, 16.0).color(k.c.text_accent)),
+                    .child(
+                        rune::icon(&icons::CHECK, 16.0)
+                            .color(k.c.text_accent)
+                            .opacity(if leader { 1.0 } else { 0.0 })
+                            .a11y_hidden(),
                     )
                     .disabled(s.busy)
                     .on_press(move |s: &mut State| {
@@ -754,8 +757,24 @@ mod tests {
         rt.frame(0.0);
         tap(&mut rt, "room-choose-lead");
         assert!(rt.state.room.choosing_lead);
+        let name_width = |rt: &mut Runtime<State>| {
+            rt.settle_all();
+            rt.frame(0.0);
+            rt.elements()
+                .into_iter()
+                .find(|e| {
+                    e.path.contains("room-lead-a/")
+                        && !e.exiting
+                        && e.text.as_deref() == Some("Alpha")
+                })
+                .unwrap()
+                .rect[2]
+        };
+        let before = name_width(&mut rt);
+        assert!(before > 0.0);
         tap(&mut rt, "room-lead-b");
         assert_eq!(rt.state.room.members, vec!["b", "a"]);
+        assert_eq!(name_width(&mut rt), before);
 
         // Going back reverts the uncommitted commander choice.
         tap(&mut rt, "room-cancel");

@@ -402,7 +402,7 @@ impl<'a> Checklist<'a> {
             .motion
             .landing
             .get(self.task)
-            .filter(|_| self.complete)
+            .filter(|_| self.complete && !s.motion.reduced_motion())
             .map(|&(i, _)| i);
         let show_slots = (self.live && self.done < self.rows.len()) || landing.is_some();
         let control = self.control(k, &id, history, headed, show_slots, s);

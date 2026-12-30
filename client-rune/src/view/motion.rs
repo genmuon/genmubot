@@ -524,9 +524,14 @@ pub fn poll(s: &mut State, time: f64, tx: &mut Tx) -> bool {
         tx.wake_after(wait);
     }
     let count = s.motion.landing.len();
-    s.motion.landing.retain(|_, (_, until)| *until > tx.clock());
+    let reduced = s.motion.reduced_motion();
+    s.motion
+        .landing
+        .retain(|_, (_, until)| !reduced && *until > tx.clock());
     if count != s.motion.landing.len() {
-        tx.animated();
+        if !reduced {
+            tx.animated();
+        }
         return true;
     }
     false

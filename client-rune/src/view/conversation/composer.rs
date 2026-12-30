@@ -1233,7 +1233,7 @@ fn composer_editor_box(
             && !event.mods.cmd
             && !event.mods.ctrl
             && s.running
-            && !s.is_room_selected()
+            && (!s.is_room_selected() || s.collaborating())
             && !s.editing_current_turn()
         {
             if composer_send_enabled(s) && s.queued_messages.is_some() {

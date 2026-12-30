@@ -3346,6 +3346,7 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         .is_some_and(|until| until <= Instant::now())
     {
         state.review_done_until = None;
+        changed = true;
     }
     if let Some((at, failed)) = state.waiting_retry
         && state.ready
