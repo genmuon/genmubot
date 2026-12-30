@@ -10,6 +10,7 @@ fn compare_rune_offscreen() {
         ("flow-scroll", "flow", true),
         ("flow-lit-scroll", "flow", true),
         ("solid-scroll", "solid", true),
+        ("clay-scroll", "clay", true),
         ("flow-input", "flow", false),
     ] {
         let mut state = State {

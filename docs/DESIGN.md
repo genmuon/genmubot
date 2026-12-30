@@ -163,6 +163,16 @@ Their dialog backdrops dim without blurring. In Flow, settings and dialogs remai
 Each surface ID must be listed in `theme::material`. The active look determines whether that
 surface may sample its backdrop.
 
+With the same palette, the three textures differ in edges, light and depth. Flow catches
+light at the edges of floating surfaces and on primary keys. Solid uses flat paper, a fine
+line on cards and a leading accent on selected rows. Its text tabs fit a 6pt corner into an
+8pt track. Clay takes soft light from the upper left. Its raised pieces share a rounded foot,
+while fields, tracks and selected rows press into the sheet. Compact desktop widgets keep
+their relief inside the window bounds.
+
+The texture selector shows a sample beside each name when the row has room. Keep each name
+and its sample on one tab. Drop the samples before shortening the labels.
+
 The Bot list selects a Bot, whether docked or in its own desktop window. Both placements use
 the same sidebar and workbench state. Its conversations live in the right panel, under the Bot's
 name in Overview. A narrow window opens the same list directly from the right panel key.
@@ -185,17 +195,16 @@ changes colour only with its state: chosen, success, warning, danger, or on a fi
 marks keep their own colours.
 
 A model provider's mark stands on a tile (`theme::mark_tile`, drawn by `providers::brands::tile`):
-a slightly raised rounded square in a shallow rim, its corners continuous and meeting in the middle
+a rounded square with the current texture, its corners continuous and meeting in the middle
 of each side like a phone's home screen icon, 22 in a menu or a usage row, 28 in a list and 32 on
 a setup card. The number of an answer in a Bot's question stands on the same tile at 20. Nothing
 else does; every other icon keeps its own key or none. The small mark beside a model's name in
 running text stays bare.
 
-A slider, a progress bar and a switch run in a groove (`theme::groove`) whose lower lip catches the
-light. What fills it is a rounded rod lit from above (`theme::groove_fill`), and what slides along
-it is a raised key whose face falls away towards the foot (`theme::knob`).
+Sliders, progress bars and switches share a track (`theme::groove`), fill (`theme::groove_fill`)
+and thumb (`theme::knob`). Flow and Clay catch light on the lip. Solid keeps the track flat.
 
-The primary key, the last red key of a deletion and the lit send key stand slightly raised
+The primary key, the last red key of a deletion and the lit send key use the texture's edge
 (`theme::key_relief`) and sink while pressed (`theme::key_sunk`). Every other button is flat. A
 key that is working keeps its width: the spinner takes the place of its words.
 

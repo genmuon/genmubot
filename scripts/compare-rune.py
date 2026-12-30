@@ -16,7 +16,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 SCENES = ("chat,long-chat,loaded-chat,settings,github-widget,mail-inbox,"
           "team-roster,folder-500,repositories-1000,pulls-200,team-shared-chat")
-GPU = ("flow-scroll", "flow-lit-scroll", "solid-scroll", "flow-input")
+GPU = ("flow-scroll", "flow-lit-scroll", "solid-scroll", "clay-scroll", "flow-input")
 
 
 def git(*args):

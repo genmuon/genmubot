@@ -360,6 +360,8 @@ pub(crate) fn glass(s: &State, k: &rune_kit::Kit, origin: [f32; 2], zoom: f32) -
         .size(width / zoom, height / zoom)
         .radius(if column {
             crate::theme::radius::LG
+        } else if crate::theme::is_solid(k) {
+            crate::theme::radius::MD
         } else {
             crate::theme::radius::PILL
         });

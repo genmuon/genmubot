@@ -480,10 +480,9 @@ pub(super) fn primary(
     styled_button(k, key, label, disabled, ButtonVariant::Submit, press)
         .w_full()
         .h(48.0)
-        .radius(crate::theme::radius::PILL)
 }
 
-pub(super) fn pill_button(
+pub(super) fn secondary(
     k: &Kit,
     key: &str,
     label: &str,
@@ -493,7 +492,6 @@ pub(super) fn pill_button(
     styled_button(k, key, label, disabled, ButtonVariant::Neutral, press)
         .w_full()
         .h(48.0)
-        .radius(crate::theme::radius::PILL)
 }
 
 /// "Hello" in each of [`LANGUAGES`](genmubot_client_core::i18n::LANGUAGES), said by the page
@@ -748,7 +746,7 @@ pub(super) fn provider_button(
 }
 
 /// One of the other ways in, side by side under the email form: Account Centre `.auth-method`,
-/// a white pill, the mark and the name, ink on white in both themes so the Google and Apple
+/// a white key, the mark and the name, ink on white in both themes so the Google and Apple
 /// marks keep their own colours.
 fn way_in(
     k: &Kit,
@@ -777,7 +775,6 @@ fn way_in(
         .w(0.0)
         .grow(1.0)
         .h(48.0)
-        .radius(crate::theme::radius::PILL)
         .fill(Color::WHITE)
         .border(1.0, crate::theme::control_line(k, ink.alpha(0.16)))
 }
@@ -1686,7 +1683,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                     false,
                     |s| s.onboarding.call(Call::Login),
                 ));
-                card = card.child(pill_button(
+                card = card.child(secondary(
                     k,
                     "onboarding-team",
                     &tr("团队登录"),
@@ -1988,7 +1985,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                     s.dispatch(crate::model::Action::OpenUrl(url.clone()));
                 };
                 card = card.child(if takes_code {
-                    pill_button(
+                    secondary(
                         k,
                         "onboarding-browser",
                         &tr("在浏览器授权"),
@@ -2212,7 +2209,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
         card = card
             .children(s.accounts.iter().flatten().map(|(number, name, _)| {
                 let number = *number;
-                pill_button(
+                secondary(
                     k,
                     &format!("onboarding-account-{number}"),
                     &genmubot_client_core::i18n::t("切换到 {0}", &[name]),
@@ -2222,7 +2219,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
             }))
             .children(s.signed_out_accounts.iter().map(|(number, name)| {
                 let number = *number;
-                pill_button(
+                secondary(
                     k,
                     &format!("onboarding-relogin-{number}"),
                     &format!("{}\u{2003}{name}", tr("重新登录")),
@@ -2233,7 +2230,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                 )
             }));
         if s.recovering_account && s.accounts.is_some() {
-            card = card.child(pill_button(
+            card = card.child(secondary(
                 k,
                 "onboarding-add-account",
                 &tr("添加账号"),

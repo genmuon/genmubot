@@ -379,7 +379,7 @@ pub(super) fn ask(s: &State, k: &Kit, label: &str) -> El {
         .center();
     let send_key = if ready {
         let fill = theme::primary_fill(k);
-        theme::key_relief(send_key.fill(fill))
+        theme::key_relief(k, send_key.fill(fill))
             .hover(theme::mix_oklab(fill, rune::Color::WHITE, 0.08))
             .press_group()
             .child(theme::key_sunk(fill, corner))

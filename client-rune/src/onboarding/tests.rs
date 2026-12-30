@@ -1179,7 +1179,14 @@ fn connecting_a_model_opens_the_main_bot_form_without_a_picker_or_a_timer() {
         rt.state.onboarding.bot_name = TextEdit::new("Mochi");
         press(&mut rt, "onboarding-developer");
         press(&mut rt, "onboarding-appearance");
-        assert!(rt.find("onboarding-appearance-next").is_some());
+        press(&mut rt, "glass-mode-solid");
+        assert_eq!(rt.state.glass_mode, "solid");
+        let action = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("onboarding-appearance-next"))
+            .unwrap();
+        assert_eq!(action.radius, crate::theme::radius::MD);
         press(&mut rt, "onboarding-appearance-next");
         assert_eq!(rt.state.onboarding.bot_name.text, "Mochi");
         assert!(rt.state.developer);
@@ -2231,7 +2238,15 @@ fn redraw(rt: &mut rune::Runtime<State>) {
 fn state_runtime(state: State, size: (f32, f32)) -> rune::Runtime<State> {
     let mut rt = rune::Runtime::new(
         state,
-        |s, cx| view(s, &crate::theme::kit(false), true, cx.window_size()).unwrap(),
+        |s, cx| {
+            view(
+                s,
+                &crate::theme::with_system(s, false),
+                true,
+                cx.window_size(),
+            )
+            .unwrap()
+        },
         size,
         rune::Env::new(false, 1.0),
     );
