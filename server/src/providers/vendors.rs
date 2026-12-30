@@ -1447,29 +1447,123 @@ const RELAY_ENDPOINTS: [(&str, Protocol); 3] = [
     ("anthropic", Protocol::Anthropic),
 ];
 
-/// Saving proves nothing, so the address and key are tried right away.
-async fn probe(url: &str, key: &str, anthropic: bool) -> Result<Vec<Value>, CatalogueError> {
-    let body = model_list(url, key, anthropic).await?;
-    Ok(body["data"]
-        .as_array()
-        .ok_or_else(|| CatalogueError::Format("这个地址返回的不是模型列表".into()))?
-        .iter()
-        .filter_map(|model| {
-            let mut entry = listed_model(model)?;
-            // Retain only known endpoint types, never a URL from the catalogue.
-            if let Some(kinds) = model["supported_endpoint_types"].as_array() {
-                let known = RELAY_ENDPOINTS
-                    .into_iter()
-                    .filter_map(|(kind, _)| kinds.iter().any(|v| v == kind).then_some(kind))
-                    .collect::<Vec<_>>();
-                if !known.is_empty() {
-                    entry["supported_endpoint_types"] = json!(known);
-                }
+fn relay_model(model: &Value) -> Option<Value> {
+    let mut entry = listed_model(model)?;
+    // Retain only known endpoint types, never a URL from the catalogue.
+    if let Some(kinds) = model["supported_endpoint_types"].as_array() {
+        let known = RELAY_ENDPOINTS
+            .into_iter()
+            .filter_map(|(kind, _)| kinds.iter().any(|v| v == kind).then_some(kind))
+            .collect::<Vec<_>>();
+        if !known.is_empty() {
+            entry["supported_endpoint_types"] = json!(known);
+        }
+    }
+    Some(entry)
+}
+
+/// Keep one time and size budget for the whole catalogue, including continuation pages.
+async fn catalogue_pages(
+    url: &str,
+    key: &str,
+    protocol: Protocol,
+) -> Result<(Vec<Value>, BTreeSet<String>), CatalogueError> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut next = url.to_owned();
+    let mut models = Vec::new();
+    let mut ids = BTreeSet::new();
+    let mut cursors = BTreeSet::new();
+    let mut transitions = BTreeSet::new();
+    let invalid = || CatalogueError::Stop("这个地址返回的不是模型列表".into());
+    loop {
+        let mut page = tokio::time::timeout_at(deadline, async {
+            if protocol == Protocol::Gemini {
+                google_model_page(&next, key)
+                    .await
+                    .map_err(CatalogueError::Stop)
+            } else {
+                model_list(&next, key, protocol == Protocol::Anthropic).await
             }
-            Some(entry)
         })
-        .take(MAX_VENDOR_MODELS)
-        .collect())
+        .await
+        .map_err(|_| CatalogueError::Stop("连不上这个地址".into()))?
+        .map_err(|error| {
+            if cursors.is_empty() {
+                error
+            } else {
+                CatalogueError::Stop(error.into())
+            }
+        })?;
+        let (listed, param, cursor) = if protocol == Protocol::Gemini {
+            if !page["models"].is_array() {
+                return Err(invalid());
+            }
+            let token = page["nextPageToken"].take();
+            let (listed, checks) = google_models(page);
+            transitions.extend(checks);
+            (listed, "pageToken", token)
+        } else {
+            let rows = page["data"].as_array().ok_or_else(|| {
+                if cursors.is_empty() {
+                    CatalogueError::Format("这个地址返回的不是模型列表".into())
+                } else {
+                    invalid()
+                }
+            })?;
+            let listed = rows
+                .iter()
+                .filter_map(relay_model)
+                .take(MAX_VENDOR_MODELS)
+                .collect();
+            let param = if protocol == Protocol::Anthropic {
+                "after_id"
+            } else {
+                "after"
+            };
+            let cursor = match &page["has_more"] {
+                Value::Bool(true) if page["last_id"].as_str().is_some_and(|s| !s.is_empty()) => {
+                    page["last_id"].take()
+                }
+                Value::Bool(false) | Value::Null => Value::Null,
+                _ => return Err(invalid()),
+            };
+            (listed, param, cursor)
+        };
+        for entry in listed {
+            if ids.insert(entry["id"].as_str().unwrap_or_default().to_owned()) {
+                models.push(entry);
+            }
+            if models.len() == MAX_VENDOR_MODELS {
+                return Ok((models, transitions));
+            }
+        }
+        if cursor.is_null() || cursor == "" {
+            return Ok((models, transitions));
+        }
+        let token = cursor.as_str().ok_or_else(invalid)?;
+        if token.len() > 4096
+            || (!key.is_empty() && token.contains(key))
+            || cursors.len() >= 32
+            || !cursors.insert(token.to_owned())
+        {
+            return Err(invalid());
+        }
+        // Encode just the cursor on the original endpoint. Never follow a URL from the response.
+        let mut target = reqwest::Url::parse(url).map_err(|_| invalid())?;
+        target.query_pairs_mut().append_pair(param, token);
+        next = target.into();
+    }
+}
+
+async fn probe(url: &str, key: &str, anthropic: bool) -> Result<Vec<Value>, CatalogueError> {
+    let protocol = if anthropic {
+        Protocol::Anthropic
+    } else {
+        Protocol::OpenAi
+    };
+    catalogue_pages(url, key, protocol)
+        .await
+        .map(|(models, _)| models)
 }
 
 /// Only a custom, shared API base can select a format per model. Full
@@ -1688,8 +1782,7 @@ fn opencode_console_models(body: Value) -> Vec<Value> {
         .collect()
 }
 
-/// Use the same API family and authentication as the native Gemini bridge.
-pub(super) async fn probe_google(url: &str, key: &str) -> Result<Vec<Value>, String> {
+async fn google_model_page(url: &str, key: &str) -> Result<Value, String> {
     let response = vendor_client()
         .get(url)
         .timeout(Duration::from_secs(10))
@@ -1712,11 +1805,15 @@ pub(super) async fn probe_google(url: &str, key: &str) -> Result<Vec<Value>, Str
         }
         return Err(format!("这个地址返回了 {status}"));
     }
-    let body = response
-        .json::<Value>()
+    response
+        .json()
         .await
-        .map_err(|_| "这个地址返回的不是模型列表")?;
-    let (mut models, transitions) = google_models(body);
+        .map_err(|_| "这个地址返回的不是模型列表".into())
+}
+
+/// Use the same API family and authentication as the native Gemini bridge.
+pub(super) async fn probe_google(url: &str, key: &str) -> Result<Vec<Value>, String> {
+    let (mut models, transitions) = catalogue_pages(url, key, Protocol::Gemini).await?;
     // Discovery can include models that no longer accept new projects. Check
     // those in parallel, without generating replies or probing on each chat.
     let base = url.split('?').next().unwrap_or(url);

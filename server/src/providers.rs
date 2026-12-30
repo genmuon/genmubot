@@ -670,17 +670,14 @@ async fn vendor_update(
     Json(form): Json<VendorForm>,
 ) -> ApiResult {
     if let Some(computer) = on.computer {
-        let saved = node_request(
+        return node_request(
             &a,
             &computer,
             "PATCH",
             &format!("/api/vendors/{id}"),
             json!(form),
         )
-        .await?;
-        // Saved there for that computer alone: not a copy of the primary's any more.
-        forget_copy(&a, &copy_note(&computer, &id));
-        return Ok(saved);
+        .await;
     }
     if let Some(node) = node {
         return node_vendors::save(&a, &node, id, form).await;
@@ -821,6 +818,10 @@ pub async fn node_request_for(
             if let (Some(engine), Some(listed)) = (row["engine"].as_str(), row["models"].as_array())
             {
                 apply_node_changes(a, computer, id, engine, listed, &reply["changes"][id])?;
+            }
+            // The node knows whether this was a refresh or a new local connection.
+            if !a.in_team() && !reply["synced"].is_string() {
+                forget_copy(a, &copy_note(computer, id));
             }
         }
         Ok(Json(row))
