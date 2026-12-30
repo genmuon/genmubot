@@ -21,25 +21,35 @@ pub(crate) enum Item {
 }
 
 impl Item {
-    pub(super) fn included(&self, s: &State) -> bool {
+    pub(crate) fn included_in(&self, s: &State, scope: &crate::model::AttachmentScope) -> bool {
         match self {
-            Self::Letter(letter, scope) => s.mail.ui_for(&scope.island).is_some_and(|ui| {
-                ui.recent_exports.iter().any(|(source, account, file)| {
-                    source == letter
-                        && account == &scope.address
-                        && s.selected_attachments()
-                            .iter()
-                            .any(|entry| entry["id"] == *file)
+            Self::Letter(letter, source_scope) => {
+                s.mail.ui_for(&source_scope.island).is_some_and(|ui| {
+                    ui.recent_exports.iter().any(|(source, account, file)| {
+                        source == letter
+                            && account == &source_scope.address
+                            && s.attachments_for(&scope.key)
+                                .iter()
+                                .any(|entry| entry["id"] == *file)
+                    })
                 })
-            }),
+            }
             Self::Card {
                 card, name, quote, ..
-            } => s
-                .composition_scope()
-                .and_then(|scope| s.composition.reply(&scope.conversation))
-                .is_some_and(|q| q.includes(card, quote, name)),
+            } => {
+                let conv =
+                    crate::composition::Conversation::new(&scope.bot, scope.thread.as_deref());
+                s.composition
+                    .reply(&conv)
+                    .is_some_and(|q| q.includes(card, quote, name))
+            }
             Self::File { .. } => false,
         }
+    }
+
+    pub(super) fn included(&self, s: &State) -> bool {
+        s.attachment_scope()
+            .is_some_and(|scope| self.included_in(s, &scope))
     }
 
     pub(super) fn available(&self, s: &State) -> bool {
@@ -73,22 +83,35 @@ impl Item {
         }
     }
 
-    pub(crate) fn add(self, s: &mut State) {
-        if !s.ready || !self.available(s) || self.included(s) {
+    pub(crate) fn add_to(self, s: &mut State, scope: &crate::model::AttachmentScope) {
+        if !s.ready || !self.available(s) || self.included_in(s, scope) {
             return;
         }
         match self {
             Self::Letter(reference, _) => {
                 let previous = s.mail.current.clone();
                 s.mail.activate(Some(reference.island.clone()));
-                mail::to_chat(s, reference);
+                mail::to_scope(s, scope, reference);
                 s.mail.activate(previous);
             }
-            Self::File { path, name, folder } => space::to_chat(s, &path, &name, folder),
+            Self::File { path, name, folder } => {
+                space::to_scope(s, scope.clone(), &path, &name, folder)
+            }
             Self::Card {
                 name, quote, card, ..
-            } => widget::stage_card(s, &name, &quote, Some(card)),
+            } => {
+                let conv =
+                    crate::composition::Conversation::new(&scope.bot, scope.thread.as_deref());
+                widget::stage_card_for(s, conv, &name, &quote, Some(card));
+            }
         }
+    }
+
+    pub(crate) fn add(self, s: &mut State) {
+        let Some(scope) = s.attachment_scope() else {
+            return;
+        };
+        self.add_to(s, &scope);
     }
 }
 
@@ -248,10 +271,7 @@ pub(super) fn finish(
     if let Some(id) = s.island_dock.companions.hit(drag, tx) {
         // A drop on the face takes precedence over the chat beneath it, including
         // when the source window is detached and there is no workbench point.
-        if carry.session == s.backend_session
-            && carry.view == s.chat_view
-            && carry.item.available(s)
-        {
+        if carry.session == s.backend_session && carry.item.available(s) {
             dock::companions::drop_item(s, &id, carry.item, tx);
         }
         return true;

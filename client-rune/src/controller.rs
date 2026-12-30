@@ -4666,17 +4666,12 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
         }
         Event::Panel { path, value } => apply_displayed_panel(state, path, value, tx),
         Event::Sent {
-            task_id,
             key,
             sent,
             attachment_ids,
             snapshot,
-        } => {
-            if let Some(task) = task_id {
-                crate::view::island_dock::companions::accepted(state, &key, task);
-            }
-            apply_sent(state, key, sent, attachment_ids, *snapshot)
-        }
+            ..
+        } => apply_sent(state, key, sent, attachment_ids, *snapshot),
         Event::WidgetSent {
             scope,
             key,
@@ -4684,6 +4679,12 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
         } => {
             if state.backend_session != Some(scope.session) {
                 return false;
+            }
+            if key.starts_with(crate::view::island_dock::companions::REQUEST_PREFIX) {
+                if !state.chat_away && state.composition_scope().as_ref() == Some(&scope) {
+                    tx.scroll_to_bottom("chat-scroll");
+                }
+                return crate::view::island_dock::companions::accepted(state, &key, task_id);
             }
             if key.starts_with(quick_action::REQUEST_PREFIX) {
                 if !state.chat_away

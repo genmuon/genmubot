@@ -6,12 +6,13 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 type Rect = [f32; 4];
 const LIMIT: Duration = Duration::from_secs(90);
-const MIN: f32 = 4.;
+const MIN: f32 = 4.0;
+// Companion avatar diameter following the crosshair cursor during screen region selection.
+const MARKER_AVATAR: f32 = 34.0;
 
 pub(super) struct Selection {
     id: String,
     origin: Option<AttachmentScope>,
-    thread: Option<String>,
     session: Option<u32>,
     source: Option<Rect>,
     pointer: Option<usize>,
@@ -26,28 +27,33 @@ pub(super) struct Selection {
 #[derive(Clone, Copy)]
 struct Screen {
     bounds: Rect,
+    work: Rect,
     unit: f32,
 }
 
 impl Screen {
-    fn clip(self, [x, y, w, h]: Rect) -> Option<Rect> {
-        let [l, t, width, height] = self.bounds;
+    fn clip_within(self, [l, t, width, height]: Rect, [x, y, w, h]: Rect) -> Option<Rect> {
+        let [ox, oy, ..] = self.bounds;
         let left = x.max(l);
         let top = y.max(t);
         let w = (x + w).min(l + width) - left;
         let h = (y + h).min(t + height) - top;
         (w >= MIN * self.unit && h >= MIN * self.unit).then_some([
-            (left - l) / self.unit,
-            (top - t) / self.unit,
+            (left - ox) / self.unit,
+            (top - oy) / self.unit,
             w / self.unit,
             h / self.unit,
         ])
     }
 
+    fn clip(self, rect: Rect) -> Option<Rect> {
+        self.clip_within(self.bounds, rect)
+    }
+
     fn hover(self, windows: &[Rect], x: f32, y: f32) -> Option<Rect> {
         windows
             .iter()
-            .filter_map(|&r| self.clip(r))
+            .filter_map(|&r| self.clip_within(self.work, r))
             .find(|&[l, t, w, h]| x >= l && x < l + w && y >= t && y < t + h)
     }
 
@@ -132,10 +138,12 @@ pub(super) fn start(s: &mut State, id: &str, tx: &mut Tx) {
     {
         return;
     }
-    if s.editing_current_turn()
-        || (s.selected.as_deref() == Some(id) && !conversation::accepts_attachments(s))
-    {
-        crate::desktop::return_to_window();
+    if !conversation::bot_accepts_attachments(s, id) {
+        panel::full(s, id);
+        return;
+    }
+    if !s.fixture && !region::permit() {
+        error(s, id, tx, "请允许屏幕录制后重试");
         return;
     }
     let displays = rune::displays();
@@ -151,7 +159,15 @@ pub(super) fn start(s: &mut State, id: &str, tx: &mut Tx) {
 pub(in super::super) fn begin(s: &mut State, id: &str, tx: &mut Tx, displays: &[rune::Display]) {
     // Pointing at another Bot must not switch the workbench, fetch that
     // conversation or disturb the current draft before a selection succeeds.
-    let origin = s.attachment_scope();
+    let origin = s.bot_attachment_scope(id);
+    for w in s.island_dock.windows.values() {
+        if w.mode == Mode::Island
+            && let Some(h) = &w.handle
+            && !h.is_closed()
+        {
+            h.hide_now();
+        }
+    }
     let desk = &mut s.island_dock.companions;
     let source = desk
         .panel
@@ -178,9 +194,19 @@ pub(in super::super) fn begin(s: &mut State, id: &str, tx: &mut Tx, displays: &[
         region::windows()
     };
     let mut surfaces = Vec::new();
-    let primary = displays.iter().position(|d| d.primary).unwrap_or(0);
+    let active_display = source
+        .and_then(|[x, y, w, h]| {
+            let center = (x + w * 0.5, y + h * 0.5);
+            displays.iter().position(|d| {
+                let [l, t, dw, dh] = d.native_bounds();
+                (l..l + dw).contains(&f64::from(center.0))
+                    && (t..t + dh).contains(&f64::from(center.1))
+            })
+        })
+        .or_else(|| displays.iter().position(|d| d.primary))
+        .unwrap_or(0);
     for (i, d) in displays.iter().enumerate() {
-        let (position, content_size) = d.work_area();
+        let (position, content_size) = (d.position, d.size);
         if content_size.0 == 0 || content_size.1 == 0 {
             continue;
         }
@@ -193,7 +219,8 @@ pub(in super::super) fn begin(s: &mut State, id: &str, tx: &mut Tx, displays: &[
         };
         let size = placement.logical_content_size();
         let screen = Screen {
-            bounds: snap::work(d),
+            bounds: desktop_rect(position, content_size, d.scale),
+            work: snap::work(d),
             unit: unit(d.scale),
         };
         let spec = rune::SharedWindowSpec::new(key(), tr("选择窗口"), size, view)
@@ -208,7 +235,7 @@ pub(in super::super) fn begin(s: &mut State, id: &str, tx: &mut Tx, displays: &[
                 }
             })
             .on_close(cancel);
-        let spec = if i == primary {
+        let spec = if i == active_display {
             spec
         } else {
             spec.open_inactive()
@@ -218,11 +245,10 @@ pub(in super::super) fn begin(s: &mut State, id: &str, tx: &mut Tx, displays: &[
     desk.capture = Some(Selection {
         id: id.to_owned(),
         origin,
-        thread: s.thread_of.get(id).cloned(),
         session: s.backend_session,
         source,
         pointer: None,
-        marker: rune::Live::new([0., 0.]),
+        marker: rune::Live::new([0.0, 0.0]),
         surfaces,
         candidates,
         highlight: None,
@@ -256,11 +282,8 @@ impl Selection {
         supports(s)
             && s.backend_session == self.session
             && s.island_dock.companions.faces.contains_key(&self.id)
-            && s.attachment_scope() == self.origin
-            && s.thread_of.get(&self.id) == self.thread.as_ref()
-            && (s.selected.as_deref() != Some(self.id.as_str())
-                || conversation::accepts_attachments(s))
-            && !s.editing_current_turn()
+            && s.bot_attachment_scope(&self.id) == self.origin
+            && conversation::bot_accepts_attachments(s, &self.id)
             && bot(s, &self.id).is_some()
     }
 }
@@ -277,6 +300,14 @@ fn finish(s: &mut State, restore: bool) -> Option<String> {
         }
     } else {
         desk.panel = None;
+    }
+    for w in s.island_dock.windows.values() {
+        if w.mode == Mode::Island
+            && let Some(h) = &w.handle
+            && !h.is_closed()
+        {
+            h.show();
+        }
     }
     Some(pick.id)
 }
@@ -445,13 +476,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(b) = bot(s, &pick.id) {
         surface = surface.child(
             el().key("desktop-region-marker")
-                .absolute(0., 0.)
-                .size(36., 36.)
+                .absolute(0.0, 0.0)
+                .size(36.0, 36.0)
                 .center()
                 .live_offset(&pick.marker)
                 .inert()
                 .a11y_hidden()
-                .child(crate::art::avatar(s, b, 34., k.dark)),
+                .child(crate::art::avatar(s, b, MARKER_AVATAR, k.dark)),
         );
     }
     surface
@@ -464,41 +495,47 @@ mod tests {
     #[test]
     fn hover_picks_the_frontmost_visible_part_and_excludes_the_taskbar() {
         let screen = Screen {
-            bounds: [-1920., 30., 1920., 1050.],
+            bounds: [-1920.0, 0.0, 1920.0, 1080.0],
+            work: [-1920.0, 30.0, 1920.0, 1050.0],
             unit: 1.25,
         };
-        let windows = [[-220., -60., 400., 210.], [-1920., 0., 1920., 1080.]];
-        let top = screen.hover(&windows, 1450., 5.).unwrap();
+        let windows = [
+            [-220.0, -60.0, 400.0, 210.0],
+            [-1920.0, 0.0, 1920.0, 1080.0],
+        ];
+        let top = screen.hover(&windows, 1450.0, 30.0).unwrap();
         assert_eq!(screen.native(top), [-220, 30, 220, 120]);
-        let lower = screen.hover(&windows, 10., 20.).unwrap();
+        let lower = screen.hover(&windows, 10.0, 40.0).unwrap();
         assert_eq!(screen.native(lower), [-1920, 30, 1920, 1050]);
-        assert_eq!(screen.hover(&windows, 1536., 90.), None);
+        assert_eq!(screen.hover(&windows, 10.0, 10.0), None);
+        assert_eq!(screen.hover(&windows, 1536.0, 90.0), None);
     }
 
     #[test]
     fn a_collapsed_drag_or_cross_window_click_never_captures_a_window() {
         let screen = Screen {
-            bounds: [0., 0., 900., 600.],
-            unit: 1.,
+            bounds: [0.0, 0.0, 900.0, 600.0],
+            work: [0.0, 0.0, 900.0, 600.0],
+            unit: 1.0,
         };
-        let windows = [[0., 0., 400., 600.], [400., 0., 500., 600.]];
-        let start = (120., 120.);
-        let mut data = 0.;
+        let windows = [[0.0, 0.0, 400.0, 600.0], [400.0, 0.0, 500.0, 600.0]];
+        let start = (120.0, 120.0);
+        let mut data = 0.0;
         assert_eq!(
-            screen.target(&windows, start, (500., 450.), &mut data, None),
-            Some([120., 120., 380., 330.])
+            screen.target(&windows, start, (500.0, 450.0), &mut data, None),
+            Some([120.0, 120.0, 380.0, 330.0])
         );
         assert_eq!(
-            screen.target(&windows, start, (122., 121.), &mut data, None),
+            screen.target(&windows, start, (122.0, 121.0), &mut data, None),
             None
         );
-        let mut next = 0.;
+        let mut next = 0.0;
         assert_eq!(
-            screen.target(&windows, (399., 50.), (401., 50.), &mut next, None),
+            screen.target(&windows, (399.0, 50.0), (401.0, 50.0), &mut next, None),
             None
         );
         assert_eq!(
-            screen.target(&windows, start, (122., 121.), &mut next, None),
+            screen.target(&windows, start, (122.0, 121.0), &mut next, None),
             Some(windows[0])
         );
     }
@@ -506,53 +543,56 @@ mod tests {
     #[test]
     fn a_second_press_on_the_hidden_editor_only_allows_a_deliberate_drag() {
         let screen = Screen {
-            bounds: [-900., 0., 900., 600.],
+            bounds: [-900.0, 0.0, 900.0, 600.0],
+            work: [-900.0, 0.0, 900.0, 600.0],
             unit: 1.5,
         };
         let windows = [screen.bounds];
-        let editor = [-750., 150., 300., 150.];
-        let start = (120., 120.);
-        let mut data = 0.;
+        let editor = [-750.0, 150.0, 300.0, 150.0];
+        let start = (120.0, 120.0);
+        let mut data = 0.0;
         assert_eq!(
             screen.target(&windows, start, start, &mut data, Some(editor)),
             None
         );
         assert_eq!(screen.target(&windows, start, start, &mut data, None), None);
         assert_eq!(
-            screen.target(&windows, start, (180., 170.), &mut data, Some(editor)),
-            Some([120., 120., 60., 50.])
+            screen.target(&windows, start, (180.0, 170.0), &mut data, Some(editor)),
+            Some([120.0, 120.0, 60.0, 50.0])
         );
     }
 
     #[test]
     fn marker_follows_inside_the_active_display_and_flips_at_the_edge() {
         let s = Screen {
-            bounds: [-1600., -900., 1600., 900.],
-            unit: 2.,
+            bounds: [-1600.0, -900.0, 1600.0, 900.0],
+            work: [-1600.0, -900.0, 1600.0, 900.0],
+            unit: 2.0,
         };
-        assert_eq!(s.marker(50., 20.), [64., 34.]);
-        assert_eq!(s.marker(799., 449.), [749., 399.]);
-        assert_eq!(s.marker(-100., 550.), [0., 414.]);
+        assert_eq!(s.marker(50.0, 20.0), [64.0, 34.0]);
+        assert_eq!(s.marker(799.0, 449.0), [749.0, 399.0]);
+        assert_eq!(s.marker(-100.0, 550.0), [0.0, 414.0]);
     }
 
     #[test]
     fn manual_drag_clips_to_its_display_and_rounds_both_edges() {
-        for scale in [1., 1.25, 1.5, 2.] {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
             let screen = Screen {
-                bounds: [-1600., -900., 1600., 900.],
+                bounds: [-1600.0, -900.0, 1600.0, 900.0],
+                work: [-1600.0, -860.0, 1600.0, 860.0],
                 unit: scale,
             };
-            let (a, b) = ((255.25, 174.), (21., 10.25));
+            let (a, b) = ((255.25, 174.0), (21.0, 10.25));
             let r = screen.rect(a, b).unwrap();
             assert_eq!(Some(r), screen.rect(b, a));
             let [x, y, w, h] = screen.native(r);
             assert_eq!(x + w, -1600 + (a.0 * scale).round() as i32);
             assert_eq!(y + h, -900 + (a.1 * scale).round() as i32);
             assert_eq!(
-                screen.native(screen.rect((-47., -82.), (2500., 1500.)).unwrap()),
+                screen.native(screen.rect((-47.0, -82.0), (2500.0, 1500.0)).unwrap()),
                 [-1600, -900, 1600, 900]
             );
-            assert_eq!(screen.rect((30., 40.), (31., 98.)), None);
+            assert_eq!(screen.rect((30.0, 40.0), (31.0, 98.0)), None);
         }
     }
 }

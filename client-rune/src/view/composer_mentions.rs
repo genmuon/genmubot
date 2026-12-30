@@ -565,17 +565,18 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<El> {
 }
 
 /// A plugin by the name its connector shows.
-pub(super) fn plugin_name(s: &State, id: &str) -> String {
-    let bot = s
-        .bots
-        .iter()
-        .find(|bot| bot["id"].as_str() == s.selected.as_deref());
+pub(super) fn plugin_name_for(s: &State, bot_id: Option<&str>, id: &str) -> String {
+    let bot = s.bots.iter().find(|bot| bot["id"].as_str() == bot_id);
     connector_values(s, bot)
         .iter()
         .find(|connector| connector["id"] == id)
         .and_then(|connector| connector["name"].as_str())
         .unwrap_or(id)
         .to_owned()
+}
+
+pub(super) fn plugin_name(s: &State, id: &str) -> String {
+    plugin_name_for(s, s.selected.as_deref(), id)
 }
 
 /// What one message asked for besides its words: shown on the message, for that message only.
@@ -625,8 +626,8 @@ pub(in crate::view) fn sent_chips(s: &State, mentions: &Value, k: &Kit) -> Optio
     Some(line)
 }
 
-pub(in crate::view) fn chips(s: &State, k: &Kit) -> El {
-    let Some(mentions) = s.selected_references().mentions else {
+pub(in crate::view) fn chips_for(s: &State, conv: crate::composition::Conversation, k: &Kit) -> El {
+    let Some(mentions) = s.composition.references(&conv).mentions else {
         return el();
     };
     let mut line = row()
@@ -636,31 +637,43 @@ pub(in crate::view) fn chips(s: &State, k: &Kit) -> El {
         .pt(8.0)
         .flex_wrap();
     if let Some(model) = &mentions.model {
+        let target = conv.clone();
         line = line.child(chip(
             "mention-clear-model",
             &format!("{}\u{2003}{}", model.model, tr("仅本条")),
             k,
-            |s| {
-                if let Some(mut refs) = s.selected_references().mentions {
+            move |s| {
+                if let Some(mut refs) = s.composition.references(&target).mentions {
                     refs.model = None;
-                    s.set_mentions((!refs.is_empty()).then_some(refs));
+                    let next = (!refs.is_empty()).then_some(refs);
+                    if let Err(error) = s.composition.set_mentions(target.clone(), next) {
+                        s.error = Some(error);
+                    }
                 }
             },
         ));
     }
     for plugin in mentions.plugins.into_iter().flatten() {
+        let target = conv.clone();
         line = line.child(chip(
             format!("mention-clear-plugin-{plugin}"),
-            &format!("{}\u{2003}{}", plugin_name(s, &plugin), tr("仅本条")),
+            &format!(
+                "{}\u{2003}{}",
+                plugin_name_for(s, Some(conv.bot.as_str()), &plugin),
+                tr("仅本条")
+            ),
             k,
             {
                 let id = plugin.clone();
                 move |s| {
-                    if let Some(mut refs) = s.selected_references().mentions {
+                    if let Some(mut refs) = s.composition.references(&target).mentions {
                         refs.plugins
                             .get_or_insert_default()
                             .retain(|plugin| plugin != &id);
-                        s.set_mentions((!refs.is_empty()).then_some(refs));
+                        let next = (!refs.is_empty()).then_some(refs);
+                        if let Err(error) = s.composition.set_mentions(target.clone(), next) {
+                            s.error = Some(error);
+                        }
                     }
                 }
             },
@@ -672,21 +685,32 @@ pub(in crate::view) fn chips(s: &State, k: &Kit) -> El {
             .iter()
             .find(|item| item["id"] == widget.id && item["name"] == widget.name)
             .and_then(super::connector_widget::name);
+        let target = conv.clone();
         line = line.child(chip(
             format!("mention-clear-widget-{}", widget.id),
             title.as_deref().unwrap_or(&widget.name),
             k,
             move |s| {
-                if let Some(mut refs) = s.selected_references().mentions {
+                if let Some(mut refs) = s.composition.references(&target).mentions {
                     refs.widgets
                         .get_or_insert_default()
                         .retain(|item| item.id != widget.id);
-                    s.set_mentions((!refs.is_empty()).then_some(refs));
+                    let next = (!refs.is_empty()).then_some(refs);
+                    if let Err(error) = s.composition.set_mentions(target.clone(), next) {
+                        s.error = Some(error);
+                    }
                 }
             },
         ));
     }
     line
+}
+
+pub(in crate::view) fn chips(s: &State, k: &Kit) -> El {
+    let Some(scope) = s.composition_scope() else {
+        return el();
+    };
+    chips_for(s, scope.conversation, k)
 }
 
 fn chip(

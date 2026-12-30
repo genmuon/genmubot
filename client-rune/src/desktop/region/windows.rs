@@ -5,17 +5,28 @@ use windows_sys::Win32::{
         Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
         Gdi::*,
     },
-    UI::WindowsAndMessaging::{EnumWindows, GetWindowRect, IsIconic, IsWindowVisible},
+    System::Threading::GetCurrentProcessId,
+    UI::WindowsAndMessaging::{
+        EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+        IsIconic, IsWindowVisible, WS_EX_TOPMOST,
+    },
 };
 
 pub(crate) fn windows() -> Vec<[f32; 4]> {
     unsafe extern "system" fn each(handle: HWND, data: LPARAM) -> i32 {
         let mut r = RECT::default();
         let mut cloaked = 0u32;
-        // SAFETY: EnumWindows supplies a valid HWND. Both outputs have exactly
-        // the requested size and data borrows the caller's live vector.
+        let mut pid = 0u32;
+        // SAFETY: EnumWindows supplies a valid HWND. Outputs have the exact
+        // requested sizes and data borrows the caller's live vector.
         unsafe {
             if IsWindowVisible(handle) == 0 || IsIconic(handle) != 0 {
+                return 1;
+            }
+            GetWindowThreadProcessId(handle, &mut pid);
+            if pid == GetCurrentProcessId()
+                && (GetWindowLongW(handle, GWL_EXSTYLE) & WS_EX_TOPMOST as i32) != 0
+            {
                 return 1;
             }
             if DwmGetWindowAttribute(

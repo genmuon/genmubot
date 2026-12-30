@@ -373,7 +373,7 @@ pub(super) fn peek(s: &State, k: &Kit, height: f32) -> Option<El> {
             );
         if !cached.recent.is_empty() {
             let mut rows = vec![
-                row().w_full().min_h(26.).center_y().child(
+                row().w_full().min_h(24.0).center_y().child(
                     text(tr("最近完成"))
                         .font(font(k, 12., 600.))
                         .color(k.c.text_weak)
@@ -386,8 +386,8 @@ pub(super) fn peek(s: &State, k: &Kit, height: f32) -> Option<El> {
                         .key(format!("bot-intro-work-{index}"))
                         .role("listitem")
                         .w_full()
-                        .min_w(0.)
-                        .min_h(30.)
+                        .min_w(0.0)
+                        .min_h(28.0)
                         .center_y()
                         .gap(6.)
                         .child(rune::icon(&super::icons::CHECK, 14.).color(k.c.icon_accent))

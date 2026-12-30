@@ -4,9 +4,9 @@ use super::*;
 use crate::view::{chat_drop, conversation, selection_bar};
 
 pub(super) mod capture;
-mod face;
+pub(super) mod face;
 mod panel;
-pub(crate) use panel::accepted;
+pub(crate) use panel::{REQUEST_PREFIX, accepted, failed};
 
 const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "windows"));
 const SIZE: f32 = 80.;
@@ -36,9 +36,12 @@ pub(crate) struct Desktop {
     faces: BTreeMap<String, Face>,
     drag: Option<DragFace>,
     panel: Option<panel::Open>,
+    // Receipts can arrive after the originating window has gone away.
+    rollbacks: BTreeMap<String, panel::RollbackDraft>,
     capture: Option<capture::Selection>,
     pub(in crate::view) over: Option<String>,
     strip: Option<[f32; 4]>,
+    displays_sig: Option<u64>,
     session: Option<u32>,
 }
 
@@ -119,6 +122,7 @@ impl Desktop {
         self.panel = None;
         self.capture = None;
         self.over = None;
+        self.displays_sig = None;
     }
 
     fn uses(&self, bot: &Value) -> bool {
@@ -297,19 +301,27 @@ fn position(
     Some(Place { frame, side: None })
 }
 
-fn place(s: &mut State, id: &str, at: Option<(f32, f32)>, displays: &[rune::Display]) -> bool {
+pub(super) fn place(
+    s: &mut State,
+    id: &str,
+    at: Option<(f32, f32)>,
+    displays: &[rune::Display],
+) -> bool {
     let Some(place) = position(s, id, displays, at) else {
         return false;
     };
     let desk = &mut s.island_dock.companions;
+    let prev = desk.settings.places.get(id).copied();
     if let Some(w) = desk.faces.get(id) {
+        if prev.is_some_and(|old| (old.frame.scale - place.frame.scale).abs() > 1e-3) {
+            w.window.0.resize_instant(SIDE);
+        }
         let [x, y, ..] = snap::rect(place.frame);
         if desk.panel.as_ref().is_some_and(|p| p.id == id)
-            && desk
-                .settings
-                .places
-                .get(id)
-                .is_none_or(|v| v.frame.position != place.frame.position)
+            && prev.is_none_or(|v| {
+                v.frame.position != place.frame.position
+                    || (v.frame.scale - place.frame.scale).abs() > 1e-3
+            })
         {
             desk.panel = None;
         }
@@ -428,12 +440,51 @@ pub(in crate::view) fn detach(s: &mut State, id: &str, drag: &rune::Drag, tx: &m
         && !d.window.0.is_closed()
         && d.window.0.set_click_through(false).is_ok()
     {
-        let [x, y, ..] = snap::rect(s.island_dock.companions.settings.places[id].frame);
+        let target_frame = s.island_dock.companions.settings.places[id].frame;
+        if d.window
+            .0
+            .scale()
+            .is_some_and(|sc| (sc - target_frame.scale).abs() > 1e-3)
+        {
+            d.window.0.resize_instant(SIDE);
+        }
+        let [x, y, ..] = snap::rect(target_frame);
         move_window(&d.window.0, x, y);
         attach(s, id, d.window);
     }
     tx.instant();
     true
+}
+
+pub(super) fn dock_to_workbench_at(
+    point: (f32, f32),
+    main: Option<WindowPlacement>,
+    exposed: impl FnOnce([f32; 2]) -> bool,
+) -> bool {
+    let Some(frame) = main else {
+        return false;
+    };
+    !frame.minimized && relative_point(frame, point, 1.0).is_some_and(exposed)
+}
+
+fn dock_to_workbench(point: (f32, f32), _screen: (i32, i32)) -> bool {
+    let Some(main) = crate::desktop::main_window() else {
+        return false;
+    };
+    if main.is_closed() || main.is_concealed() || main.is_minimized() == Some(true) {
+        return false;
+    }
+    dock_to_workbench_at(point, main.placement(), |local| {
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            crate::desktop::receives_drop(&main, local, _screen)
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            let _ = local;
+            true
+        }
+    })
 }
 
 fn options(size: (f32, f32)) -> rune::WindowOptions {
@@ -443,6 +494,38 @@ fn options(size: (f32, f32)) -> rune::WindowOptions {
         .min_size(size)
         .max_size(size)
         .macos(|m| m.accepts_first_mouse(true).shadow(false))
+}
+
+fn face_options(size: (f32, f32), preview: bool) -> rune::WindowOptions {
+    options(size).click_through(preview).macos(|m| {
+        m.nonactivating_panel(true)
+            .accepts_first_mouse(true)
+            .shadow(false)
+    })
+}
+
+fn face_placed(s: &mut State, p: WindowPlacement, tx: &mut Tx) -> bool {
+    if !p.minimized
+        && !p.maximized
+        && !p.full_screen
+        && let Some(id) = s
+            .island_dock
+            .companions
+            .key(tx.window_key())
+            .map(str::to_owned)
+        && !s
+            .island_dock
+            .companions
+            .faces
+            .get(&id)
+            .is_some_and(|f| f.moved)
+        && let Some(place) = s.island_dock.companions.settings.places.get_mut(&id)
+        && place.side.is_none()
+        && let Some(frame) = Some(Frame::from(p)).filter(|f| f.validated().is_some())
+    {
+        place.frame = frame;
+    }
+    false
 }
 
 fn key() -> String {
@@ -466,10 +549,11 @@ fn spawn(s: &mut State, id: &str, tx: &mut Tx) {
 
 fn open_face(frame: WindowPlacement, preview: bool, tx: &mut Tx) -> Window {
     let spec = rune::SharedWindowSpec::new(key(), tr("桌面 Bot"), SIDE, face::view)
-        .options(options(SIDE).click_through(preview))
+        .options(face_options(SIDE, preview))
         .window_placement(frame)
         .open_inactive()
         .poll(face::tick)
+        .on_placement(face_placed)
         .on_close_request(|s: &mut State, tx| {
             if !rune::quitting()
                 && let Some(id) = s
@@ -482,6 +566,8 @@ fn open_face(frame: WindowPlacement, preview: bool, tx: &mut Tx) -> Window {
             }
             rune::CloseResponse::Close
         });
+    #[cfg(target_os = "macos")]
+    let spec = spec.on_created(crate::desktop::window_size::prepare_widget);
     Window(tx.open_shared_window(spec))
 }
 
@@ -521,6 +607,7 @@ pub(super) fn poll_on(
     let desk = &mut s.island_dock.companions;
     if desk.session != session {
         desk.clear();
+        desk.rollbacks.clear();
         desk.session = session;
     }
     if let Some(d) = &s.island_dock.companions.drag
@@ -548,9 +635,13 @@ pub(super) fn poll_on(
     let strip = crate::desktop::edge::occupied();
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let strip = None;
-    let repack = desk.strip != strip;
+    let displays = monitors();
+    let sig = (!displays.is_empty()).then(|| snap::displays_signature(&displays));
+    let desk = &mut s.island_dock.companions;
+    let monitors_changed = sig.is_some() && desk.displays_sig != sig;
+    desk.displays_sig = sig;
+    let repack = desk.strip != strip || monitors_changed;
     desk.strip = strip;
-    let displays = std::cell::LazyCell::new(monitors);
     for id in ids {
         let desk = &s.island_dock.companions;
         let add = !desk.faces.contains_key(&id);
@@ -559,7 +650,7 @@ pub(super) fn poll_on(
                 .settings
                 .places
                 .get(&id)
-                .is_some_and(|p| p.side.is_some());
+                .is_some_and(|p| p.side.is_some() || monitors_changed);
         if (add || align) && place(s, &id, None, &displays) {
             if add {
                 spawn(s, &id, tx);

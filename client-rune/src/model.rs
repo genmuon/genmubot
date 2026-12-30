@@ -2709,12 +2709,18 @@ impl State {
             return true;
         }
         self.lend_references(&pending.snapshot.scope.conversation, refs);
+        self.restore_sent_text(pending.key, &pending.sent);
+        true
+    }
+
+    pub(crate) fn restore_sent_text(&mut self, key: String, sent: &str) {
+        let current = self.draft_key() == key;
         let now = if current {
             self.composer.text.as_str()
         } else {
-            self.drafts.get(&pending.key).map_or("", String::as_str)
+            self.drafts.get(&key).map_or("", String::as_str)
         };
-        let restored = words_ahead(&pending.sent, now);
+        let restored = words_ahead(sent, now);
         if current && self.composer.text != restored {
             let end = restored.len();
             self.composer.amend_text(restored.clone());
@@ -2722,8 +2728,7 @@ impl State {
             self.composer.clear_history();
             self.composer_edited();
         }
-        self.drafts.insert(pending.key, restored);
-        true
+        self.drafts.insert(key, restored);
     }
 
     pub(crate) fn optimistic_send_message(&self) -> Option<Value> {
@@ -2898,7 +2903,7 @@ impl State {
         true
     }
     /// Puts files and repositories back into a draft, ahead of those it holds by now.
-    fn restore_turn_edit_media(
+    pub(crate) fn restore_turn_edit_media(
         &mut self,
         key: &str,
         mut files: Vec<Value>,
@@ -3044,11 +3049,17 @@ impl State {
             self.plan_mode.insert(key, plan);
         }
     }
-    pub fn draft_key(&self) -> String {
-        match self.thread.as_deref().filter(|s| !s.is_empty()) {
-            Some(thread) => format!("{}#{thread}", self.selected.as_deref().unwrap_or("")),
-            None => self.selected.clone().unwrap_or_default(),
+    pub fn draft_key_for(bot: &str, thread: Option<&str>) -> String {
+        match thread.filter(|s| !s.is_empty()) {
+            Some(thread) => format!("{bot}#{thread}"),
+            None => bot.to_owned(),
         }
+    }
+    pub fn draft_key(&self) -> String {
+        Self::draft_key_for(
+            self.selected.as_deref().unwrap_or(""),
+            self.thread.as_deref(),
+        )
     }
     pub(crate) fn invalidate_chat_shortcuts(&mut self, bot: &str) {
         self.panel_cache.remove(&bookmarks_path(bot));
@@ -3893,16 +3904,18 @@ impl State {
             self.thread.as_deref(),
         ))
     }
+    pub fn references_for(
+        &self,
+        bot: &str,
+        thread: Option<&str>,
+    ) -> crate::composition::References {
+        self.composition
+            .references(&crate::composition::Conversation::new(bot, thread))
+    }
     pub fn selected_references(&self) -> crate::composition::References {
         self.selected
             .as_ref()
-            .map(|bot| {
-                self.composition
-                    .references(&crate::composition::Conversation::new(
-                        bot,
-                        self.thread.as_deref(),
-                    ))
-            })
+            .map(|bot| self.references_for(bot, self.thread.as_deref()))
             .unwrap_or_default()
     }
     pub fn set_mentions(&mut self, mentions: Option<crate::composition::Mentions>) {
@@ -3932,9 +3945,12 @@ impl State {
             Err(error) => self.error = Some(error),
         }
     }
+    pub fn remove_source_for(&mut self, conv: crate::composition::Conversation, index: usize) {
+        self.composition.remove_source(conv, index);
+    }
     pub fn remove_source(&mut self, index: usize) {
         if let Some(scope) = self.composition_scope() {
-            self.composition.remove_source(scope.conversation, index);
+            self.remove_source_for(scope.conversation, index);
         }
     }
     pub fn clear_reply(&mut self) {
@@ -4203,37 +4219,73 @@ impl State {
             .or_insert_with(|| TextEdit::new(""))
     }
 
-    pub fn selected_repositories(&self) -> &[String] {
+    pub fn repositories_for(&self, key: &str) -> &[String] {
         self.draft_repositories
-            .get(&self.draft_key())
+            .get(key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn selected_repositories(&self) -> &[String] {
+        self.repositories_for(&self.draft_key())
+    }
+
+    pub fn attachments_for(&self, key: &str) -> &[Value] {
+        self.draft_attachments
+            .get(key)
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
 
     pub fn selected_attachments(&self) -> &[Value] {
-        self.draft_attachments
-            .get(&self.draft_key())
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        self.attachments_for(&self.draft_key())
+    }
+
+    pub fn pending_uploads_for(&self, key: &str) -> &[PendingUpload] {
+        self.uploads.get(key).map(Vec::as_slice).unwrap_or(&[])
     }
 
     pub fn pending_uploads(&self) -> &[PendingUpload] {
-        self.uploads
-            .get(&self.draft_key())
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        self.pending_uploads_for(&self.draft_key())
+    }
+
+    pub fn attachments_ready_for(&self, key: &str) -> bool {
+        self.fixture || self.attachment_ready.contains(key)
     }
 
     pub fn attachments_ready(&self) -> bool {
-        self.fixture || self.attachment_ready.contains(&self.draft_key())
+        self.attachments_ready_for(&self.draft_key())
+    }
+
+    pub fn attachment_busy_for(&self, key: &str) -> bool {
+        !self.pending_uploads_for(key).is_empty()
+            || self
+                .removing_attachments
+                .get(key)
+                .is_some_and(|ids| !ids.is_empty())
     }
 
     pub fn attachment_busy(&self) -> bool {
-        !self.pending_uploads().is_empty()
-            || self
-                .removing_attachments
-                .get(&self.draft_key())
-                .is_some_and(|ids| !ids.is_empty())
+        self.attachment_busy_for(&self.draft_key())
+    }
+
+    pub fn bot_attachment_scope(&self, bot: &str) -> Option<AttachmentScope> {
+        if bot.is_empty() {
+            return None;
+        }
+        let session = self.backend_session.or(self.fixture.then_some(0))?;
+        let thread = if self.selected.as_deref() == Some(bot) {
+            self.thread.clone()
+        } else {
+            self.thread_of.get(bot).cloned()
+        };
+        let key = Self::draft_key_for(bot, thread.as_deref());
+        Some(AttachmentScope {
+            session,
+            bot: bot.to_owned(),
+            thread,
+            key,
+        })
     }
 
     pub fn attachment_scope(&self) -> Option<AttachmentScope> {
@@ -4245,13 +4297,21 @@ impl State {
         })
     }
 
-    pub fn queue_reload_attachments(&mut self) {
+    pub fn ensure_drafts_loaded(&mut self, scope: AttachmentScope) {
+        if !self.ready
+            || self.attachments_ready_for(&scope.key)
+            || (self.attachment_reads.contains_key(&scope.key)
+                && !self.attachment_errors.contains_key(&scope.key))
+        {
+            return;
+        }
+        self.reload_attachments_for(scope);
+    }
+
+    pub fn reload_attachments_for(&mut self, scope: AttachmentScope) {
         if !self.ready {
             return;
         }
-        let Some(scope) = self.attachment_scope() else {
-            return;
-        };
         let read = self.attachment_reads.entry(scope.key.clone()).or_default();
         *read = read.wrapping_add(1);
         let read = *read;
@@ -4267,6 +4327,12 @@ impl State {
             revision,
             read,
         });
+    }
+
+    pub fn queue_reload_attachments(&mut self) {
+        if let Some(scope) = self.attachment_scope() {
+            self.reload_attachments_for(scope);
+        }
     }
 
     pub fn queue_files(&mut self, paths: Vec<PathBuf>) {
@@ -4408,19 +4474,16 @@ impl State {
         true
     }
 
-    pub fn queue_remove_attachment(&mut self, id: String) {
-        let Some(scope) = self.attachment_scope() else {
-            return;
-        };
+    pub fn queue_remove_attachment_for(&mut self, scope: AttachmentScope, id: String) {
         if !self.ready
             || self.busy
-            || self.pending_send.is_some()
+            || (self.attachment_scope().as_ref() == Some(&scope) && self.pending_send.is_some())
             || self
                 .actions
                 .iter()
                 .any(|action| matches!(action, Action::Send { .. }))
             || !self
-                .selected_attachments()
+                .attachments_for(&scope.key)
                 .iter()
                 .any(|file| file["id"] == id)
         {
@@ -4435,6 +4498,12 @@ impl State {
             return;
         }
         self.dispatch(Action::RemoveAttachment { scope, id });
+    }
+
+    pub fn queue_remove_attachment(&mut self, id: String) {
+        if let Some(scope) = self.attachment_scope() {
+            self.queue_remove_attachment_for(scope, id);
+        }
     }
 }
 

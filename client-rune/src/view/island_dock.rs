@@ -116,6 +116,8 @@ pub(crate) struct DockState {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     strip_rect: Option<[f32; 4]>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
+    displays_sig: Option<u64>,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     usage_wheel: f32,
     pub(crate) glance: glance::Glance,
     visits: HashMap<String, u32>,
@@ -650,14 +652,7 @@ fn widget_pane(s: &State, k: &Kit, id: &str, size: [f32; 2]) -> El {
 pub(super) fn panels(s: &State, k: &Kit, narrow: bool, phone_size: [f32; 2]) -> Option<El> {
     let snap = RailSnapshot::build(s);
     if snap.columns.is_empty() {
-        return (narrow && s.selected.is_none() && detached(s, BOT)).then(|| {
-            col().h_full().center().child(button(
-                "sidebar-restore",
-                tr("打开 Bot 列表"),
-                k,
-                show_bots,
-            ))
-        });
+        return None;
     }
     let space = s.island_dock.space.get();
     let sizes = (!narrow).then(|| positioned(s, &snap.columns));
@@ -838,20 +833,18 @@ pub(crate) fn release_usage_edge(s: &mut State, screen: (i32, i32), scale: f32, 
         return;
     }
     let point = windows::desktop_point(screen, scale);
-    s.usage_edge = false;
     if crate::desktop::shown()
         && windows::dock_requested(s, false, point, crate::desktop::main_placement)
     {
+        s.usage_edge = false;
         if sidebar::on_bar(s, USAGE) {
             s.island_dock.layout.remove(USAGE);
         } else {
             show(s, USAGE);
         }
         sync(s);
-    } else {
-        windows::float_usage(s, screen, scale, tx);
+        tx.animated();
     }
-    tx.animated();
 }
 
 pub(in crate::view) fn set_usage_edge(s: &mut State, enabled: bool) {
@@ -861,28 +854,6 @@ pub(in crate::view) fn set_usage_edge(s: &mut State, enabled: bool) {
         s.island_dock.layout.remove(USAGE);
         sync(s);
     }
-}
-
-fn park_usage_edge(s: &mut State, point: (f32, f32), tx: &mut rune::Tx) -> bool {
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    {
-        use crate::desktop::edge;
-        let has_rings = |b: &Value| !edge::visible_rings(b, &s.usage_edge_hidden).is_empty();
-        let board = s
-            .panel_cache
-            .get(&s.edge_limits())
-            .filter(|b| has_rings(b))
-            .or_else(|| s.panel_cache.get(crate::model::USAGE_LIMITS));
-        if edge::near_right(point) && board.is_some_and(has_rings) {
-            set_usage_edge(s, true);
-            edge::set_at(point.1);
-            tx.animated();
-            return true;
-        }
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let _ = (s, point, tx);
-    false
 }
 
 pub(crate) fn is_shown(s: &State, id: &str) -> bool {
@@ -1494,7 +1465,7 @@ fn open_header_menu(s: &mut State, id: &str) {
         (s.panel, s.menu_at) = (None, None);
         return close_popup(s);
     }
-    if matches!(id, USAGE | SPACE | BOT | COLLAB) || island(s, id).is_some() || detached(s, id) {
+    if island(s, id).is_some() || detached(s, id) {
         close_popup(s);
         s.error = None;
         s.island_dock.popup = Some(Popup::Bookmark {
@@ -1623,7 +1594,7 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
         list.group(g)
     };
     if from_header && matches!(id.as_str(), BOT | COLLAB | SPACE | USAGE) {
-        return Some(window);
+        return None;
     }
     if matches!(id.as_str(), BOT | COLLAB) {
         return Some(layouts(
@@ -3053,13 +3024,12 @@ fn shelf_badge(s: &State, id: &str, k: &Kit, style: BadgeStyle) -> Option<El> {
 }
 
 fn has_status(s: &State, id: &str) -> bool {
-    matches!(id, BOT | COLLAB | USAGE)
-        || matches!(
-            island(s, id)
-                .and_then(|i| i["kind"].as_str())
-                .map(connector_widget::app),
-            Some("mail" | "github" | "calendar")
-        )
+    matches!(
+        island(s, id)
+            .and_then(|i| i["kind"].as_str())
+            .map(connector_widget::app),
+        Some("mail" | "github" | "calendar")
+    )
 }
 
 fn edit(s: &mut State, id: &str, menu: Menu) {

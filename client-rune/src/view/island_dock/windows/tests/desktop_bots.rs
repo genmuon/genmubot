@@ -1,6 +1,6 @@
 //! Run the shared windows through the same input dispatch as detached widgets.
 use super::*;
-use crate::model::Action;
+use crate::model::{Action, SendOrigin};
 use rune::Runtime;
 
 fn screens() -> Vec<rune::Display> {
@@ -17,7 +17,7 @@ fn sync(rt: &mut Runtime<State>) {
     rt.update(|s, tx| {
         companions::poll_on(s, tx, screens);
     });
-    rt.frame(0.);
+    rt.frame(0.0);
 }
 
 fn setup() -> Runtime<State> {
@@ -88,7 +88,7 @@ fn a_carried_bot_follows_before_release_and_disposes_only_the_preview() {
     let mut rt = setup();
     rt.set_window_pixels(Some((680, 120)));
     rt.state.bots.push(json!({"id":"guest","name":"Guest"}));
-    rt.frame(0.);
+    rt.frame(0.0);
     rt.settle_all();
     let saved = |rt: &Runtime<State>| {
         serde_json::to_value(&rt.state.island_dock.companions.settings).unwrap()
@@ -98,21 +98,21 @@ fn a_carried_bot_follows_before_release_and_disposes_only_the_preview() {
     for cancel in [true, false] {
         let (x, y) = rt.find("bot-guest").unwrap();
         rt.pointer_down(x, y);
-        rt.pointer_move(x - 2., y);
-        rt.frame(0.);
+        rt.pointer_move(x - 2.0, y);
+        rt.frame(0.0);
         assert_eq!(rt.shared_window_keys(), [original.as_str()]);
-        rt.pointer_move(x - 15., y);
-        rt.frame(0.);
+        rt.pointer_move(x - 15.0, y);
+        rt.frame(0.0);
         let preview = popup(&rt, &original);
-        for at in [-8., 7., -144.] {
+        for at in [-8.0, 7.0, -144.0] {
             rt.pointer_move(at, y);
-            rt.frame(0.);
+            rt.frame(0.0);
             assert_eq!(rt.shared_window_keys().len(), 2);
             assert_eq!(popup(&rt, &original), preview);
             assert_eq!(saved(&rt), before);
         }
         rt.with_window(&preview, |w| {
-            w.frame(0.);
+            w.frame(0.0);
             assert!(w.find("desktop-drag").is_some());
             assert!(w.find("desktop-face").is_none());
         })
@@ -123,7 +123,7 @@ fn a_carried_bot_follows_before_release_and_disposes_only_the_preview() {
             rt.pointer_move(x, y);
             rt.pointer_up(x, y);
         }
-        rt.frame(0.);
+        rt.frame(0.0);
         assert!(rt.state.bot_carried.is_none());
         assert_eq!(rt.shared_window_keys(), [original.as_str()]);
         assert_eq!(saved(&rt), before);
@@ -132,48 +132,63 @@ fn a_carried_bot_follows_before_release_and_disposes_only_the_preview() {
 }
 
 #[test]
-fn dropped_links_text_and_files_go_to_the_face_and_wait_for_send() {
+fn dropped_links_text_and_files_go_to_the_face_without_hijacking_the_workbench_composer() {
     let mut rt = setup();
     let face = first(&rt);
     rt.state.selected = Some("art".into());
     rt.state.composer = rune::TextEdit::new("other");
     rt.with_window(&face, |w| {
-        w.frame(0.);
-        w.drop_text("https://example.org/a", Some((40., 40.)));
-        w.frame(0.);
+        w.frame(0.0);
+        w.drop_text("https://example.org/a", Some((40.0, 40.0)));
+        w.frame(0.0);
     })
     .unwrap();
     sync(&mut rt);
-    assert_eq!(rt.state.selected.as_deref(), Some("home"));
-    assert_eq!(rt.state.composer.text, "https://example.org/a");
+    assert_eq!(rt.state.selected.as_deref(), Some("art"));
+    assert_eq!(rt.state.composer.text, "other");
+    assert_eq!(
+        rt.state.drafts.get("home").map(String::as_str),
+        Some("https://example.org/a")
+    );
     let panel = popup(&rt, &face);
     rt.with_window(&panel, |w| {
-        w.frame(0.);
+        w.frame(0.0);
         assert!(w.find("desktop-input").is_some());
-        w.drop_text("notes", Some((115., 108.)));
-        w.frame(0.);
+        w.drop_text("notes", Some((115.0, 108.0)));
+        w.frame(0.0);
     })
     .unwrap();
-    assert_eq!(rt.state.composer.text, "https://example.org/a\nnotes");
+    assert_eq!(rt.state.selected.as_deref(), Some("art"));
+    assert_eq!(rt.state.composer.text, "other");
+    assert_eq!(
+        rt.state.drafts.get("home").map(String::as_str),
+        Some("https://example.org/a\nnotes")
+    );
     rt.with_window(&face, |w| {
-        w.frame(0.);
+        w.frame(0.0);
         let at = w.find("desktop-face").unwrap();
         let path = std::env::temp_dir().join("preview.png");
         w.drag_files(vec![path.clone()], Some(at));
-        w.frame(0.);
+        w.frame(0.0);
         assert_eq!(w.drop_hovered().as_deref(), Some("desktop-face"));
         w.drop_files(vec![path], Some(at));
-        w.frame(0.);
+        w.frame(0.0);
     })
     .unwrap();
     sync(&mut rt);
-    assert_eq!(rt.state.pending_uploads().len(), 1, "{:?}", rt.state.error);
+    assert_eq!(
+        rt.state.pending_uploads_for("home").len(),
+        1,
+        "{:?}",
+        rt.state.error
+    );
+    assert!(rt.state.pending_uploads().is_empty());
     assert!(
         rt.state
             .actions
             .iter()
-            .any(|a| matches!(a,Action::UploadFiles{scope,files}
-        if scope.bot=="home" && files.len()==1))
+            .any(|a| matches!(a, Action::UploadFiles { scope, files }
+                if scope.bot == "home" && files.len() == 1))
     );
     assert!(
         !rt.state
@@ -181,18 +196,19 @@ fn dropped_links_text_and_files_go_to_the_face_and_wait_for_send() {
             .iter()
             .any(|a| matches!(a, Action::Send { .. }))
     );
+    // Switching Bots in the main window does not dismiss the open Desktop Bot quick chat.
     rt.state.select_bot("art".into());
     sync(&mut rt);
     assert_eq!(rt.state.composer.text, "other");
-    assert_eq!(rt.shared_window_keys().len(), 1);
+    assert_eq!(rt.shared_window_keys().len(), 2);
 }
 
 fn right_click(rt: &mut Runtime<State>, face: &str) -> String {
     rt.with_window(face, |w| {
-        w.frame(0.);
-        w.secondary_down(40., 40.);
-        w.secondary_up(40., 40.);
-        w.frame(0.);
+        w.frame(0.0);
+        w.secondary_down(40.0, 40.0);
+        w.secondary_up(40.0, 40.0);
+        w.frame(0.0);
     })
     .unwrap();
     sync(rt);
@@ -225,7 +241,7 @@ fn desktop_menu_respects_contrast_and_reduced_transparency() {
             assert_eq!(veil.is_some(), cfg!(target_os = "macos") && !opaque);
             // During the reveal only the contents may fade.
             if let Some(surface) = veil {
-                assert_eq!(surface.opacity * surface.layer_opacity, 1.);
+                assert_eq!(surface.opacity * surface.layer_opacity, 1.0);
             }
             assert!(w.find("desktop-panel").is_some());
         }
@@ -253,14 +269,14 @@ fn an_open_quick_chat_keeps_its_draft_and_repaints_with_the_workbench() {
             sync(&mut rt);
             rt.with_window(&editor, |w| {
                 w.set_system_dark(system_dark);
-                w.frame(0.);
+                w.frame(0.0);
                 w.settle_all();
-                w.frame(0.);
+                w.frame(0.0);
                 let k = theme::with_system_unscaled(&w.state, system_dark);
                 assert_eq!(k.dark, dark);
                 let paper = theme::sheet(&w.state, &k);
                 let (key, expected) = if cfg!(target_os = "macos") && texture == "flow" {
-                    let tint = theme::overlay_opacity(w.state.glass_tint / 100.);
+                    let tint = theme::overlay_opacity(w.state.glass_tint / 100.0);
                     ("widget-compact-veil", paper.alpha(tint))
                 } else {
                     ("widget-compact", paper)
@@ -281,14 +297,14 @@ fn an_open_quick_chat_keeps_its_draft_and_repaints_with_the_workbench() {
 }
 
 #[test]
-fn hovering_invites_a_message_without_switching_until_invoked() {
+fn hovering_and_clicking_open_quick_chat_without_switching_the_workbench_conversation() {
     let mut rt = setup();
     let face = first(&rt);
     rt.state.selected = Some("art".into());
     rt.state.composer = rune::TextEdit::new("other draft");
     rt.with_window(&face, |w| {
-        w.frame(0.);
-        w.pointer_move(40., 40.);
+        w.frame(0.0);
+        w.pointer_move(40.0, 40.0);
         w.frame(0.18);
     })
     .unwrap();
@@ -303,28 +319,351 @@ fn hovering_invites_a_message_without_switching_until_invoked() {
     assert_eq!(rt.state.selected.as_deref(), Some("art"));
     assert!(rt.state.actions.is_empty());
     rt.with_window(&face, |w| {
-        w.pointer_move(-1., -1.);
-        w.frame(0.);
+        w.pointer_move(-1.0, -1.0);
+        w.frame(0.0);
     })
     .unwrap();
     sync(&mut rt);
     rt.with_window(&hint, |w| {
-        w.frame(0.);
+        w.frame(0.0);
         assert!(w.find("desktop-input").is_none());
         assert!(w.find("desktop-hint-open").is_some());
         press(w, "desktop-hint-action");
     })
     .unwrap();
     sync(&mut rt);
-    assert_eq!(rt.state.selected.as_deref(), Some("home"));
+    assert_eq!(rt.state.selected.as_deref(), Some("art"));
+    assert_eq!(rt.state.composer.text, "other draft");
     let editor = popup(&rt, &face);
     rt.with_window(&editor, |w| {
-        w.frame(0.);
+        w.frame(0.0);
+        assert!(w.find("desktop-input").is_some());
+        press(w, "desktop-close");
+    })
+    .unwrap();
+    sync(&mut rt);
+    // Left-clicking the face directly opens quick chat too, or the pending approval when waiting.
+    rt.with_window(&face, |w| press(w, "desktop-face")).unwrap();
+    sync(&mut rt);
+    let editor = popup(&rt, &face);
+    rt.with_window(&editor, |w| {
+        w.frame(0.0);
         assert!(w.find("desktop-input").is_some());
     })
     .unwrap();
-    rt.state.select_bot("art".into());
+    assert_eq!(rt.state.selected.as_deref(), Some("art"));
     assert_eq!(rt.state.composer.text, "other draft");
+    rt.state.waiting = vec![approval()];
+    rt.with_window(&face, |w| press(w, "desktop-face")).unwrap();
+    sync(&mut rt);
+    assert!(
+        rt.state
+            .island_dock
+            .companions
+            .reviewing("pending", "accepted-payload")
+    );
+}
+
+#[test]
+fn quick_chat_sends_from_the_desktop_bot_shows_stop_and_answer_and_rolls_back_on_failure() {
+    let mut rt = setup();
+    let face = first(&rt);
+    rt.state.selected = Some("art".into());
+    rt.state.composer = rune::TextEdit::new("keep workbench draft");
+    rt.with_window(&face, |w| {
+        w.frame(0.0);
+        w.drop_text("summarise today", Some((40.0, 40.0)));
+        w.frame(0.0);
+    })
+    .unwrap();
+    sync(&mut rt);
+    let editor = popup(&rt, &face);
+    rt.with_window(&editor, |w| press(w, "desktop-send"))
+        .unwrap();
+    sync(&mut rt);
+    assert_eq!(rt.state.selected.as_deref(), Some("art"));
+    assert_eq!(rt.state.composer.text, "keep workbench draft");
+    let sent_key = rt
+        .state
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Send {
+                origin: SendOrigin::Widget,
+                bot,
+                key,
+                sent,
+                ..
+            } if bot == "home"
+                && key.starts_with(companions::REQUEST_PREFIX)
+                && sent == "summarise today" =>
+            {
+                Some(key.clone())
+            }
+            _ => None,
+        })
+        .expect("desktop quick chat must send via SendOrigin::Widget");
+    rt.state.actions.clear();
+
+    // Simulate a rejection and verify full draft rollback inside the quick chat.
+    companions::failed(&mut rt.state, &sent_key, "网络异常");
+    sync(&mut rt);
+    assert_eq!(
+        rt.state.drafts.get("home").map(String::as_str),
+        Some("summarise today")
+    );
+    rt.with_window(&editor, |w| press(w, "desktop-send"))
+        .unwrap();
+    sync(&mut rt);
+    let second_key = rt
+        .state
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Send { key, .. } => Some(key.clone()),
+            _ => None,
+        })
+        .unwrap();
+    rt.state.actions.clear();
+
+    // Receipt marks the turn active, exposes Stop, and displays the reply preview without navigating.
+    assert!(companions::accepted(
+        &mut rt.state,
+        &second_key,
+        Some("task-42".into())
+    ));
+    rt.state
+        .thinking
+        .push(("task-42".into(), "home".into(), "search:docs".into()));
+    sync(&mut rt);
+    rt.with_window(&editor, |w| {
+        w.frame(0.0);
+        assert!(w.find("desktop-working").is_some());
+        assert!(w.find("desktop-stop").is_some());
+        press(w, "desktop-stop");
+    })
+    .unwrap();
+    assert!(
+        rt.state
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::Stop(t) if t == "task-42"))
+    );
+    rt.state.actions.clear();
+    rt.state.thinking.clear();
+    rt.state.bots[1]["working"] = true.into();
+    rt.state.bots[1]["unread"] = true.into();
+    rt.state.bots[1]["unread_cursor"] = 9.into();
+    rt.state.bots[1]["unread_tab"] = "other".into();
+    rt.state.bots[1]["unread_preview"] = "另一标签的回复".into();
+    sync(&mut rt);
+    rt.with_window(&editor, |w| {
+        w.frame(0.0);
+        assert!(w.find("desktop-working").is_some());
+        assert!(w.find("desktop-stop").is_none());
+        assert!(w.find("desktop-answer").is_none());
+    })
+    .unwrap();
+    rt.state.bots[1]["unread_tab"] = "".into();
+    rt.state.bots[1]["unread_cursor"] = 10.into();
+    rt.state.bots[1]["unread_preview"] = "今日已完成三项任务。".into();
+    sync(&mut rt);
+    rt.with_window(&editor, |w| {
+        w.frame(0.0);
+        assert!(w.find("desktop-answer").is_some());
+    })
+    .unwrap();
+    assert_eq!(rt.state.selected.as_deref(), Some("art"));
+
+    // A confirmed successor in the same tab can be stopped, never its predecessor.
+    rt.state.selected = Some("home".into());
+    rt.state.composer = rune::TextEdit::new("");
+    rt.state
+        .thinking
+        .push(("task-43".into(), "home".into(), "search:docs".into()));
+    sync(&mut rt);
+    rt.with_window(&editor, |w| press(w, "desktop-stop"))
+        .unwrap();
+    assert!(
+        rt.state
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::Stop(t) if t == "task-43"))
+    );
+    assert!(
+        !rt.state
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::Stop(t) if t == "task-42"))
+    );
+}
+
+#[test]
+fn quick_chat_late_failure_restores_the_closed_draft_only_in_its_original_session() {
+    for stale in [false, true] {
+        let mut rt = setup();
+        let face = first(&rt);
+        rt.state
+            .queue_reply(7, crate::composition::ReplyFrom::Bot, "original", None);
+        let quote = rt.state.selected_references();
+        assert!(quote.reply.is_some());
+        let file = json!({"id":"first","name":"first.txt"});
+        rt.state
+            .draft_attachments
+            .insert("home".into(), vec![file.clone()]);
+        rt.state
+            .draft_repositories
+            .insert("home".into(), vec!["org/first".into()]);
+        rt.with_window(&face, |w| {
+            w.frame(0.0);
+            w.drop_text("summarise today", Some((40.0, 40.0)));
+            w.frame(0.0);
+        })
+        .unwrap();
+        sync(&mut rt);
+        let editor = popup(&rt, &face);
+        rt.with_window(&editor, |w| press(w, "desktop-send"))
+            .unwrap();
+        sync(&mut rt);
+        let key = rt
+            .state
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Send { key, bot, .. } if bot == "home" => Some(key.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(rt.state.selected_references().reply.is_none());
+        assert!(rt.state.attachments_for("home").is_empty());
+        assert!(rt.state.repositories_for("home").is_empty());
+        rt.with_window(&editor, |w| press(w, "desktop-close"))
+            .unwrap();
+        sync(&mut rt);
+        assert!(!rt.shared_window_keys().contains(&editor.as_str()));
+
+        if stale {
+            rt.state.backend_session = Some(1);
+        }
+        rt.state.selected = Some("art".into());
+        rt.state.composer = rune::TextEdit::new("unrelated");
+        rt.state.drafts.insert("home".into(), "new words".into());
+        let next = json!({"id":"next","name":"next.txt"});
+        rt.state
+            .draft_attachments
+            .insert("home".into(), vec![next.clone()]);
+        rt.state
+            .draft_repositories
+            .insert("home".into(), vec!["org/next".into()]);
+        crate::view::selection_bar::outcome(&mut rt.state, &key, Err("网络异常".into()));
+        companions::failed(&mut rt.state, &key, "duplicate");
+        assert_eq!(rt.state.composer.text, "unrelated");
+        assert!(rt.state.selected_references().reply.is_none());
+        if stale {
+            assert_eq!(rt.state.drafts["home"], "new words");
+            assert_eq!(rt.state.attachments_for("home"), &[next]);
+            assert_eq!(rt.state.repositories_for("home"), &["org/next"]);
+            assert!(rt.state.references_for("home", None).reply.is_none());
+        } else {
+            assert_eq!(rt.state.drafts["home"], "summarise today\n\nnew words");
+            assert_eq!(rt.state.attachments_for("home"), &[file, next]);
+            assert_eq!(
+                rt.state.repositories_for("home"),
+                &["org/first", "org/next"]
+            );
+            assert_eq!(rt.state.references_for("home", None), quote);
+        }
+    }
+}
+
+#[test]
+fn idle_unfocused_desktop_bot_sleeps_at_zero_hertz_and_repacks_when_a_monitor_disconnects() {
+    let mut rt = setup();
+    let dual = || {
+        vec![
+            rune::Display {
+                id: None,
+                name: None,
+                primary: true,
+                position: (0, 0),
+                size: (1920, 1080),
+                scale: 1.0,
+            },
+            rune::Display {
+                id: None,
+                name: None,
+                primary: false,
+                position: (1920, 0),
+                size: (1920, 1080),
+                scale: 2.0,
+            },
+        ]
+    };
+    rt.update(|s, tx| {
+        companions::poll_on(s, tx, dual);
+    });
+    rt.frame(0.0);
+    let face = first(&rt);
+    // Unfocused, idle and unhovered: polling the face animation requests no wake frames (0 Hz).
+    rt.with_window(&face, |w| {
+        w.frame(0.0);
+        let mut redrew = true;
+        w.update(|s, tx| {
+            redrew = companions::face::tick(s, 1.0, tx);
+        });
+        assert!(!redrew);
+    })
+    .unwrap();
+
+    // Place the face on the secondary 2x monitor, then unplug that monitor: poll_on repacks onto primary 1x.
+    rt.update(|s, _| {
+        companions::place(s, "home", Some((3800.0, 500.0)), &dual());
+    });
+    let saved = |rt: &Runtime<State>| {
+        serde_json::to_value(&rt.state.island_dock.companions.settings).unwrap()
+    };
+    assert_eq!(saved(&rt)["places"]["home"]["frame"]["scale"], json!(2.0));
+    assert!(
+        saved(&rt)["places"]["home"]["frame"]["position"][0]
+            .as_i64()
+            .unwrap()
+            >= 1920
+    );
+    rt.update(|s, tx| {
+        companions::poll_on(s, tx, screens);
+    });
+    let repacked = saved(&rt);
+    assert_eq!(repacked["places"]["home"]["frame"]["scale"], json!(1.25));
+    assert!(
+        repacked["places"]["home"]["frame"]["position"][0]
+            .as_i64()
+            .unwrap()
+            < 1920
+    );
+
+    // Dragging onto an exposed workbench area docks (hides) the Desktop Bot, while occluded areas do not.
+    let wb = WindowPlacement {
+        position: (200, 100),
+        content_position: (200, 100),
+        content_size: (800, 600),
+        scale: 1.0,
+        ..Default::default()
+    };
+    assert!(companions::dock_to_workbench_at(
+        (450.0, 300.0),
+        Some(wb),
+        |_| true
+    ));
+    assert!(!companions::dock_to_workbench_at(
+        (450.0, 300.0),
+        Some(wb),
+        |_| false
+    ));
+    assert!(!companions::dock_to_workbench_at(
+        (50.0, 300.0),
+        Some(wb),
+        |_| true
+    ));
 }
 
 #[test]
@@ -334,7 +673,7 @@ fn menu_goes_back_and_reminders_are_muted_for_one_bot_only() {
     choose_action(&mut rt, &face, "desktop-switch");
     let picker = popup(&rt, &face);
     rt.with_window(&picker, |w| {
-        w.frame(0.);
+        w.frame(0.0);
         assert!(w.find("desktop-switch-art").is_some());
         assert!(w.find("desktop-switch-room").is_none());
         press(w, "desktop-back");
@@ -343,6 +682,8 @@ fn menu_goes_back_and_reminders_are_muted_for_one_bot_only() {
     sync(&mut rt);
     let menu = popup(&rt, &face);
     rt.with_window(&menu, |w| {
+        w.frame(0.0);
+        assert!(w.find("desktop-capture").is_some());
         press(w, "desktop-announce");
         press(w, "desktop-close");
     })
@@ -387,7 +728,7 @@ fn only_fresh_reader_activity_speaks_and_read_elsewhere_dismisses_it() {
     sync(&mut rt);
     let hint = popup(&rt, &face);
     rt.with_window(&hint, |w| {
-        w.frame(0.);
+        w.frame(0.0);
         assert!(w.find("desktop-hint-close").is_some());
         assert!(w.find("desktop-input").is_none());
     })
@@ -445,9 +786,9 @@ fn selecting_a_region_never_navigates_or_sends_before_a_successful_capture() {
         sync(&mut rt);
         let surface = popup(&rt, &face);
         rt.with_window(&surface, |w| {
-            w.frame(0.);
-            w.pointer_move(67., 87.);
-            w.frame(0.);
+            w.frame(0.0);
+            w.pointer_move(67.0, 87.0);
+            w.frame(0.0);
             assert!(w.find("desktop-region-marker").is_some());
             assert!(w.find("desktop-region-target").is_none());
             match exit {
@@ -455,21 +796,21 @@ fn selecting_a_region_never_navigates_or_sends_before_a_successful_capture() {
                     w.key(rune::KeyEvent::from(rune::Key::Escape));
                 }
                 "secondary" => {
-                    w.secondary_down(67., 87.);
-                    w.secondary_up(67., 87.);
+                    w.secondary_down(67.0, 87.0);
+                    w.secondary_up(67.0, 87.0);
                 }
                 "drag" => {
-                    w.pointer_down(67., 87.);
-                    w.pointer_move(405., 222.);
-                    w.frame(0.);
+                    w.pointer_down(67.0, 87.0);
+                    w.pointer_move(405.0, 222.0);
+                    w.frame(0.0);
                     assert!(w.find("desktop-region-target").is_some());
-                    w.pointer_up(405., 222.);
+                    w.pointer_up(405.0, 222.0);
                 }
                 _ => {
                     w.state.backend_session = Some(23);
                 }
             }
-            w.frame(0.);
+            w.frame(0.0);
         })
         .unwrap();
         sync(&mut rt);
@@ -497,9 +838,9 @@ fn cancelling_a_selection_restores_the_same_editor() {
         .unwrap()
         .to_owned();
     rt.with_window(&surface, |w| {
-        w.frame(0.);
+        w.frame(0.0);
         w.key(rune::KeyEvent::from(rune::Key::Escape));
-        w.frame(0.);
+        w.frame(0.0);
     })
     .unwrap();
     sync(&mut rt);
@@ -528,8 +869,8 @@ fn approval_matches_identity_and_payload_without_navigating() {
         let panel = popup(&rt, &face);
         rt.with_window(&panel, |w| press(w, button)).unwrap();
         assert_eq!(rt.state.selected.as_deref(), Some("art"));
-        assert!(rt.state.actions.iter().any(|a|matches!(a,Action::Approve{bot,id,payload_hash,allow}
-            if bot=="home" && id=="pending" && payload_hash=="accepted-payload" && *allow==approved)));
+        assert!(rt.state.actions.iter().any(|a| matches!(a, Action::Approve { bot, id, payload_hash, allow }
+            if bot == "home" && id == "pending" && payload_hash == "accepted-payload" && *allow == approved)));
     }
 }
 
@@ -641,9 +982,11 @@ fn widget_drop_preserves_the_source_and_the_other_bots_draft() {
     };
     rt.update(|s, tx| companions::drop_item(s, "home", item(), tx));
     sync(&mut rt);
-    assert_eq!(rt.state.selected.as_deref(), Some("home"));
-    assert!(item().included(&rt.state));
-    assert!(rt.state.composer.text.is_empty());
+    assert_eq!(rt.state.selected.as_deref(), Some("art"));
+    assert_eq!(rt.state.composer.text, "unfinished");
+    let home_scope = rt.state.bot_attachment_scope("home").unwrap();
+    assert!(item().included_in(&rt.state, &home_scope));
+    assert!(!item().included(&rt.state));
     assert!(
         !rt.state
             .actions
@@ -652,14 +995,10 @@ fn widget_drop_preserves_the_source_and_the_other_bots_draft() {
     );
     let ask = popup(&rt, &face);
     rt.with_window(&ask, |w| {
-        w.frame(0.);
+        w.frame(0.0);
         assert!(w.find("desktop-input").is_some());
     })
     .unwrap();
-    rt.state.select_bot("art".into());
-    sync(&mut rt);
-    assert_eq!(rt.state.composer.text, "unfinished");
-    assert!(!item().included(&rt.state));
 }
 
 #[test]
@@ -670,7 +1009,7 @@ fn a_single_available_bot_needs_no_switch_menu() {
     let face = first(&rt);
     let menu = right_click(&mut rt, &face);
     rt.with_window(&menu, |w| {
-        w.frame(0.);
+        w.frame(0.0);
         assert!(w.find("desktop-switch").is_none());
         assert!(w.find("desktop-settings").is_some());
         assert!(w.find("desktop-hide").is_some());
@@ -683,6 +1022,7 @@ fn a_letter_uses_its_original_mailbox_but_the_faces_own_conversation() {
     use crate::mail_operations::{MailAction, MailRef, MailStatus, Mailbox};
     let mut rt = setup();
     rt.state.selected = Some("art".into());
+    rt.state.composer = rune::TextEdit::new("art draft");
     rt.state.mail.session = Some(0);
     rt.state.mail.boxes.insert(
         "work".into(),
@@ -704,7 +1044,8 @@ fn a_letter_uses_its_original_mailbox_but_the_faces_own_conversation() {
     assert!(item.available(&rt.state));
     rt.update(|s, tx| companions::drop_item(s, "home", item, tx));
     sync(&mut rt);
-    assert_eq!(rt.state.selected.as_deref(), Some("home"));
+    assert_eq!(rt.state.selected.as_deref(), Some("art"));
+    assert_eq!(rt.state.composer.text, "art draft");
     assert_eq!(rt.state.mail.current, None);
     let Some(MailAction::ToChat { transfer, .. }) = rt.state.mail.actions.pop_front() else {
         panic!("the original letter must use the normal mail transfer");
@@ -712,7 +1053,7 @@ fn a_letter_uses_its_original_mailbox_but_the_faces_own_conversation() {
     assert_eq!(transfer.reference, letter);
     assert_eq!(transfer.account.as_deref(), Some("inbox@example.invalid"));
     assert_eq!(transfer.target.bot, "home");
-    assert_eq!(transfer.target.key, rt.state.draft_key());
+    assert_eq!(transfer.target.key, "home");
     assert!(
         !rt.state
             .actions

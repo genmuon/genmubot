@@ -991,11 +991,8 @@ fn the_usage_rail_opens_one_live_report_with_limits_ranges_and_bots() {
     rt.frame(0.);
     rt.settle_all();
     rt.frame(0.);
-    assert_eq!(
-        rt.state.panel.as_deref(),
-        Some(crate::view::island_dock::MENU)
-    );
-    assert!(rt.find("island-popout").is_some());
+    assert!(rt.state.panel.is_none());
+    assert!(rt.find("island-popout").is_none());
 }
 
 #[test]

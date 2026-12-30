@@ -956,7 +956,7 @@ fn stale_to_chat_reply_after_session_switch_releases_hold_without_uploading_or_e
 }
 
 #[test]
-fn detached_space_menus_use_window_local_coordinates() {
+fn space_menus_use_window_local_coordinates() {
     let size = (1180.0, 800.0);
     let mut rt = rune::App::new(rune::AppSpec::new(
         "Workbench",
@@ -971,24 +971,17 @@ fn detached_space_menus_use_window_local_coordinates() {
     .turn_scope_with_key(crate::view::popout::enter, crate::view::popout::leave)
     .headless_runtime(size, Env::new(false, 1.0));
     rt.frame(0.0);
-    rt.update(|s, tx| {
+    rt.update(|s, _| {
         fixture(s, "mine");
         assert_eq!(menu_anchor(s, ADD).as_deref(), Some(ADD));
-        crate::view::island_dock::fixture_detach(s, BOOKMARK, tx);
+        crate::view::island_dock::fixture_show(s, BOOKMARK);
     });
     rt.frame(0.0);
-    let key = rt.shared_window_keys()[0].to_owned();
-    rt.with_window(&key, |w| right_click(w, "space-item-mine/周报.md"))
-        .unwrap();
+    right_click(&mut rt, "space-item-mine/周报.md");
     rt.frame(0.0);
     assert_eq!(rt.state.panel.as_deref(), Some(MENU));
     assert!(rt.state.menu_at.is_some());
-    assert!(rt.find("menu-layer").is_none());
-    rt.with_window(&key, |w| {
-        w.frame(0.0);
-        assert!(w.find("menu-layer").is_some());
-    })
-    .unwrap();
+    assert!(rt.find("menu-layer").is_some());
     assert_eq!(menu_anchor(&rt.state, ADD).as_deref(), Some(ADD));
     assert_eq!(menu_anchor(&rt.state, CRUMBS).as_deref(), Some(CRUMBS));
 }
