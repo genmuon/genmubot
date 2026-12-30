@@ -837,6 +837,7 @@ pub enum Action {
     /// GitHub repositories granted to the connector in the open tab.
     ReadConnectorRepositories(crate::view::panels::connections::RepositoryRead),
     ReadBotIntro(crate::view::bot_intro::Read),
+    ReadDesktopReply(crate::view::island_dock::companions::ReplyRead),
     Screen(crate::view::panels::screen::Request),
     Connector(crate::view::panels::connections::Request),
     ConnectorWait(crate::view::panels::connections::Request),

@@ -154,7 +154,9 @@ fn dropped_links_text_and_files_go_to_the_face_without_hijacking_the_workbench_c
     rt.with_window(&panel, |w| {
         w.frame(0.0);
         assert!(w.find("desktop-input").is_some());
-        w.drop_text("notes", Some((115.0, 108.0)));
+        // On the well padding, not in the middle of the editable URL.
+        let [x, y, _, h] = w.presented("desktop-composer").unwrap().0;
+        w.drop_text("notes", Some((x + 3., y + h * 0.5)));
         w.frame(0.0);
     })
     .unwrap();
@@ -247,6 +249,102 @@ fn desktop_menu_respects_contrast_and_reduced_transparency() {
         }
     })
     .unwrap();
+}
+
+#[test]
+#[ignore = "changes the process language; run localization_tests serially"]
+fn localization_tests_desktop_menu_and_picker_keep_their_words_and_header() {
+    use genmubot_client_core::i18n::{LANGUAGES, set_language};
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_language("zh");
+        }
+    }
+    let _restore = Restore;
+    for &(lang, _) in &LANGUAGES {
+        set_language(lang);
+        let mut rt = setup();
+        let face = first(&rt);
+        let mut window = right_click(&mut rt, &face);
+        let mut header = None;
+        for action in ["desktop-switch", "desktop-back"] {
+            rt.with_window(&window, |w| {
+                w.frame(0.);
+                w.settle_all();
+                w.frame(0.);
+                let items = w.elements();
+                assert_eq!(
+                    items
+                        .iter()
+                        .filter(|e| e.role == "menu" && e.label.is_some())
+                        .count(),
+                    1
+                );
+                for item in &items {
+                    assert!(!item.text_cut, "{lang} {action} {:?}", item.text);
+                }
+                let close = w.presented("desktop-close").unwrap().0;
+                assert_eq!(*header.get_or_insert(close), close, "{lang}");
+                press(w, action);
+            })
+            .unwrap();
+            sync(&mut rt);
+            window = popup(&rt, &face);
+        }
+    }
+}
+
+#[test]
+fn quick_chat_actions_share_the_field_and_leave_the_text_its_own_width() {
+    for draft in [
+        "",
+        "A long line of text to wrap in the small desktop composer. "
+            .repeat(8)
+            .as_str(),
+    ] {
+        let mut rt = setup();
+        rt.state.bots[1]["name"] = "Studio ".repeat(18).into();
+        let face = first(&rt);
+        choose_action(&mut rt, &face, "desktop-chat");
+        let editor = popup(&rt, &face);
+        rt.state.composer = rune::TextEdit::new(draft);
+        sync(&mut rt);
+        rt.with_window(&editor, |w| {
+            if !draft.is_empty() {
+                w.set_viewport((356., 184.), 1.25);
+                w.frame(0.);
+            }
+            w.frame(0.);
+            w.settle_all();
+            w.frame(0.);
+            let items = w.elements();
+            let item = |key: &str| {
+                items
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap()
+            };
+            let [x, y, width, height] = item("desktop-composer").rect;
+            let [left, _, text_width, _] = item("desktop-input").rect;
+            assert!(left > x && text_width > 100.0);
+            assert_eq!(height <= 40., draft.is_empty(), "field height {height}");
+            let mut end = left + text_width;
+            for key in ["desktop-select", "desktop-mic", "desktop-send"] {
+                let [bx, by, bw, bh] = item(key).rect;
+                assert!(bx >= end && by >= y && by + bh <= y + height, "{key}");
+                assert!((by + bh - (y + height - 4.0)).abs() <= 1.0, "{key}");
+                end = bx + bw;
+            }
+            assert!((x + width - end - 4.0).abs() <= 1.0);
+            for key in ["desktop-open", "desktop-close"] {
+                let button = item(key);
+                assert_eq!(button.rect[2..], [28.0, 28.0]);
+                assert_ne!(button.fill, rune::Color::TRANSPARENT);
+            }
+        })
+        .unwrap();
+    }
 }
 
 #[test]
@@ -426,7 +524,7 @@ fn quick_chat_sends_from_the_desktop_bot_shows_stop_and_answer_and_rolls_back_on
         .unwrap();
     rt.state.actions.clear();
 
-    // Receipt marks the turn active, exposes Stop, and displays the reply preview without navigating.
+    // Receipt marks the turn active, exposes Stop and reads the complete reply without navigating.
     assert!(companions::accepted(
         &mut rt.state,
         &second_key,
@@ -468,6 +566,51 @@ fn quick_chat_sends_from_the_desktop_bot_shows_stop_and_answer_and_rolls_back_on
     rt.state.bots[1]["unread_cursor"] = 10.into();
     rt.state.bots[1]["unread_preview"] = "今日已完成三项任务。".into();
     sync(&mut rt);
+    let read = rt
+        .state
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            Action::ReadDesktopReply(read) => Some(read.clone()),
+            _ => None,
+        })
+        .expect("only the delivered tab is read");
+    assert_eq!(
+        read.path(),
+        "/bots/home/chat?before=11&history_only=true&thread="
+    );
+    assert!(
+        read.text(reply_page("other", "task-42", "wrong tab"))
+            .is_none()
+    );
+    assert!(read.text(reply_page("", "task-1", "wrong task")).is_none());
+    assert!(read.clone().apply(&mut rt.state, Err(())));
+    sync(&mut rt);
+    rt.with_window(&editor, |w| {
+        // The headless host does not apply the bubble's native resize request.
+        w.set_viewport((356., 196.), 1.25);
+        w.frame(0.);
+        w.settle_all();
+        w.frame(0.);
+        assert!(w.state.ready);
+        press(w, "desktop-read-retry");
+    })
+    .unwrap();
+    assert_eq!(
+        rt.state
+            .actions
+            .iter()
+            .filter(|a| matches!(a, Action::ReadDesktopReply(_)))
+            .count(),
+        2
+    );
+    assert!(matches!(
+        rt.state.actions.last(),
+        Some(Action::ReadDesktopReply(_))
+    ));
+    let reply = read.text(reply_page("", "task-42", "今日已完成三项任务。"));
+    assert!(read.apply(&mut rt.state, Ok(reply)));
+    sync(&mut rt);
     rt.with_window(&editor, |w| {
         w.frame(0.0);
         assert!(w.find("desktop-answer").is_some());
@@ -475,6 +618,16 @@ fn quick_chat_sends_from_the_desktop_bot_shows_stop_and_answer_and_rolls_back_on
     .unwrap();
     assert_eq!(rt.state.selected.as_deref(), Some("art"));
 
+    rt.state.bots[1]["unread_cursor"] = 11.into();
+    sync(&mut rt);
+    assert_eq!(
+        rt.state
+            .actions
+            .iter()
+            .filter(|a| matches!(a, Action::ReadDesktopReply(_)))
+            .count(),
+        2
+    );
     // A confirmed successor in the same tab can be stopped, never its predecessor.
     rt.state.selected = Some("home".into());
     rt.state.composer = rune::TextEdit::new("");
@@ -496,6 +649,122 @@ fn quick_chat_sends_from_the_desktop_bot_shows_stop_and_answer_and_rolls_back_on
             .iter()
             .any(|a| matches!(a, Action::Stop(t) if t == "task-42"))
     );
+}
+
+fn reply_page(tab: &str, task: &str, text: &str) -> Value {
+    json!({
+        "team_read": {"tab": tab},
+        "entries": [{"id":10, "task_id":task, "event":{"kind":"output",
+            "data":{"item":{"type":"agent_message","text":text}}}}]
+    })
+}
+
+#[test]
+fn long_desktop_replies_scroll_in_both_directions_without_moving_the_header_or_input() {
+    for elsewhere in [false, true] {
+        let mut rt = setup();
+        let face = first(&rt);
+        if elsewhere {
+            rt.state.selected = Some("art".into());
+        }
+        choose_action(&mut rt, &face, "desktop-chat");
+        let editor = popup(&rt, &face);
+        rt.with_window(&editor, |w| {
+            w.frame(0.);
+            w.drop_text("show the list", Some((60., 60.)));
+            w.frame(0.);
+        })
+        .unwrap();
+        sync(&mut rt);
+        rt.with_window(&editor, |w| press(w, "desktop-send"))
+            .unwrap();
+        let key = rt
+            .state
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Send { key, .. } => Some(key.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(companions::accepted(
+            &mut rt.state,
+            &key,
+            Some("answer".into())
+        ));
+        let long = "这里是完整的回复，支持滚动。\n".repeat(45) + "last line";
+        if elsewhere {
+            rt.state.bots[1]["unread_tab"] = "".into();
+            rt.state.bots[1]["unread_cursor"] = 10.into();
+            rt.state.bots[1]["unread_preview"] = long.chars().take(160).collect::<String>().into();
+            sync(&mut rt);
+            let read = rt
+                .state
+                .actions
+                .iter()
+                .find_map(|a| match a {
+                    Action::ReadDesktopReply(read) => Some(read.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            let reply = read.text(reply_page("", "answer", &long));
+            assert!(read.apply(&mut rt.state, Ok(reply)));
+        } else {
+            rt.state.messages = vec![json!({"task_id":"answer","role":"assistant","text":long})];
+        }
+        for _ in 0..3 {
+            sync(&mut rt);
+            rt.with_window(&editor, |w| {
+                w.frame(0.);
+                w.settle_all();
+            })
+            .unwrap();
+        }
+        rt.with_window(&editor, |w| {
+            // The headless window host does not apply native resize requests.
+            w.set_viewport((356., 384.), 1.25);
+            w.frame(0.);
+            w.settle_all();
+            w.frame(0.);
+            let rect = |w: &Runtime<State>, key| w.presented(key).unwrap().0;
+            let fixed =
+                |w: &Runtime<State>| [rect(w, "desktop-close"), rect(w, "desktop-composer")];
+            let frame = fixed(w);
+            let [x, y, width, height] = rect(w, "desktop-replies");
+            let start = rect(w, "desktop-answer-text");
+            assert!(height > 80. && start[3] > 800., "{height} {start:?}");
+            assert!(start[1] >= y && start[1] < y + 8.);
+            for delta in [-10000., 10000.] {
+                w.wheel(x + width / 2., y + height / 2., delta);
+                w.frame(0.);
+                w.settle_all();
+                w.frame(0.);
+                assert_eq!(frame, fixed(w));
+                let body = rect(w, "desktop-answer-text");
+                if delta < 0. {
+                    assert!(
+                        body[1] + body[3] <= y + height + 1.,
+                        "{body:?} {y} {height}"
+                    );
+                } else {
+                    assert!((body[1] - start[1]).abs() <= 1.);
+                }
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            rt.state.selected.as_deref(),
+            Some(if elsewhere { "art" } else { "home" })
+        );
+        assert_eq!(
+            rt.state
+                .actions
+                .iter()
+                .filter(|a| matches!(a, Action::ReadDesktopReply(_)))
+                .count(),
+            usize::from(elsewhere)
+        );
+    }
 }
 
 #[test]
@@ -664,6 +933,55 @@ fn idle_unfocused_desktop_bot_sleeps_at_zero_hertz_and_repacks_when_a_monitor_di
         Some(wb),
         |_| true
     ));
+}
+
+#[test]
+fn switcher_keeps_keyboard_focus_visible_and_escape_returns_to_the_menu() {
+    let mut rt = setup();
+    let face = first(&rt);
+    for i in 1..=9 {
+        rt.state
+            .bots
+            .push(json!({"id":format!("extra-{i}"),"name":format!("Bot {i}")}));
+    }
+    choose_action(&mut rt, &face, "desktop-switch");
+    let picker = popup(&rt, &face);
+    rt.with_window(&picker, |w| {
+        w.window_focus(true);
+        w.frame(0.);
+        w.settle_all();
+        w.update(|_, tx| tx.focus("desktop-switch-art", true));
+        for _ in 0..10 {
+            w.frame(0.);
+            w.key(rune::KeyEvent::from(rune::Key::Down));
+        }
+        w.settle_all();
+        w.frame(0.);
+        let last = w
+            .elements()
+            .into_iter()
+            .find(|e| e.focused && e.focus_visible)
+            .and_then(|e| e.key);
+        assert_eq!(last.as_deref(), Some("desktop-switch-extra-9"));
+        let [_, y, _, h] = w.presented("desktop-switch-extra-9").unwrap().0;
+        let [_, top, _, height] = w.presented("desktop-panel").unwrap().0;
+        assert!(y >= top && y + h <= top + height, "{y} {h} {top} {height}");
+        w.key(rune::KeyEvent::from(rune::Key::Escape));
+        w.frame(0.);
+    })
+    .unwrap();
+    sync(&mut rt);
+    let menu = popup(&rt, &face);
+    rt.with_window(&menu, |w| {
+        w.frame(0.);
+        assert!(w.find("desktop-switch").is_some());
+        w.key(rune::KeyEvent::from(rune::Key::Escape));
+        w.frame(0.);
+    })
+    .unwrap();
+    sync(&mut rt);
+    assert_eq!(rt.shared_window_keys().len(), 1);
+    assert_eq!(rt.state.selected.as_deref(), Some("home"));
 }
 
 #[test]

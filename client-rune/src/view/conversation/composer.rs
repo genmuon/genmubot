@@ -1024,14 +1024,8 @@ fn composer_send_controls(
     // Codex and Claude); a word or a file turns it back, so the next message can still go.
     let stopping = s.running && s.may_stop() && !draft;
     let asking = !stopping && super::quick_action::asking(s);
-    let allowed = if stopping { s.ready } else { active && !asking };
     let defer = mode_width.is_some() && s.queue_during_run();
     let follow = defer && s.follow_up_target().is_some();
-    let (id, glyph, glyph_size) = if stopping {
-        ("stop", &icons::SQUARE_BOLD, STOP_MARK)
-    } else {
-        ("send", &icons::ARROW_UP_SEND, SEND_GLYPH)
-    };
     let (label, mode) = if stopping {
         ("停止", "发送")
     } else if follow {
@@ -1079,6 +1073,50 @@ fn composer_send_controls(
             });
         s.motion.track_anchor(button, SEND_MODE)
     });
+    let primary = send_key(
+        k,
+        if stopping { "stop" } else { "send" },
+        label,
+        key,
+        stopping,
+        if stopping { s.ready } else { active },
+        asking,
+    )
+    .on_press(move |s: &mut State| {
+        if stopping {
+            stop_reply(s);
+        } else {
+            s.queue_send();
+        }
+    });
+    let primary = if s.running && s.ready {
+        row()
+            .key(SEND_MENU)
+            .size(key, key)
+            .on_secondary_press(|s: &mut State, at, _| open_send_menu(s, [at.x, at.y]))
+            .child(primary)
+    } else {
+        primary
+    };
+    (queue_send, primary, stopping)
+}
+
+/// The desktop bubble and workbench share the visual states and hit target.
+pub(in crate::view) fn send_key(
+    k: &Kit,
+    id: &str,
+    label: &str,
+    key: f32,
+    stopping: bool,
+    active: bool,
+    asking: bool,
+) -> El {
+    let allowed = active && !asking;
+    let (glyph, glyph_size) = if stopping {
+        (&icons::SQUARE_BOLD, STOP_MARK)
+    } else {
+        (&icons::ARROW_UP_SEND, SEND_GLYPH)
+    };
     // Inset the visible circle inside the existing pointer and touch target.
     let diameter = key - 4.0;
     let fill = crate::theme::primary_fill(k);
@@ -1114,7 +1152,7 @@ fn composer_send_controls(
         rune::icon(glyph, glyph_size).color(if lit { k.c.submit_icon } else { k.c.icon_base })
     })
     .a11y_hidden();
-    let primary = pill_button(
+    pill_button(
         k,
         id,
         tr(if asking { "正在发送" } else { label }),
@@ -1125,23 +1163,6 @@ fn composer_send_controls(
     .hover_group()
     .press_group()
     .press_scale(0.96)
-    .on_press(move |s: &mut State| {
-        if stopping {
-            stop_reply(s);
-        } else {
-            s.queue_send();
-        }
-    });
-    let primary = if s.running && s.ready {
-        row()
-            .key(SEND_MENU)
-            .size(key, key)
-            .on_secondary_press(|s: &mut State, at, _| open_send_menu(s, [at.x, at.y]))
-            .child(primary)
-    } else {
-        primary
-    };
-    (queue_send, primary, stopping)
 }
 
 fn composer_editor_box(
