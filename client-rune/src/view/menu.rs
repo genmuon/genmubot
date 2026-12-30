@@ -506,6 +506,7 @@ fn item_line(
         .gap(8.0)
         .center_y()
         .radius(crate::theme::radius::MD)
+        .focus_ring(1.5, -1.5, k.c.border_focus)
         .hover(if danger {
             crate::theme::danger_wash(k, 0.12)
         } else {
@@ -554,7 +555,7 @@ fn item_line(
     if checked == Some(true) {
         line = line.child(rune::icon(&super::icons::CHECK, 16.0).color(k.c.icon_accent));
     }
-    crate::theme::focus_ring(k, line, crate::theme::radius::MD)
+    line
 }
 
 /// --gm-sunken-fill, a pressed row.
@@ -600,6 +601,42 @@ mod tests {
             pointer_frame([170., 120.], [320., 300.], [180., 200.]),
             [8., 8., 164., 112.]
         );
+    }
+
+    #[test]
+    fn menu_focus_stays_inside_the_enabled_row() {
+        let mut rt = rune::Runtime::new(
+            (),
+            |_, _| {
+                Menu::<()>::for_state(180.)
+                    .item("off", "Cut", |_| panic!("disabled"))
+                    .disabled(true)
+                    .item("on", "Paste", |_| {})
+                    .build(&crate::theme::kit(false))
+            },
+            (180., 80.),
+            rune::Env::new(false, 1.0),
+        );
+        rt.set_full_keyboard_access(true);
+        rt.frame(0.);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Tab,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.);
+        let focused = rt.elements().into_iter().find(|e| e.focused).unwrap();
+        assert_eq!(focused.key.as_deref(), Some("on"));
+        let [_, y, w, h] = focused.rect;
+        let ring = rt
+            .instances
+            .iter()
+            .filter(|i| {
+                let [_, top, width, height] = i.rect;
+                width >= w - 0.5 && (top + height * 0.5 - y - h * 0.5).abs() < 0.5
+            })
+            .max_by(|a, b| a.rect[2].total_cmp(&b.rect[2]))
+            .expect("keyboard focus ring");
+        assert!(ring.rect[2] <= w + 0.5 && ring.rect[3] <= h + 0.5);
     }
 
     #[test]

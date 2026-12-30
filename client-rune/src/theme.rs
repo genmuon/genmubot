@@ -1225,7 +1225,7 @@ impl Button {
                 mix_oklab(primary, Color::WHITE, 0.08),
                 k.c.submit_fg,
             ),
-            V::Danger | V::Warning => (danger, mix_oklab(danger, Color::WHITE, 0.08), Color::WHITE),
+            V::Danger | V::Warning => (danger, mix_oklab(danger, Color::BLACK, 0.06), Color::WHITE),
             V::Ghost if self.danger_ink => {
                 let ink = self::danger(k);
                 (
@@ -1261,7 +1261,7 @@ impl Button {
         let style = font(k, size, if compact { 500.0 } else { 600.0 });
         let highlight = match self.variant {
             V::Submit | V::Contrast => Some(action_highlight(k)),
-            V::Danger | V::Warning => Some(Color::WHITE.alpha(0.1)),
+            V::Danger | V::Warning => Some(Color::WHITE.alpha(0.03)),
             _ => None,
         };
         let label = match self.look {
@@ -2591,6 +2591,33 @@ mod tests {
             "grey stays grey: {}",
             grey.hex()
         );
+    }
+
+    #[test]
+    fn danger_key_keeps_its_label_legible_under_the_highlight() {
+        use rune_kit::ButtonVariant as V;
+
+        fn band_peak(e: &El) -> Option<Color> {
+            if let Some(band) = &e.vis.radial {
+                return Some(band.stops[1].1);
+            }
+            e.children.iter().find_map(band_peak)
+        }
+
+        for variant in [V::Danger, V::Warning] {
+            let button = Button::new("Delete")
+                .variant(variant)
+                .label_with(|_, ink| el().fill(ink))
+                .build(&kit(false));
+            let ink = button.children.last().unwrap().vis.fill;
+            let shine = band_peak(&button).expect("highlight on a raised key");
+            for fill in [button.vis.fill, button.vis.hover()] {
+                for bg in [fill, over(fill, shine), fill.mix(shine.alpha(1.0), shine.a)] {
+                    let ratio = contrast(ink, bg);
+                    assert!(ratio >= 4.5, "danger key contrast {ratio}");
+                }
+            }
+        }
     }
 
     #[test]

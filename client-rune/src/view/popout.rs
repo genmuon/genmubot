@@ -224,15 +224,16 @@ impl Cards {
 }
 
 fn overlaps_main(card: Option<rune::WindowPlacement>, main: Option<rune::WindowPlacement>) -> bool {
+    if card.is_some_and(|w| w.minimized) || main.is_some_and(|w| w.minimized) {
+        return false;
+    }
     // Some compositors do not expose positions.
     let (Some(card), Some(main)) = (card, main) else {
         return true;
     };
     let (x, y) = card.content_position;
     let (l, t) = main.content_position;
-    !card.minimized
-        && !main.minimized
-        && x < l.saturating_add_unsigned(main.content_size.0)
+    x < l.saturating_add_unsigned(main.content_size.0)
         && l < x.saturating_add_unsigned(card.content_size.0)
         && y < t.saturating_add_unsigned(main.content_size.1)
         && t < y.saturating_add_unsigned(card.content_size.1)
@@ -1437,8 +1438,11 @@ mod tests {
         assert!(!overlaps_main(Some(card), Some(main)));
         card.content_position = (-400, 400);
         assert!(overlaps_main(Some(card), Some(main)));
+        assert!(overlaps_main(Some(card), None));
         card.minimized = true;
         assert!(!overlaps_main(Some(card), Some(main)));
+        assert!(!overlaps_main(Some(card), None));
+        assert!(!overlaps_main(None, Some(card)));
     }
 
     #[test]

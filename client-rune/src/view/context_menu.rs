@@ -200,6 +200,14 @@ impl TextMenu {
             return None;
         }
         let [left, top, width, height] = super::menu::pointer_frame(at, menu.size(k), view);
+        let list = super::parts::bare_scrollbar(
+            k,
+            rune::col()
+                .scroll(rune::ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(menu.build(k)),
+        );
         let radius = [crate::theme::corner(look, 10); 4];
         let cancel = move |s: &mut S, tx: &mut Tx| {
             dismiss(s);
@@ -212,7 +220,7 @@ impl TextMenu {
                 .on_press(cancel)
                 .modal_tx(true, cancel)
                 .child(
-                    crate::theme::surface(super::clip_inside(menu.build(k), radius), look, k, 10)
+                    crate::theme::surface(super::clip_inside(list, radius), look, k, 10)
                         .key("standard-text-menu")
                         .role("menu")
                         .label(tr("菜单"))
@@ -464,6 +472,57 @@ pub fn menu(s: &State, _: &Kit) -> Option<Menu> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    fn short_text_menu_reaches_paste() {
+        for height in [160.0, 92.0] {
+            let clipboard = rune::clipboard::memory();
+            clipboard.set_text("sample");
+            let mut rt = rune::Runtime::new(
+                State::default(),
+                |s, cx| {
+                    let k = crate::theme::kit(false);
+                    let (w, h) = cx.window_size();
+                    let field = rune::text_input(&s.composer, crate::theme::font(&k, 13., 400.))
+                        .key("input")
+                        .size(160., 32.)
+                        .on_edit(|s: &mut State| &mut s.composer);
+                    el().child(field)
+                        .children(text_layer(s, &k, [w, h], 1., [0., 0.], None))
+                },
+                (240., height),
+                rune::Env::new(false, 1.0),
+            );
+            rt.set_in_window_popup_menus(true);
+            rt.set_on_popup_menu(Some(open_popup));
+            rt.use_clipboard(&clipboard);
+            rt.frame(0.);
+            let (x, y) = rt.find("input").unwrap();
+            rt.secondary_down(x, y);
+            rt.secondary_up(x, y);
+            rt.frame(0.);
+            let (x, y) = rt.find("standard-text-menu").unwrap();
+            rt.wheel(x, y, -400.);
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            let paste = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("context-item-2"))
+                .expect("Paste");
+            assert!((paste.visible[3] - paste.rect[3]).abs() < 0.5, "{height}");
+            let (x, y) = rt.find("context-item-2").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            for _ in 0..4 {
+                rt.frame(0.);
+            }
+            assert_eq!(rt.state.composer.text, "sample");
+            assert!(!is_standard_open(&rt.state));
+        }
+    }
 
     #[test]
     fn a_card_under_its_menu_is_still_the_card_on_screen() {

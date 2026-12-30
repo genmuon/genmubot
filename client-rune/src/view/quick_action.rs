@@ -47,18 +47,18 @@ pub(super) fn button(
     disabled: bool,
     press: impl Fn(&mut State) + 'static,
 ) -> rune::El {
-    let working = tr("正在处理");
-    // Compact key: two 10pt insets, plus a 16pt spinner and 4pt gap while running.
-    let style = crate::theme::font(k, 12.0, 500.0);
-    let measure = |label: &str| rune::text::measure(label, &[], style, None).0;
-    let width = measure(&title).max(measure(&working) + 20.0).ceil() + 20.0;
-    crate::theme::Button::new(if loading { working } else { title })
+    // The spinner overlays the original caption so even a wrapped key keeps its size.
+    let key = crate::theme::Button::new(title)
         .compact()
         .loading(loading)
         .disabled(disabled)
         .on_press(press)
-        .build(k)
-        .min_w(width)
+        .build_wrapped(k);
+    if loading {
+        key.label(tr("正在处理"))
+    } else {
+        key
+    }
 }
 
 pub(super) fn repairing(s: &State, bot: &str, routine: &str) -> bool {
@@ -404,6 +404,40 @@ pub(crate) fn received(s: &mut State, path: &str, result: Result<Value, String>)
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn quick_action_wraps_without_moving_on_load() {
+        let bounds = |width, loading| {
+            let mut rt = rune::Runtime::new(
+                State {
+                    busy: loading,
+                    ..State::default()
+                },
+                |s: &State, _| {
+                    let k = rune_kit::Kit::neutral(false);
+                    let title = "AI ile düzenle ve sadeleştir".into();
+                    let compact = button(&k, title, s.busy, false, |_| {});
+                    rune::row()
+                        .w_full()
+                        .center_y()
+                        .child(compact.key("compact"))
+                },
+                (width, 160.0),
+                rune::Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            rt.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some("compact"))
+                .unwrap()
+                .rect
+        };
+        let wide = bounds(300.0, false);
+        let narrow = bounds(96.0, false);
+        assert!(narrow[0] + narrow[2] <= 96.5 && narrow[3] > wide[3]);
+        assert_eq!(narrow, bounds(96.0, true));
+        assert_eq!(wide, bounds(300.0, true));
+    }
 
     fn away() -> State {
         State {

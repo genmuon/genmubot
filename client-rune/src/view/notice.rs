@@ -399,8 +399,7 @@ pub(super) fn recovery_button(
             .child(setup)
             .child(
                 text(name.clone())
-                    .label(name.clone())
-                    .help(name)
+                    .label(name)
                     .font(font(k, 12.0, 400.0))
                     .color(k.c.text_muted)
                     .min_w(0.0)
@@ -865,11 +864,13 @@ mod tests {
             assert!(y >= by && y + h <= by + bh + 1., "{key}");
         }
         let all = rt.elements();
-        let [left, _, width, height] = all
+        let device = all
             .iter()
             .find(|e| e.text.as_deref() == Some(name))
-            .unwrap()
-            .rect;
+            .unwrap();
+        assert_eq!(device.label.as_deref(), Some(name));
+        assert!(device.help.is_none());
+        let [left, _, width, height] = device.rect;
         assert!(left >= bx && left + width <= bx + bw + 1. && height > 22.0);
     }
 

@@ -188,29 +188,33 @@ pub(super) fn name_layer(
     if owner.as_deref() != key {
         return None;
     }
+    let face = crate::theme::font(k, 12.0, 500.0);
     let words = rune::text(name.clone())
-        .font(crate::theme::font(k, 12.0, 500.0))
-        .color(k.c.text_base);
-    // Known limit: the width is a guess from the letter count (CJK about 12pt, Latin about 7);
-    // measure the text if a long name ever sits wrong at the window's edge.
-    let wide = name
-        .chars()
-        .map(|c| if c.is_ascii() { 7.0 } else { 12.5 })
-        .sum::<f32>()
-        + 16.0;
+        .font(face)
+        .color(k.c.text_base)
+        .wrap_anywhere();
+    let wide = rune::text::measure(name, &[], face, None).0.ceil() + 16.0;
+    let limit = (window[0] - 16.0).max(16.0);
     let zoom = crate::theme::zoom(s);
     let at = [(at[0] - origin[0]) / zoom, (at[1] - origin[1]) / zoom];
     let x = (at[0] - wide / 2.0).clamp(8.0, (window[0] - wide - 8.0).max(8.0));
-    let y = if at[1] > 72.0 {
-        at[1] - 56.0
+    // A wrapped file name needs the roomier side. Grow away from the finger.
+    let above = if wide > limit {
+        at[1] > window[1] * 0.5
     } else {
-        at[1] + 28.0
+        at[1] > 72.0
+    };
+    let (top, bottom) = if above {
+        (None, Some(window[1] - at[1] + 28.0))
+    } else {
+        (Some(at[1] + 28.0), None)
     };
     Some(
         super::parts::tooltip(k, words)
             .key("key-name")
             .role("tooltip")
-            .pin(Some(x), Some(y), None, None),
+            .w(wide.min(limit))
+            .pin(Some(x), top, None, bottom),
     )
 }
 
@@ -435,6 +439,36 @@ mod tests {
         );
         assert_eq!(rt.state.key_name.as_ref().unwrap().0, "on");
         assert_ne!(rt.state.status, "on", "reading a name presses nothing");
+    }
+
+    #[test]
+    fn long_key_name_fits_above_the_finger() {
+        fn view(s: &State, _: &mut Cx<State>) -> El {
+            let k = crate::theme::with_system(s, false);
+            let remove = icon_key(
+                "remove",
+                format!("移除附件 {}.pdf", "W".repeat(80)),
+                &super::super::icons::X,
+                24.0,
+                &k,
+                Look::default(),
+                |s| s.status = "removed".into(),
+            );
+            el().w_full()
+                .h_full()
+                .child(remove.absolute(284.0, 440.0))
+                .children(name_layer(s, &k, [320.0, 480.0], [0.0, 0.0], None))
+        }
+        let mut rt = Runtime::new(State::default(), view, (320.0, 480.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        let (x, y) = rt.find("remove").unwrap();
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(0.0);
+        let [left, top, w, h] = rt.presented("key-name").unwrap().0;
+        assert!(left >= 7.5 && left + w <= 312.5, "{left} {w}");
+        assert!(h > 36.0 && top >= 7.5 && top + h <= y - 24.0, "{top} {h}");
+        assert_ne!(rt.state.status, "removed");
     }
 
     #[test]
