@@ -1633,6 +1633,7 @@ fn cell(d: &Data, r: u32, c: u32) -> Option<El> {
     }
     let inside = (d.range.0..=d.range.2).contains(&r) && (d.range.1..=d.range.3).contains(&c);
     let many = d.range.0 != d.range.2 || d.range.1 != d.range.3;
+    cell = cell.a11y_selected(inside);
     if inside && many {
         cell = cell.child(
             el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -1765,6 +1766,41 @@ mod tests {
         (sheet.rows, sheet.cols, sheet.width, sheet.height) = (rows, cols, 64.0, 20.0);
         sheet.merges = vec![(1, 1, 2, 2)];
         sheet
+    }
+
+    #[test]
+    fn sheet_headers_report_the_selected_cells() {
+        let mut s = State::default();
+        scene(&mut s);
+        let mut rt = rune::Runtime::new(
+            s,
+            crate::fixtures::window,
+            (480., 800.),
+            rune::Env::new(false, 1.),
+        );
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        for (header, row) in [("3", true), ("B", false)] {
+            let click = rune::rune_a11y::Action::Click;
+            assert!(
+                rt.accessibility_action_by_role_in(KEY, "button", header, click, None)
+                    .unwrap()
+            );
+            rt.frame(0.);
+            let nodes = rt.accessibility_tree().nodes;
+            for (key, selected) in [
+                ("sheet-cell-2-0", row),
+                ("sheet-cell-2-1", true),
+                ("sheet-cell-3-1", !row),
+            ] {
+                let (_, cell) = nodes
+                    .iter()
+                    .find(|(_, n)| n.author_id() == Some(key))
+                    .unwrap();
+                assert_eq!(cell.is_selected(), Some(selected), "{header} {key}");
+            }
+        }
     }
 
     #[test]

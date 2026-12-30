@@ -12,12 +12,9 @@ const NARROW_VIEWPORT_MAX: f32 = 480.0;
 pub(super) const TOP: f32 = 20.0;
 const BOTTOM: f32 = 32.0;
 
-thread_local! {
-    static NARROW_VIEWPORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-fn side_padding() -> f32 {
-    if NARROW_VIEWPORT.with(std::cell::Cell::get) {
+fn side_padding(s: &State) -> f32 {
+    let viewport = super::island_dock::window_width(s);
+    if viewport > 0.0 && viewport < NARROW_VIEWPORT_MAX {
         NARROW_SIDE
     } else {
         SIDE
@@ -37,8 +34,6 @@ pub(super) fn bar(key: &str) -> El {
 }
 
 pub(super) fn title(s: &State, k: &Kit, key: &str, name: String) -> El {
-    let viewport = super::island_dock::window_width(s);
-    NARROW_VIEWPORT.with(|narrow| narrow.set(viewport > 0.0 && viewport < NARROW_VIEWPORT_MAX));
     text(name)
         .key(key)
         .role("heading")
@@ -55,20 +50,20 @@ pub(super) fn head(k: &Kit, bar: El) -> El {
 }
 
 /// Words across the card's width, [`SIDE`] from its edges (12pt on narrow viewports).
-pub(super) fn column(words: El) -> El {
+pub(super) fn column(s: &State, words: El) -> El {
     col()
         .w_full()
-        .px(side_padding())
+        .px(side_padding(s))
         .pt(TOP)
         .pb(BOTTOM)
         .child(words)
 }
 
 /// A picture or a table runs the card's whole width, [`SIDE`] from its edges (12pt on narrow viewports).
-pub(super) fn bleed(words: El) -> El {
+pub(super) fn bleed(s: &State, words: El) -> El {
     col()
         .w_full()
-        .px(side_padding())
+        .px(side_padding(s))
         .pt(TOP)
         .pb(SIDE)
         .child(words)
@@ -103,7 +98,7 @@ pub(super) fn value(k: &Kit, words: String) -> El {
         .selectable(true)
 }
 
-pub(super) fn card_shell(k: &Kit, key: &str, top: El, body: El, instant: bool) -> El {
+pub(super) fn card_shell(s: &State, k: &Kit, key: &str, top: El, body: El, instant: bool) -> El {
     let scroll = col()
         .w_full()
         .grow(1.0)
@@ -111,7 +106,7 @@ pub(super) fn card_shell(k: &Kit, key: &str, top: El, body: El, instant: bool) -
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(column(body));
+        .child(column(s, body));
     let scroll = if instant {
         scroll.instant_changes()
     } else {

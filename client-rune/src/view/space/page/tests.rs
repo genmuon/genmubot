@@ -1068,6 +1068,46 @@ fn a_code_file_is_typed_into_as_written() {
 }
 
 #[test]
+fn page_edit_actions_have_names() {
+    use rune::{Env, Runtime, rune_a11y::Action::Click, rune_json::Value as Node};
+
+    fn name(node: &Node, key: &str) -> Option<String> {
+        if node["key"] == key && node["role"] == "button" {
+            return node["name"].as_str().map(str::to_owned);
+        }
+        node["children"]
+            .as_array()?
+            .iter()
+            .find_map(|n| name(n, key))
+    }
+
+    const PATH: &str = "mine/notes.md";
+    let mut s = State::default();
+    scene(&mut s, PATH, "## Plans\n\nReview", &[]);
+    let mut rt = Runtime::new(
+        s,
+        |s, _| view(s, &crate::theme::kit(false), PATH),
+        (480.0, 800.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+    let edit = tr("编辑");
+    assert_eq!(name(&tree, "page-block-0"), Some(format!("{edit}, Plans")));
+    assert_eq!(name(&tree, "page-block-1"), Some(format!("{edit}, Review")));
+    assert_eq!(name(&tree, "page-end"), Some(tr("继续写")));
+    for (key, words) in [("page-block-0", "## Plans"), ("page-end", "Review")] {
+        assert!(rt.accessibility_action(key, Click, None));
+        rt.frame(0.0);
+        let block = &rt.state.pages[PATH].block;
+        assert!(block.focused);
+        assert_eq!(block.text, words);
+        assert_eq!(block.focus, words.len());
+    }
+}
+
+#[test]
 fn a_press_below_the_code_writes_at_its_end() {
     use rune::{Env, Runtime};
     const PATH: &str = "mine/a.json";

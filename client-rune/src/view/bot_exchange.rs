@@ -348,7 +348,7 @@ pub(super) fn card(s: &State, k: &Kit) -> El {
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: true })
-        .child(reader::column(body));
+        .child(reader::column(s, body));
     col()
         .key(CARD)
         .w_full()

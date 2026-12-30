@@ -115,6 +115,16 @@ fn comment_delivery_uses_the_saved_body_and_only_on_personal_pages() {
         if delivered {
             let expected = page::notes::told(path, "fragment", "@Helper saved");
             assert_eq!(messages, [("bot-2", expected.as_str())]);
+            let request = s
+                .space
+                .pending
+                .iter()
+                .find(|r| matches!(r.op, Op::Tell { .. }))
+                .unwrap()
+                .clone();
+            let reply = json!({"message":{"bot_id":"bot-2","task_id":"task-2"}});
+            assert!(receive(&mut s, request, Ok(Reply::Json(reply))));
+            assert!(s.space.handed.is_none());
         } else {
             assert!(messages.is_empty(), "{path}");
         }

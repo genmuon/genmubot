@@ -426,16 +426,14 @@ pub(crate) fn poll(s: &mut State, tx: &mut rune::Tx) -> bool {
 
 pub(super) fn panel(s: &State, k: &Kit, p: &Preview) -> El {
     let Some(image) = &p.image else {
-        let words = if p.reading.is_some() {
-            "正在读取…"
-        } else {
-            READ_ERROR
-        };
-        return el().w_full().grow(1.0).center().child(
-            text(tr(words))
+        let status = if p.reading.is_some() {
+            text(tr("正在读取…"))
                 .font(font(k, 13.0, 400.0))
-                .color(k.c.text_muted),
-        );
+                .color(k.c.text_muted)
+        } else {
+            crate::view::notice::danger(k, tr(READ_ERROR))
+        };
+        return el().w_full().grow(1.0).center().px(12.0).child(status);
     };
     let (wide, high) = image.pixels.size();
     let natural = (SMALL_SIDE / wide.max(high) as f32).max(1.0);
@@ -593,6 +591,36 @@ pub(crate) fn scene(s: &mut State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_read_failure_alerts_once() {
+        let mut s = State::default();
+        scene(&mut s);
+        let p = s.image_region.as_mut().unwrap();
+        p.image = None;
+        let (_send, receive) = mpsc::sync_channel(1);
+        p.reading = Some(receive);
+        let mut rt = rune::Runtime::new(
+            s,
+            |s, _| {
+                panel(
+                    s,
+                    &crate::theme::kit(false),
+                    s.image_region.as_ref().unwrap(),
+                )
+            },
+            (375.0, 520.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(!rt.elements().iter().any(|e| e.role == "alert"));
+        rt.update(|s, _| s.image_region.as_mut().unwrap().reading = None);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.elements().iter().filter(|e| e.role == "alert").count(),
+            1
+        );
+    }
 
     #[test]
     fn image_region_crops_the_pixels_inside_the_letterboxed_area() {
