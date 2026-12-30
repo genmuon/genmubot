@@ -101,7 +101,9 @@ A node's JSON is `{"t": type, "p": {props}, "c": [children]}`; an event prop is 
 
 Only card, rows, row, stack, columns, spread and grid can hold child parts. One render has at most 4000 parts and 24 levels of nesting.
 
-The `value` of `toggle` / `check` is a boolean, and the `value` of `ring` / `progress` / `slider` is a finite number; they are passed to the host with their original type, and strings are not accepted in their place.
+Pass a boolean as `value` for `toggle` and `check`, and a finite number for `ring`, `progress` and `slider`. The host keeps these types and rejects strings in their place.
+
+For `ring` and `progress`, omit `max` for a percentage or supply a positive number. A missing value or an invalid explicit maximum leaves the result unknown. When copying a chart, the unit appears once with its heading. A missing point or a number outside the plot's range keeps its place as a dash.
 
 Each item of `draw.shapes` is one of the following, and may carry `fill`, `stroke`, `width` (line width), `radius` (rect corner radius), `size` (label font size) and `opacity` (0–1, multiplied into the color, so a faded theme color still follows light and dark mode):
 

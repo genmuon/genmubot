@@ -2606,7 +2606,7 @@ fn toggle(cx: &Cx, node: &Value) -> T::Toggle {
     let t = T::Toggle::new(on).label(str_of(node, "label").unwrap_or_default());
     match field_event(cx, node, "change") {
         Some(f) => t.on_toggle(move |s: &mut State| f(s, Value::Bool(!on))),
-        None => t,
+        None => t.disabled(true),
     }
 }
 
@@ -2754,7 +2754,17 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
         R::MD
     };
     let mut e = if !inert {
-        lr::pressable_with_corner(k, false, row_corner)
+        let row = lr::pressable_with_corner(k, false, row_corner);
+        let name = row_said(node)
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if name.is_empty() {
+            row
+        } else {
+            row.label(name)
+        }
     } else {
         hrow(8.0).px(if reply { 0.0 } else { 8.0 })
     }
@@ -2945,7 +2955,7 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
     };
     for (i, child) in ends {
         let at = child_path(path, i, child);
-        line = line.child(match tag(child) {
+        let control = match tag(child) {
             "toggle" if !separate => maybe_min_h(
                 reply,
                 keeps_typing(cx, toggle(cx, child).hide_label().build(k))
@@ -2961,7 +2971,17 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
                 child,
                 &at,
             ),
-        });
+        };
+        line = line.child(
+            if matches!(tag(child), "toggle" | "check")
+                && str_of(child, "label").is_none_or(|s| s.trim().is_empty())
+                && !words.is_empty()
+            {
+                control.label(words.to_owned())
+            } else {
+                control
+            },
+        );
         if fit.end > 0.0
             && let Some(last) = line.children.pop()
         {
@@ -3812,7 +3832,7 @@ fn optional_series(v: &Value, limit: usize) -> Vec<Option<f64>> {
     v.as_list()
         .iter()
         .take(limit)
-        .map(|v| v.as_f64().filter(|v| (*v as f32).is_finite()))
+        .map(reply::chart_value)
         .collect()
 }
 
@@ -4488,9 +4508,8 @@ pub(crate) fn arc(cx: f32, cy: f32, r: f32, from: f32, to: f32) -> Vec<[f32; 2]>
 
 /// A missing measurement takes precedence over even a supplied center caption.
 fn share_figure(node: &Value) -> Option<(f32, String)> {
-    let p = props(node);
-    let frac = (p["value"].as_f64()? / p["max"].as_f64().filter(|m| *m > 0.0).unwrap_or(100.0))
-        .clamp(0.0, 1.0);
+    let (value, max) = reply::share_values(props(node))?;
+    let frac = (value / max).clamp(0.0, 1.0);
     let fig = str_of(node, "center")
         .map_or_else(|| format!("{}%", (frac * 100.0).round()), str::to_owned);
     Some((frac as f32, fig))
@@ -5364,6 +5383,54 @@ mod tests {
     }
 
     #[test]
+    fn widget_row_names() {
+        let mut rt = rune::Runtime::new(
+            State::default(),
+            |s, _| {
+                let node = json!({"t":"rows","c":[
+                    {"t":"row","p":{"title":"Report","meta":"Today","value":"+3","press":{"$h":1}}},
+                    {"t":"row","p":{"title":"Reminders"},"c":[
+                        {"t":"toggle","p":{"value":true,"change":{"$h":2}}}
+                    ]},
+                    {"t":"row","p":{"title":"Paid"},"c":[
+                        {"t":"check","p":{"value":false,"change":{"$h":3}}}
+                    ]},
+                    {"t":"row","p":{"title":"Account"},"c":[
+                        {"t":"toggle","p":{"label":"Sync","value":true}}
+                    ]}
+                ]});
+                tree(s, &crate::theme::kit(false), "w", &node)
+            },
+            (320., 320.),
+            rune::Env::new(false, 1.),
+        );
+        rt.frame(0.);
+        let nodes = rt.accessibility_tree().nodes;
+        for (key, label) in [
+            ("widget-row-r.0", "Report, Today, +3"),
+            ("widget-toggle-r.1.0", "Reminders"),
+            ("widget-check-r.2.0", "Paid"),
+            ("widget-toggle-r.3.0", "Sync"),
+        ] {
+            let (_, node) = nodes
+                .iter()
+                .find(|(_, n)| n.author_id() == Some(key))
+                .unwrap();
+            assert_eq!(node.label(), Some(label), "{key}");
+        }
+        let elements = rt.elements();
+        let can_focus = |key| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap()
+                .focusable
+        };
+        assert!(can_focus("widget-toggle-r.1.0"));
+        assert!(!can_focus("widget-toggle-r.3.0"));
+    }
+
+    #[test]
     fn a_slider_without_a_caption_keeps_the_card_name_for_screen_readers() {
         fn view(s: &State, _: &mut rune::Cx<State>) -> El {
             let node = json!({
@@ -5934,6 +6001,7 @@ mod tests {
                 let card = json!({"t":"card","p":{},"c":[
                     {"t":"ring","p":{"label":"A","value":null,"center":"0%"}},
                     {"t":"progress","p":{"label":"B","value":0}},
+                    {"t":"ring","p":{"label":"C","value":12,"max":0,"center":"12%"}},
                     {"t":"line","p":{"labels":["X","Y","Z"],"values":[12,null,37]}},
                 {"t":"line","p":{"labels":["A","B","C"],"values":[null,0,null]}},
                 {"t":"bars","p":{"labels":["A","B","C"],"values":[null,0,null]}},
@@ -5954,6 +6022,10 @@ mod tests {
             "{labels:?}"
         );
         assert!(labels.contains(&"B: 0%"));
+        assert!(
+            labels.contains(&format!("C: {unknown}").as_str()),
+            "{labels:?}"
+        );
         assert!(
             labels.contains(&format!("D: 12, E: {unknown}; D: 0, E: 3").as_str()),
             "{labels:?}"

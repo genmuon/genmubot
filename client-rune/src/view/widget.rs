@@ -1617,7 +1617,6 @@ enum Btn {
     Line,
     Submit,
     Ghost,
-    BusySubmit,
 }
 
 fn btn(
@@ -1631,10 +1630,9 @@ fn btn(
     let b = T::Button::new(tr(lbl))
         .control_size(rune_kit::ControlSize::Small)
         .disabled(off)
-        .loading(matches!(kind, Btn::BusySubmit) && off)
         .on_press(on);
     let b = match kind {
-        Btn::Submit | Btn::BusySubmit => b.variant(BV::Submit),
+        Btn::Submit => b.variant(BV::Submit),
         Btn::Ghost => b.variant(BV::Ghost),
         Btn::Line => b.compact(),
     };
@@ -1775,6 +1773,8 @@ fn confirm(s: &State, k: &Kit, id: &str, ask: &Value, sending: bool) -> El {
         shown["method"].as_str().unwrap_or("POST").to_owned(),
         shown["path"].as_str().unwrap_or_default().to_owned(),
     );
+    let mut verb = "批准";
+    let mut target = "";
     let (service, doing) = if shown["connector"] == genmubot_widget::OWN {
         let place: Vec<&str> = path
             .split('/')
@@ -1787,10 +1787,18 @@ fn confirm(s: &State, k: &Kit, id: &str, ask: &Value, sending: bool) -> El {
             })
             .collect();
         shown["path"] = place.join("/").into();
+        let change = genmubot_widget::change(&method, &path);
+        if let Some(action) = change
+            && !matches!(path.as_str(), genmubot_widget::LOOK | "/settings")
+        {
+            verb = action;
+            if path.starts_with("/bots/") {
+                target = place.get(2).copied().unwrap_or_default();
+            }
+        }
         (
             "Genmubot",
-            genmubot_widget::change(&method, &path)
-                .map_or_else(|| approvals::doing(&method, &path), tr),
+            change.map_or_else(|| approvals::doing(&method, &path), tr),
         )
     } else {
         (
@@ -1798,24 +1806,46 @@ fn confirm(s: &State, k: &Kit, id: &str, ask: &Value, sending: bool) -> El {
             approvals::doing(&method, &path),
         )
     };
-    let (cid, aid) = (id.to_owned(), id.to_owned());
+    // A press can be delivered after the queue advanced or the widget reopened.
+    let decide = |act: fn(&mut State, &str)| {
+        let (id, run, call) = (id.to_owned(), run_scope(s, id), ask["id"].as_u64());
+        move |s: &mut State| {
+            if let (Some(run), Some(call)) = (&run, call)
+                && s.ready
+                && (s.fixture || s.backend_session == run.session)
+                && current(s, &id, run)
+                && let Some(live) = s.widgets.live.get(&id)
+                && !live.sending
+                && live.asks.front().is_some_and(|a| a.body["id"] == call)
+            {
+                act(s, &id);
+            }
+        }
+    };
+    // A pending send belongs to the previous card.
+    let disabled = sending || !s.ready;
+    let approve = btn(
+        k,
+        "widget-request-confirm",
+        verb,
+        Btn::Submit,
+        disabled,
+        decide(accept),
+    );
     let controls = btn_row([
         btn(
             k,
             "widget-request-cancel",
             "取消",
             Btn::Ghost,
-            sending,
-            move |s| decline(s, &cid),
+            disabled,
+            decide(decline),
         ),
-        btn(
-            k,
-            "widget-request-confirm",
-            "批准",
-            Btn::BusySubmit,
-            sending,
-            move |s| accept(s, &aid),
-        ),
+        if target.trim().is_empty() {
+            approve
+        } else {
+            approve.label(format!("{}, {target}", tr(verb)))
+        },
     ]);
     notice(
         k,

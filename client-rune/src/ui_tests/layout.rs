@@ -855,11 +855,12 @@ widget({ view: () => stack(
         },
     );
     assert!(rt.shows("共 2 行") && rt.shows("已保存 2 行"));
-    // Both lines are in the one chart, read out one after the other.
+    // The shorter line still names its missing observation.
+    let said = format!("1, 2, 3; 2, 1, {}", crate::theme::tr("未知"));
     assert!(
         rt.elements()
             .iter()
-            .any(|e| e.label.as_deref() == Some("1, 2, 3; 2, 1"))
+            .any(|e| e.label.as_deref() == Some(said.as_str()))
     );
 }
 
@@ -3253,18 +3254,17 @@ fn reply_card_uneven_lines_keep_single_points_and_exact_hover_values() {
     // The plot starts beside the figures of its axis.
     assert!(dot[0] > x + 8.0 && dot[2] == dot[3] && dot[2] > 0.);
     let (x, w) = (dot[0], x + w - dot[0]);
+    let unknown = crate::theme::tr("未知");
     for (frac, values) in [
-        (0.1, "A: 0.0001, -0.0004, 0.0006"),
-        (0.7, "B: 0.0002, 0.0005"),
-        (0.9, "C: 0.0003"),
+        (0.1, "A: 0.0001, -0.0004, 0.0006".to_owned()),
+        (0.7, format!("B: 0.0002, {unknown}, 0.0005")),
+        (0.9, format!("C: 0.0003, {unknown}, {unknown}")),
     ] {
         rt.pointer_move(x + frac * w, y + 20.);
         settle_rt(&mut rt);
-        assert!(
-            rt.elements()
-                .iter()
-                .any(|e| e.text.as_deref() == Some(values)),
-            "{values}"
+        assert_eq!(
+            rt.help_tooltip().map(|(text, _)| text),
+            Some(values.as_str())
         );
     }
 }

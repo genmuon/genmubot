@@ -254,6 +254,20 @@ fn words(value: &Value) -> String {
     }
 }
 
+/// A point has to fit the plot, even when it is copied at its original precision.
+pub fn chart_value(v: &Value) -> Option<f64> {
+    v.as_f64().filter(|v| (*v as f32).is_finite())
+}
+
+/// Only an omitted scale means a percentage. An explicit scale must be positive.
+pub fn share_values(p: &Value) -> Option<(f64, f64)> {
+    let max = match p.get("max") {
+        None => 100.0,
+        Some(v) => v.as_f64().filter(|m| *m > 0.0)?,
+    };
+    Some((p["value"].as_f64()?, max))
+}
+
 /// The same human-readable representation used when carrying a widget into chat.
 pub fn markdown(node: &Value) -> String {
     let mut lines = Vec::new();
@@ -299,14 +313,16 @@ fn md_part(node: &Value, out: &mut Vec<String>, choices: bool) {
             kids(out);
         }
         "bars" | "line" => {
-            out.extend(
-                s("label")
-                    .or_else(|| s("title"))
-                    .map(|t| format!("**{t}**")),
-            );
+            let title = s("label").or_else(|| s("title"));
+            let unit = s("unit").map(str::trim).filter(|u| !u.is_empty());
+            match (title, unit) {
+                (Some(t), Some(u)) => out.push(format!("**{t} ({u})**")),
+                (Some(t), None) | (None, Some(t)) => out.push(format!("**{t}**")),
+                _ => {}
+            }
             let (labels, raw) = (list(&p["labels"]), list(&p["values"]));
             let observation = |v: &Value| {
-                if v.is_number() {
+                if chart_value(v).is_some() {
                     words(v)
                 } else {
                     "—".into()
@@ -394,9 +410,9 @@ fn md_part(node: &Value, out: &mut Vec<String>, choices: bool) {
         }
         "stat" => out.push(format!("{}{}", pre("label"), words(&p["value"]))),
         "ring" | "progress" => {
-            let share = p["value"].as_f64().map_or_else(
+            let share = share_values(p).map_or_else(
                 || "—".to_owned(),
-                |n| format!("{}/{}", amount(n, None), p["max"].as_f64().unwrap_or(100.0)),
+                |(n, max)| format!("{}/{max}", amount(n, None)),
             );
             out.push(format!("{}{share}", pre("label")));
         }
@@ -1815,6 +1831,27 @@ mod tests {
             );
             let original = markdown(&resolve(&tree, Some(&edits), true));
             assert!(original.contains("Daily: —\nGoal: —"), "{original}");
+        }
+    }
+
+    #[test]
+    fn chart_copies_preserve_units_gaps_and_valid_scales() {
+        let card = json!({"t":"card","c":[
+            {"t":"line","p":{"label":"Latency","unit":"ms","values":[1e308_f64,0,7]}},
+            {"t":"bars","p":{"unit":"%","values":[0,8]}},
+            {"t":"ring","p":{"value":8,"max":0}},
+            {"t":"progress","p":{"value":8,"max":null}},
+            {"t":"progress","p":{"value":8,"max":-3}},
+            {"t":"progress","p":{"value":8,"max":"?"}},
+            {"t":"progress","p":{"value":8,"max":16}},
+            {"t":"ring","p":{"value":8}}
+        ]});
+        let tree = parse(&card.to_string()).unwrap();
+        for history in [false, true] {
+            assert_eq!(
+                markdown(&resolve(&tree, None, history)),
+                "**Latency (ms)**\n- —\n- 0\n- 7\n**%**\n- 0\n- 8\n—\n—\n—\n—\n8/16\n8/100"
+            );
         }
     }
 
