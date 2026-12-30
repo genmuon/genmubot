@@ -1,4 +1,4 @@
-//! Disk-only desktop cold-start snapshot for instant first-frame workspace rendering.
+//! Disk-only snapshot for restoring a desktop session behind the startup screen.
 //!
 //! No global or static cache holds snapshot data in memory:
 //! - [`load`] reads `<profile>/.genmubot/app/snapshot.json`, validates freshness, language,

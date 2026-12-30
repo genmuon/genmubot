@@ -2757,7 +2757,7 @@ fn the_chat_side_comes_back_only_where_it_fits_beside_the_widgets() {
     value["selected"] = json!("alpha");
     value["dockColumns"] = json!([["bots"], ["cal"]]);
     value["chatSide"] = json!({"open": true, "tab": "Overview", "size": [0.0, 0.0, 0.0]});
-    // What the last session left is shown until then, without the widgets.
+    // A cached layout can arrive before the live widgets.
     for (width, fits, left) in [
         (1180.0, false, false),
         (1600.0, true, false),
@@ -2768,19 +2768,29 @@ fn the_chat_side_comes_back_only_where_it_fits_beside_the_widgets() {
         state.snapshot_preview = left;
         let mut rt = runtime(state, (width, 860.0));
         send_reconnect(&events, 1, "account-a", "primary-a", value.clone());
-        let polls = |rt: &mut rune::Runtime<State>| {
-            for _ in 0..3 {
-                rt_poll(rt);
-                rt.frame(0.0);
-            }
-        };
-        polls(&mut rt);
+        for _ in 0..3 {
+            rt_poll(&mut rt);
+            rt.frame(0.0);
+            assert!(rt.presented("startup-bots").is_some());
+        }
         assert!(!rt.state.chat_side && rt.state.chat_side_saved.open);
         send_ready(&events, "connected");
         let bots = vec![json!({"id": "alpha", "name": "Alpha"})];
         let cal = json!({"id": "cal", "name": "Calendar", "kind": "calendar"});
         events.send(snap_ev(json!({}), bots, vec![cal])).unwrap();
-        polls(&mut rt);
+        for _ in 0..3 {
+            rt_poll(&mut rt);
+            rt.frame(0.0);
+            if rt.presented("workbench-canvas").is_some() {
+                assert_eq!(
+                    rt.presented("chat-side").is_some(),
+                    fits,
+                    "first frame at {width}"
+                );
+                break;
+            }
+            assert!(rt.presented("startup-bots").is_some());
+        }
         settle(&mut rt);
         assert!(rt.presented("island-pane-cal").is_some());
         assert_eq!(rt.state.chat_side, fits, "{width}");
@@ -2788,7 +2798,7 @@ fn the_chat_side_comes_back_only_where_it_fits_beside_the_widgets() {
     }
 }
 
-/// Opening the panel while the app is still reading its settings does not lose its pulled size.
+/// A restored panel takes the saved widths without losing its already restored height.
 #[test]
 fn a_chat_side_opened_during_the_start_takes_its_saved_size() {
     use crate::model::ChatSideTab;
@@ -2805,14 +2815,17 @@ fn a_chat_side_opened_during_the_start_takes_its_saved_size() {
     state.snapshot_preview = true;
     state.snapshot_scope = Some(scope);
     state.bots = vec![json!({"id": "alpha", "name": "Alpha"})];
+    state.chat_side_saved.open = true;
+    state.chat_side_saved.size[2] = 250.0;
+    state.chat_side_restore = true;
     let mut rt = runtime(state, (1280.0, 860.0));
     settle(&mut rt);
-    let (x, y) = rt.find("chat-side-toggle").unwrap();
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    // Pulled lower before the settings came: this one stays.
-    rt.update(|s, _| s.chat_side_height = 250.0);
+    rt_poll(&mut rt);
+    assert!(rt.find("startup-bots").is_some());
+    assert!(rt.find("chat-side-toggle").is_none());
+    assert!(rt.state.chat_side);
     sign_in(&mut rt, &events, 1, "a", &value);
+    assert!(rt.presented("chat-side").is_some());
     let s = &rt.state;
     assert!(s.chat_side && s.chat_side_tab == ChatSideTab::Overview);
     let sizes = [
@@ -4148,6 +4161,12 @@ fn a_failed_cli_upgrade_stays_with_its_provider_and_computer() {
 
 #[test]
 fn start_screen_waits_for_the_saved_look_and_background_then_never_returns() {
+    for cached in [false, true] {
+        check_startup_background(cached);
+    }
+}
+
+fn check_startup_background(cached: bool) {
     let (mut state, receive, events) = connected();
     let k = crate::theme::kit(false);
     let shown = |s: &State| crate::onboarding::view(s, &k, true, (1280.0, 860.0)).is_some();
@@ -4163,6 +4182,8 @@ fn start_screen_waits_for_the_saved_look_and_background_then_never_returns() {
         "the Bot list has not said whether there is a background"
     );
     assert!(!state.settled);
+    // The same background read is required when adopting a matching saved session.
+    state.snapshot_preview = cached;
     events
         .send(snap_ev(
             json!({}),
@@ -6300,11 +6321,12 @@ fn cold_start_snapshot_hands_over_seamlessly_without_blank_flash() {
     assert_eq!(state.bots[0]["working"], false);
     assert_eq!(state.messages.len(), 2);
 
-    // Frame 1: onboarding::view returns None so the workspace renders immediately.
+    // Cached content is ready in memory, but not yet confirmed by the live session.
     let kit = crate::theme::kit(false);
+    let starting = |s: &State| crate::onboarding::view(s, &kit, true, (1280.0, 860.0)).is_some();
     assert!(
-        crate::onboarding::view(&state, &kit, true, (1280.0, 860.0)).is_none(),
-        "quiet startup with snapshot_preview must render workspace on frame 1"
+        starting(&state),
+        "the first frame must keep the startup Bots"
     );
 
     // SessionReset during startup must preserve preview data.
@@ -6314,10 +6336,11 @@ fn cold_start_snapshot_hands_over_seamlessly_without_blank_flash() {
     assert_eq!(state.bots.len(), 1);
     assert_eq!(state.messages.len(), 2);
     assert_eq!(state.threads.len(), 1);
-    assert!(crate::onboarding::view(&state, &kit, true, (1280.0, 860.0)).is_none());
+    assert!(starting(&state));
 
     // Connected + matching-scope Preferences adopt workbench without wiping preview.
     events.send(Event::Connected(5)).unwrap();
+    send_ready(&events, "ready");
     events
         .send(prefs_ev(
             5,
@@ -6337,8 +6360,8 @@ fn cold_start_snapshot_hands_over_seamlessly_without_blank_flash() {
     assert_eq!(state.bots.len(), 1);
     assert_eq!(state.messages.len(), 2);
     assert!(
-        crate::onboarding::view(&state, &kit, true, (1280.0, 860.0)).is_none(),
-        "holding must not flash bouncing dots while snapshot_preview is active"
+        starting(&state),
+        "preferences alone cannot open the workspace"
     );
 
     // Live Snapshot arrives: preview ends seamlessly, live bots take over, preview messages
@@ -6357,11 +6380,11 @@ fn cold_start_snapshot_hands_over_seamlessly_without_blank_flash() {
     assert!(state.settled);
     assert_eq!(state.bots[0]["name"], "Alpha Live");
     assert_eq!(state.messages.len(), 2);
-    assert!(crate::onboarding::view(&state, &kit, true, (1280.0, 860.0)).is_none());
+    assert!(!starting(&state));
 }
 
 #[test]
-fn connecting_moves_nothing_a_saved_start_already_shows() {
+fn connecting_keeps_the_layout_loaded_from_disk() {
     let dir = tempfile::tempdir().unwrap();
     let scope = pref_scope("owner-a", "primary-a");
     prepare_snapshot_profile(dir.path(), &scope);
@@ -6403,7 +6426,7 @@ fn connecting_moves_nothing_a_saved_start_already_shows() {
     let mut layout = settings.clone();
     layout["drafts"] = json!({});
     assert_eq!(saved(&state), layout);
-    // The panel beside the chat is there from the first measured frame, not after the Bots.
+    // Prepare the sidebar while the startup Bots still cover the window.
     state.popouts.width.set(Some(1600.0));
     crate::view::remember_chat_side(&mut state);
     assert!(state.chat_side);
@@ -6452,6 +6475,7 @@ fn cold_start_snapshot_wipes_on_scope_mismatch() {
     assert!(state.snapshot_preview);
 
     // Different scope arrives: preview must be completely wiped.
+    assert!(!workbench_visible(&state));
     events.send(Event::Connected(9)).unwrap();
     events
         .send(prefs_ev(9, "owner-b", "primary-b", json!({})))
@@ -6459,6 +6483,7 @@ fn cold_start_snapshot_wipes_on_scope_mismatch() {
     poll_once(&mut state);
     assert!(!state.snapshot_preview);
     assert!(state.snapshot_scope.is_none());
+    assert!(!workbench_visible(&state));
     assert!(state.bots.is_empty());
     assert!(state.messages.is_empty());
     assert!(state.threads.is_empty());

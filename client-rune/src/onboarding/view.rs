@@ -1440,24 +1440,10 @@ pub(super) fn offline_hint(o: &Onboarding) -> Option<String> {
 
 pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32)) -> Option<El> {
     let o = &s.onboarding;
-    if s.snapshot_preview
-        && !s.startup_update
-        && s.fatal.is_none()
-        && s.error.is_none()
-        && (!o.active() || o.is_quiet_startup())
-    {
+    if crate::controller::workbench_visible(s) {
         return None;
     }
-    // Signed in, but the workbench's appearance is still loading: keep the bouncing Bots.
-    let holding = !o.active()
-        && !s.settled
-        && !s.snapshot_preview
-        && s.error.is_none()
-        && crate::controller::settling(s);
-    if !o.active() && !holding {
-        return None;
-    }
-    let quiet = (o.quiet || holding) && o.error.is_none() && s.error.is_none();
+    let quiet = (!o.active() || o.quiet) && o.error.is_none() && s.error.is_none();
     let language = o.language_first && o.phase == Phase::Login;
     if quiet && !language && o.completed.is_none() {
         return Some(crate::view::startup(s, k, reduced, (width, height)));

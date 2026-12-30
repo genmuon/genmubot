@@ -2729,16 +2729,22 @@ pub fn flush_preferences(state: &State) {
     save_snapshot_if_ready(state);
 }
 
-/// The workbench's look is still arriving: the saved appearance (glass, colours, theme), the
-/// first Bot list (which says whether the open Bot has a background) or that background.
-/// Until all land the start screen keeps its bouncing Bots, so the glass never shows the
-/// default colours for a moment.
-pub(crate) fn settling(state: &State) -> bool {
-    state.bridge.as_ref().is_some_and(|bridge| {
-        !bridge.preferences_loaded
-            || !state.bots_loaded
-            || crate::view::bot_details::background::pending(state)
-    })
+/// Restore the saved layout behind the startup Bots. Only the live session can open it.
+pub(crate) fn workbench_visible(state: &State) -> bool {
+    !state.startup_update
+        && state.fatal.is_none()
+        && !state.onboarding.active()
+        && !state.snapshot_preview
+        && (state.settled
+            || state.error.is_some()
+            || state.bridge.as_ref().is_none_or(|bridge| {
+                bridge.preferences_loaded
+                    && state.bots_loaded
+                    && (!state.chat_side_restore
+                        || !state.chat_side_saved.open
+                        || crate::view::island_dock::narrow(state))
+                    && !crate::view::bot_details::background::pending(state)
+            }))
 }
 
 fn model_source_changed(current: &Value, saved: &Value) -> bool {
@@ -2872,10 +2878,6 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             rollback_unconnected_action(state, action, "后台尚未连接，请检查当前状态后再操作。");
         }
         return true;
-    }
-    // Once the workbench has been shown, a later background load never brings the dots back.
-    if !state.settled && !state.onboarding.active() && !settling(state) {
-        state.settled = true;
     }
     let Some(mut bridge) = state.bridge.take() else {
         return picker_changed;
@@ -4019,6 +4021,10 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
     }
     state.bridge = Some(bridge);
+    // Decide after the entire batch. Later reloads must not bring the startup Bots back.
+    if !state.settled && state.error.is_none() && workbench_visible(state) {
+        state.settled = true;
+    }
     changed
 }
 
@@ -5178,9 +5184,6 @@ fn apply_snapshot(
     }
     state.with_runtime(|rt, s| rt.after_snapshot(s, team_access_changed, team_changed));
     state.bots_loaded = true;
-    if was_preview && !state.onboarding.active() {
-        state.settled = true;
-    }
     let previous_computers = state
         .bots
         .iter()

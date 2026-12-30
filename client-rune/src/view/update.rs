@@ -874,32 +874,58 @@ mod tests {
     }
 
     #[test]
-    fn startup_opens_a_saved_workspace_directly_but_only_after_the_check() {
-        let mut rt = startup_window(Some(UpdateNotice::Checking), 1180.0);
-        rt.update(|s, _| {
-            s.snapshot_preview = true;
-            s.ready = false;
-            s.panel = None;
-        });
-        rt.frame(0.0);
-        assert!(rt.find("startup-bots").is_some());
-        assert!(rt.find("workbench-canvas").is_none());
-
-        rt.update(|s, _| {
-            s.startup_update = false;
-            s.update_notice = None;
-        });
-        rt.frame(0.0);
-        assert!(rt.find("startup-bots").is_none());
-        let elements = rt.elements();
-        for key in ["workbench-canvas", "aurora", "composer"] {
-            let element = elements
-                .iter()
-                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
-                .unwrap();
-            assert_eq!(element.opacity, 1.0, "{key}");
+    fn saved_workspace_stays_behind_the_startup_bots_until_live() {
+        for (width, checking) in [(480.0, false), (1180.0, true)] {
+            let mut rt = Runtime::new(
+                State {
+                    fixture: true,
+                    startup_update: checking,
+                    update_notice: checking.then_some(UpdateNotice::Checking),
+                    onboarding: crate::onboarding::Onboarding::desktop(),
+                    snapshot_preview: true,
+                    selected: Some("main".into()),
+                    bots: vec![json!({"id":"main","name":"Main Bot","main":true})],
+                    ..State::default()
+                },
+                crate::view::view,
+                (width, 800.0),
+                Env::new(false, 1.0),
+            );
+            let loading = |rt: &mut Runtime<State>| {
+                rt.frame(0.0);
+                assert!(rt.find("startup-bots").is_some());
+                for key in ["workbench-canvas", "composer", "onboarding-card"] {
+                    assert!(rt.find(key).is_none(), "{key}");
+                }
+            };
+            loading(&mut rt);
+            if checking {
+                rt.update(|s, _| {
+                    s.startup_update = false;
+                    s.update_notice = None;
+                });
+                loading(&mut rt);
+            }
+            rt.update(|s, _| {
+                s.onboarding = Default::default();
+                s.ready = true;
+            });
+            loading(&mut rt);
+            rt.update(|s, _| {
+                s.clear_snapshot_preview();
+                s.bots_loaded = true;
+            });
+            rt.frame(0.0);
+            assert!(rt.find("startup-bots").is_none());
+            let elements = rt.elements();
+            for key in ["workbench-canvas", "aurora", "composer"] {
+                let element = elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                    .unwrap();
+                assert_eq!(element.opacity, 1.0, "{key}");
+            }
         }
-        assert!(rt.state.snapshot_preview);
     }
 
     #[test]
