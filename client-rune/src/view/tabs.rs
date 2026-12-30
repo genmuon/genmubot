@@ -77,7 +77,7 @@ pub fn choices(k: &Kit, key: &str, title: &str) -> El {
 /// [`choices`] in a window that draws from another state type (such as the screen edge's usage
 /// card).
 pub(in crate::view) fn choices_in(k: &Kit, key: &str, title: &str) -> El {
-    row()
+    let track = row()
         .key(key)
         .role("tablist")
         .animated_changes()
@@ -88,8 +88,16 @@ pub(in crate::view) fn choices_in(k: &Kit, key: &str, title: &str) -> El {
         .gap(GAP)
         .center_y()
         .motion(motion())
-        .radius(crate::theme::radius::PILL)
-        .fill(crate::theme::well_fill(k))
+        .radius(if crate::theme::is_solid(k) {
+            crate::theme::radius::MD
+        } else {
+            crate::theme::radius::PILL
+        });
+    if crate::theme::is_clay(k) {
+        crate::theme::groove(k, track)
+    } else {
+        track.fill(crate::theme::well_fill(k))
+    }
 }
 
 /// The chosen tab's face: the key face made opaque, raised off the track.
@@ -358,6 +366,11 @@ pub(in crate::view) fn tab<S: 'static>(
     };
     let choose = Rc::new(choose);
     let press = choose.clone();
+    let corner = if crate::theme::is_solid(k) {
+        crate::theme::radius::SM
+    } else {
+        crate::theme::radius::PILL
+    };
     let mut tab = row()
         .key(key)
         .role("tab")
@@ -370,8 +383,8 @@ pub(in crate::view) fn tab<S: 'static>(
         .center()
         .motion(motion)
         .transition(rune::Transition::none())
-        .radius(crate::theme::radius::PILL)
-        .focus_halo(k, crate::theme::radius::PILL)
+        .radius(corner)
+        .focus_halo(k, corner)
         .hover_group()
         .on_key(move |s: &mut S, event, tx| {
             if disabled || event.key != Key::Enter || event.mods != Mods::default() {
@@ -394,7 +407,7 @@ pub(in crate::view) fn tab<S: 'static>(
         tab = tab.paint_order(-1).child(super::motion::selection(
             chosen(k, rune::el()),
             strip,
-            crate::theme::radius::PILL,
+            corner,
         ));
     } else if !selected && !lifted {
         tab = tab

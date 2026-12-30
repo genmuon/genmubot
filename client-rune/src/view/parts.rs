@@ -273,7 +273,7 @@ pub fn progress(k: &Kit, value: f32, tone: Color, label: String) -> El {
         .h(6.0)
         .radius(crate::theme::radius::PILL)
         .child(
-            crate::theme::groove_fill(el(), tone)
+            crate::theme::groove_fill(k, el(), tone)
                 .w_frac(value)
                 .frame_motion(rune::Curve::tween(0.22, rune::Easing::EASE_OUT))
                 .h_full()
@@ -514,7 +514,7 @@ impl Slider {
                     .a11y_hidden(),
             )
             .children(defined.then(|| {
-                let fill = crate::theme::groove_fill(el(), k.c.bg_accent)
+                let fill = crate::theme::groove_fill(k, el(), k.c.bg_accent)
                     .key("fill")
                     .animated_changes()
                     .transition(rune::Transition::none())

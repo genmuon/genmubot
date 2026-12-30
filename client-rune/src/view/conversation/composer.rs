@@ -1091,7 +1091,7 @@ fn composer_send_controls(
         .radius(radius)
         .fill(if lit { fill } else { k.c.text_base.alpha(0.09) });
     let face = if lit {
-        crate::theme::key_relief(face)
+        crate::theme::key_relief(k, face)
     } else {
         face
     }
@@ -1103,7 +1103,9 @@ fn composer_send_controls(
             .group_opacity(0.0, 1.0)
     }))
     .children(
-        (!stopping && active).then(|| crate::theme::flow_band(crate::theme::action_highlight(k))),
+        (!stopping && active)
+            .then(|| crate::theme::flow_band(k, crate::theme::action_highlight(k), radius))
+            .flatten(),
     )
     .children(lit.then(|| crate::theme::key_sunk(fill, radius)))
     .child(if asking {

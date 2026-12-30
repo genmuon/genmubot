@@ -4595,7 +4595,7 @@ fn share_bar(k: &Kit, node: &Value, share: f32) -> El {
         .radius(R::PILL)
         .clip_rounded(R::PILL)
         .child(
-            T::groove_fill(el(), series_color(k, props(node)["tone"].as_str()))
+            T::groove_fill(k, el(), series_color(k, props(node)["tone"].as_str()))
                 .w_frac(share)
                 .h(6.0)
                 .radius(R::PILL),

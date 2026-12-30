@@ -368,29 +368,36 @@ pub fn ghost_hover(k: &Kit) -> Color {
     k.c.text_base.alpha(0.12)
 }
 
-/// The chosen one of a set (a tab, an option, a list row): the accent at 24% with a
-/// half-point accent rim drawn inside, so it follows the theme colour and moves nothing. The
-/// pointer leaves it as it is.
+/// Keep selection inside the row. Paper takes a precise line, glass a fine rim and Clay a hollow.
 pub fn chosen(k: &Kit, e: El) -> El {
-    let rim = k.c.bg_accent.alpha(0.4);
-    e.fill(chosen_fill(k)).hover(chosen_fill(k)).box_shadow(
-        contrast_edge(k, k.c.border_active).unwrap_or(rune::Shadow {
-            spread: 0.5,
-            color: rim,
-            inset: true,
-            ..Default::default()
-        }),
-    )
+    let fill = chosen_fill(k);
+    let e = e.fill(fill).hover(fill);
+    if let Some(edge) = contrast_edge(k, k.c.border_active) {
+        return e.box_shadow(edge);
+    }
+    if is_clay(k) {
+        return e
+            .box_shadow(well_shade(k))
+            .box_shadow(lower_lip(if k.dark { 0.12 } else { 0.7 }));
+    }
+    if is_solid(k) {
+        return e.box_shadow(shadow(3.0, 0.0, 0.0, 0.0, k.c.bg_accent, true));
+    }
+    e.box_shadow(rim(0.5, k.c.bg_accent.alpha(0.4)))
+}
+
+fn rim(width: f32, color: Color) -> rune::Shadow {
+    rune::Shadow {
+        spread: width,
+        color,
+        inset: true,
+        ..Default::default()
+    }
 }
 
 /// With increased contrast a control's edge is a full line at 3:1, drawn inside, so nothing moves.
 fn contrast_edge(k: &Kit, color: Color) -> Option<rune::Shadow> {
-    k.is_increased_contrast().then(|| rune::Shadow {
-        spread: 1.0,
-        color,
-        inset: true,
-        ..Default::default()
-    })
+    k.is_increased_contrast().then(|| rim(1.0, color))
 }
 
 /// A switch, tick box or slider filled with the accent, which may be any colour: with increased
@@ -403,7 +410,9 @@ pub(crate) fn accent_edge(k: &Kit, e: El) -> El {
 
 /// `chosen`'s fill, for a chosen thing that draws its own edge.
 pub fn chosen_fill(k: &Kit) -> Color {
-    k.c.bg_accent.alpha(selection_alpha(k.dark, k.c.bg_accent))
+    let wash = selection_alpha(k.dark, k.c.bg_accent);
+    k.c.bg_accent
+        .alpha(if is_solid(k) { wash * 0.5 } else { wash })
 }
 
 // Keep the usual 24% wash, tapering to 8% for white on a dark surface.
@@ -445,20 +454,16 @@ pub fn face_fill(k: &Kit) -> Color {
 /// see-through fill, which greys the face. A solid fill dimmed to the same alpha keeps the
 /// middle clear (rune build.rs `dim_hole`), so the face is drawn that way with its shadows
 /// strengthened to match. Call it before adding children: `dim` reaches what is already built.
-fn on_face(e: El, fill: Color, shadows: Vec<rune::Shadow>) -> El {
+fn on_face(e: El, fill: Color, mut layers: impl AsMut<[rune::Shadow]>) -> El {
     let a = fill.a;
-    if !(0.0..1.0).contains(&a) || a == 0.0 {
-        return shadows.into_iter().fold(e, El::box_shadow).fill(fill);
+    let shadows = layers.as_mut();
+    if a <= 0.0 || a >= 1.0 {
+        return e.box_shadows_slice(shadows).fill(fill);
     }
-    shadows
-        .into_iter()
-        .map(|sh| rune::Shadow {
-            color: sh.color.alpha((sh.color.a / a).min(1.0)),
-            ..sh
-        })
-        .fold(e, El::box_shadow)
-        .fill(fill.alpha(1.0))
-        .dim(a)
+    for sh in &mut *shadows {
+        sh.color = sh.color.alpha((sh.color.a / a).min(1.0));
+    }
+    e.box_shadows_slice(shadows).fill(fill.alpha(1.0)).dim(a)
 }
 
 /// `raise` on a see-through face, with no shadow under it (see `on_face`).
@@ -468,7 +473,23 @@ pub fn raise_on(k: &Kit, e: El, fill: Color) -> El {
 
 /// `raised` on a see-through face, with no shadow under it (see `on_face`).
 pub fn raised_on(k: &Kit, e: El, fill: Color) -> El {
-    on_face(e, fill, raised_layers(k))
+    if is_solid(k) {
+        return e.fill(fill).box_shadow(paper_edge(k));
+    }
+    if is_clay(k) {
+        let piece = on_face(e, fill, clay_layers(k, 1.65));
+        return contrast_edge(k, k.c.border_base)
+            .into_iter()
+            .fold(piece, El::box_shadow);
+    }
+    let ink = cast(k);
+    let (depth, light) = if k.dark { (0.52, 0.20) } else { (0.15, 0.9) };
+    // The fill carries both lit edges without blurring each message twice.
+    on_face(
+        e.border_gradient(0.85, Color::WHITE.alpha(light), k.c.bg_accent.alpha(0.14)),
+        fill,
+        [shadow(0.0, 4.0, 12.0, -3.5, ink.alpha(depth), false)],
+    )
 }
 
 /// The kit has no field for the texture, so a slot nothing here draws carries it.
@@ -480,40 +501,35 @@ pub fn is_solid(k: &Kit) -> bool {
     k.c.std_icon_strong == SOLID
 }
 
-/// --gm-raised: what stands on a sheet (a chosen row, a bubble).
-fn raised_layers(k: &Kit) -> Vec<rune::Shadow> {
-    let sh = |y: f32, blur: f32, spread: f32, color: Color, inset: bool| rune::Shadow {
+fn shadow(x: f32, y: f32, blur: f32, spread: f32, color: Color, inset: bool) -> rune::Shadow {
+    rune::Shadow {
+        x,
         y,
         blur,
         spread,
         color,
         inset,
-        ..Default::default()
-    };
-    if is_clay(k) {
-        // clay.css --gm-raised: a 2pt base edge and a wide soft shadow.
-        return vec![
-            sh(2.0, 0.0, 0.0, clay_shade(k).alpha(0.06), false),
-            sh(10.0, 28.0, 0.0, clay_shade(k).alpha(0.07), false),
-        ];
     }
-    if is_solid(k) {
-        // tokens.css [data-solid]: a light black shadow and a soft white top line.
-        return vec![
-            sh(1.0, 2.0, 0.0, Color::BLACK.alpha(0.16), false),
-            sh(0.5, 0.0, 0.0, Color::WHITE.alpha(0.14), true),
-        ];
-    }
+}
+
+/// One light at the upper left. A soft shoulder, a rounded foot and the short shadow
+/// where it meets the sheet. Scale the bevel, never the hit area or the content.
+fn clay_layers(k: &Kit, depth: f32) -> [rune::Shadow; 3] {
     let ink = cast(k);
-    let (near, far) = if k.dark { (0.4, 0.6) } else { (0.07, 0.22) };
-    let mut layers = vec![
-        sh(1.0, 2.0, 0.0, ink.alpha(near), false),
-        sh(6.0, 14.0, -8.0, ink.alpha(far), false),
-    ];
-    if k.dark {
-        layers.push(sh(0.5, 0.0, 0.0, Color::WHITE.alpha(0.14), true));
-    }
-    layers
+    let light = Color::WHITE.alpha(if k.dark { 0.15 } else { 0.84 });
+    let foot = ink.alpha(if k.dark { 0.29 } else { 0.10 });
+    let contact = ink.alpha(if k.dark { 0.40 } else { 0.15 });
+    [
+        shadow(depth, depth, 2.0 * depth, 0.0, light, true),
+        shadow(-depth, -2.2 * depth, 3.6 * depth, 0.0, foot, true),
+        shadow(depth, 3.0 * depth, 5.0 * depth, -depth, contact, false),
+    ]
+}
+
+/// Opaque paper has a printed edge, including around pale objects on a pale page.
+fn paper_edge(k: &Kit) -> rune::Shadow {
+    contrast_edge(k, k.c.border_base)
+        .unwrap_or_else(|| rim(1.0, k.c.text_base.alpha(if k.dark { 0.19 } else { 0.13 })))
 }
 
 /// Input.css: a field is a well set into the surface, not a key. Hover darkens it, focus rings it.
@@ -678,37 +694,27 @@ impl FocusHalo for El {
 
 /// --ui-raise: a key standing off the surface (slider thumb, select, segmented choice).
 pub fn raise(k: &Kit, e: El) -> El {
-    raise_layers(k).into_iter().fold(e, El::box_shadow)
+    e.box_shadows_slice(&raise_layers(k))
 }
 
 fn raise_layers(k: &Kit) -> Vec<rune::Shadow> {
-    let sh = |x: f32, y: f32, blur: f32, spread: f32, color: Color, inset: bool| rune::Shadow {
-        x,
-        y,
-        blur,
-        spread,
-        color,
-        inset,
-    };
-    let mut layers = if is_solid(k) {
-        // tokens.css [data-solid] --ui-raise.
-        vec![
-            sh(0.0, 0.5, 0.0, 0.0, Color::WHITE.alpha(0.14), true),
-            sh(0.0, 1.0, 2.0, 0.0, Color::BLACK.alpha(0.16), false),
-        ]
-    } else if k.dark {
-        vec![
-            sh(0.0, 1.0, 0.0, 0.0, Color::WHITE.alpha(0.14), true),
-            sh(0.0, -1.0, 0.0, 0.0, Color::BLACK.alpha(0.3), true),
-            sh(0.0, 1.0, 2.0, 0.0, Color::BLACK.alpha(0.4), false),
-            sh(0.0, 3.0, 6.0, -2.0, Color::BLACK.alpha(0.5), false),
-        ]
+    if is_solid(k) {
+        return vec![paper_edge(k)];
+    }
+    let mut layers = if is_clay(k) {
+        clay_layers(k, 1.0).to_vec()
     } else {
         let ink = cast(k);
+        let (top, edge, base, cast) = if k.dark {
+            (0.18, 0.3, 0.4, 0.5)
+        } else {
+            (0.9, 0.08, 0.08, 0.18)
+        };
         vec![
-            sh(0.0, -1.0, 0.0, 0.0, ink.alpha(0.08), true),
-            sh(0.0, 1.0, 1.0, 0.0, ink.alpha(0.08), false),
-            sh(0.0, 3.0, 6.0, -2.0, ink.alpha(0.18), false),
+            shadow(0.0, 1.0, 0.0, 0.0, Color::WHITE.alpha(top), true),
+            shadow(0.0, -1.0, 0.0, 0.0, ink.alpha(edge), true),
+            shadow(0.0, 1.0, 2.0, 0.0, ink.alpha(base), false),
+            shadow(0.0, 3.0, 6.0, -2.0, ink.alpha(cast), false),
         ]
     };
     layers.extend(contrast_edge(k, k.c.border_base));
@@ -729,6 +735,12 @@ pub fn mark_tile(k: &Kit, size: f32, mark: El) -> El {
 /// [`mark_tile`], its face in the theme's colour when `lit`: a chosen answer's number.
 pub fn mark_tile_lit(k: &Kit, size: f32, mark: El, lit: bool) -> El {
     let ink = cast(k);
+    let inner = size - 2.0 * (size * 0.075).round().max(2.0);
+    let shape = |e: El, size: f32| {
+        e.size(size, size)
+            .radius(size * MARK_TILE_BEND)
+            .continuous_corners()
+    };
     let sh = |y: f32, blur: f32, spread: f32, color: Color, inset: bool| rune::Shadow {
         y,
         blur,
@@ -742,6 +754,13 @@ pub fn mark_tile_lit(k: &Kit, size: f32, mark: El, lit: bool) -> El {
     } else {
         face_fill(k).alpha(1.0)
     };
+    if is_solid(k) || is_clay(k) {
+        let tile = raise(k, shape(el(), inner).center().fill(face));
+        return shape(el(), size)
+            .center()
+            .child(tile.child(mark))
+            .a11y_hidden();
+    }
     let (seat, faces, lip, cast, light) = if k.dark {
         (
             Color::BLACK.alpha(0.30),
@@ -788,12 +807,6 @@ pub fn mark_tile_lit(k: &Kit, size: f32, mark: El, lit: bool) -> El {
         )
     };
     let [top, foot] = faces;
-    let inner = size - 2.0 * (size * 0.075).round().max(2.0);
-    let shape = |e: El, size: f32| {
-        e.size(size, size)
-            .radius(size * MARK_TILE_BEND)
-            .continuous_corners()
-    };
     let dome = light
         .into_iter()
         .fold(shape(el().absolute(0.0, 0.0), inner), El::box_shadow);
@@ -830,27 +843,39 @@ pub fn neutral_25(k: &Kit) -> Color {
     k.c.bg_base
 }
 
-/// --gm-well-fill and --gm-well, the sunken track a field or slider sits in.
+/// A typed field, the track of a tab strip and the floor under a slider.
 pub fn well_fill(k: &Kit) -> Color {
-    if is_clay(k) {
-        return k.c.page;
+    if is_clay(k) || is_solid(k) {
+        k.c.page
+    } else {
+        base_ink(k.dark).alpha(0.05)
     }
-    base_ink(k.dark).alpha(0.05)
 }
 
 pub fn well_shade(k: &Kit) -> rune::Shadow {
-    let color = if k.dark {
-        Color::BLACK.alpha(0.35)
+    if let Some(edge) = contrast_edge(k, k.c.border_base) {
+        edge
+    } else if is_solid(k) {
+        rim(1.0, k.c.text_base.alpha(0.24))
+    } else if is_clay(k) {
+        shadow(
+            1.0,
+            2.0,
+            4.0,
+            0.0,
+            cast(k).alpha(if k.dark { 0.55 } else { 0.18 }),
+            true,
+        )
     } else {
-        cast(k).alpha(0.1)
-    };
-    contrast_edge(k, k.c.border_base).unwrap_or(rune::Shadow {
-        y: 0.5,
-        blur: 1.5,
-        color,
-        inset: true,
-        ..Default::default()
-    })
+        shadow(
+            0.0,
+            0.5,
+            1.5,
+            0.0,
+            cast(k).alpha(if k.dark { 0.35 } else { 0.1 }),
+            true,
+        )
+    }
 }
 
 /// The floor of a switch's or slider's track in dark: below the card, where `well_fill` is above.
@@ -861,6 +886,12 @@ const SUNKEN_DARK: Color = Color {
 
 /// A groove something slides or fills along: a well whose lower lip catches the light.
 pub(crate) fn groove(k: &Kit, e: El) -> El {
+    if is_solid(k) {
+        let track = e.fill(k.c.text_base.alpha(0.16));
+        return contrast_edge(k, k.c.border_base)
+            .into_iter()
+            .fold(track, El::box_shadow);
+    }
     e.fill(if k.dark && !is_clay(k) {
         SUNKEN_DARK
     } else {
@@ -880,52 +911,48 @@ fn lower_lip(light: f32) -> rune::Shadow {
 }
 
 /// The filled part of a groove: a rounded rod of the tone, lit from above.
-pub(crate) fn groove_fill(e: El, tone: Color) -> El {
-    let sh = |y: f32, blur: f32, color: Color| rune::Shadow {
-        y,
-        blur,
-        color,
-        inset: true,
-        ..Default::default()
-    };
-    e.fill(tone)
-        .box_shadow(sh(1.0, 0.5, Color::WHITE.alpha(0.36)))
-        .box_shadow(sh(-1.0, 1.0, Color::BLACK.alpha(0.2)))
+pub(crate) fn groove_fill(k: &Kit, e: El, tone: Color) -> El {
+    let e = e.fill(tone);
+    if is_solid(k) {
+        return e;
+    }
+    e.box_shadow(shadow(0.0, 1.0, 0.5, 0.0, Color::WHITE.alpha(0.36), true))
+        .box_shadow(shadow(0.0, -1.0, 1.0, 0.0, Color::BLACK.alpha(0.2), true))
 }
 
 /// The key that slides, on a switch or a slider: raised, its face falling away towards the foot.
 pub(crate) fn knob(k: &Kit, face: Color) -> El {
-    raise(k, el())
-        .fill(face)
-        .box_shadow(rune::Shadow {
-            y: -3.0,
-            blur: 5.0,
-            color: Color::BLACK.alpha(0.2),
-            inset: true,
-            ..Default::default()
-        })
-        .box_shadow(rune::Shadow {
-            spread: 0.5,
-            color: cast(k).alpha(0.14),
-            ..Default::default()
-        })
+    let knob = raise(k, el()).fill(face);
+    if is_solid(k) || is_clay(k) {
+        return knob;
+    }
+    knob.box_shadow(rune::Shadow {
+        y: -3.0,
+        blur: 5.0,
+        color: Color::BLACK.alpha(0.2),
+        inset: true,
+        ..Default::default()
+    })
+    .box_shadow(rune::Shadow {
+        spread: 0.5,
+        color: cast(k).alpha(0.14),
+        ..Default::default()
+    })
 }
 
 /// A form's main key stands off its surface: lit along the top, shaded at the foot. Only a solid
 /// fill takes it, since an outer shadow shows through a wash.
-pub(crate) fn key_relief(e: El) -> El {
-    let sh = |y: f32, blur: f32, spread: f32, color: Color, inset: bool| rune::Shadow {
-        y,
-        blur,
-        spread,
-        color,
-        inset,
-        ..Default::default()
-    };
-    e.box_shadow(sh(1.0, 0.5, 0.0, Color::WHITE.alpha(0.3), true))
-        .box_shadow(sh(-1.5, 1.5, 0.0, Color::BLACK.alpha(0.24), true))
-        .box_shadow(sh(0.0, 0.0, 0.5, Color::BLACK.alpha(0.3), false))
-        .box_shadow(sh(1.5, 2.5, 0.0, Color::BLACK.alpha(0.26), false))
+pub(crate) fn key_relief(k: &Kit, e: El) -> El {
+    if is_solid(k) {
+        return e.box_shadow(shadow(0.0, -1.0, 0.0, 0.0, Color::BLACK.alpha(0.22), true));
+    }
+    if is_clay(k) {
+        return e.box_shadows_slice(&clay_layers(k, 1.5));
+    }
+    e.box_shadow(shadow(0.0, 1.0, 0.5, 0.0, Color::WHITE.alpha(0.3), true))
+        .box_shadow(shadow(0.0, -1.5, 1.5, 0.0, Color::BLACK.alpha(0.24), true))
+        .box_shadow(shadow(0.0, 0.0, 0.0, 0.5, Color::BLACK.alpha(0.3), false))
+        .box_shadow(shadow(0.0, 1.5, 2.5, 0.0, Color::BLACK.alpha(0.26), false))
 }
 
 /// What a raised key looks like while held, over its fill and under its words: the light on it
@@ -1032,41 +1059,24 @@ impl Toggle {
 pub(crate) fn switch_track(on: bool, disabled: bool, k: &Kit) -> El {
     let accent = k.c.bg_accent;
     let track = if on {
-        let track = el().fill(accent).box_shadow(rune::Shadow {
-            y: 1.0,
-            blur: 2.0,
-            color: mix_oklab(accent, Color::BLACK, 0.4),
-            inset: true,
-            ..Default::default()
-        });
-        accent_edge(k, track)
-    } else {
-        let ink = cast(k);
-        let fill = if k.dark {
-            SUNKEN_DARK
+        let track = accent_edge(k, el().fill(accent));
+        if is_solid(k) {
+            track
         } else {
-            base_ink(false).alpha(0.07)
-        };
-        el().fill(fill)
-            .box_shadow(rune::Shadow {
-                y: 1.0,
-                blur: 3.0,
-                color: ink.alpha(if k.dark { 0.5 } else { 0.18 }),
-                inset: true,
-                ..Default::default()
-            })
-            .box_shadow(contrast_edge(k, k.c.border_base).unwrap_or(rune::Shadow {
-                spread: 0.5,
-                color: ink.alpha(0.06),
-                inset: true,
-                ..Default::default()
-            }))
+            track
+                .box_shadow(shadow(
+                    0.0,
+                    1.0,
+                    2.0,
+                    0.0,
+                    mix_oklab(accent, Color::BLACK, 0.4),
+                    true,
+                ))
+                .box_shadow(lower_lip(0.18))
+        }
+    } else {
+        groove(k, el())
     };
-    let track = track.box_shadow(lower_lip(match (on, k.dark) {
-        (true, _) => 0.18,
-        (false, true) => 0.1,
-        (false, false) => 0.7,
-    }));
     // Switch.css: the knob slides 14pt on --ui-motion-control; the track's colour changes on
     // --ui-motion-fast.
     // Liquid Glass UI: the knob settles white on either side.
@@ -1193,7 +1203,12 @@ impl Button {
     }
 
     pub fn build(self, k: &Kit) -> El {
-        self.build_with_corner(k, radius::PILL)
+        let corner = if is_solid(k) && self.size != rune_kit::ControlSize::Mini {
+            radius::MD
+        } else {
+            radius::PILL
+        };
+        self.build_with_corner(k, corner)
     }
 
     /// [`Self::build`] for a page beside the chat: a message being typed keeps the keyboard.
@@ -1211,7 +1226,6 @@ impl Button {
         let ink = k.c.text_base;
         // flow.css: the last step that cannot be undone is one solid red in every theme.
         let danger = c(CRIMSON_600);
-        let clay = is_clay(k);
         let compact = self.size == Z::Mini;
         let primary = primary_fill(k);
         let (fill, hover, color) = match self.variant {
@@ -1285,15 +1299,9 @@ impl Button {
         if !self.disabled
             && let Some(highlight) = highlight
         {
-            // clay.css: the primary key stands on a 3pt base in the deep ink.
-            e = if clay && matches!(self.variant, V::Submit | V::Contrast) {
-                e.shadow(3.0, 0.0, mix_oklab(primary, Color::BLACK, 0.3))
-            } else {
-                key_relief(e)
-            };
-            e = e
+            e = key_relief(k, e)
                 .press_group()
-                .child(flow_band_corner(highlight, corner))
+                .children(flow_band(k, highlight, corner))
                 .child(key_sunk(fill, corner));
         }
         e = if self.loading {
@@ -1356,11 +1364,10 @@ pub(crate) fn action_highlight(k: &Kit) -> Color {
 }
 
 /// A faint band drifts across a primary key, one tile a loop (9s).
-pub(crate) fn flow_band(highlight: Color) -> El {
-    flow_band_corner(highlight, radius::PILL)
-}
-
-pub(crate) fn flow_band_corner(highlight: Color, corner: f32) -> El {
+pub(crate) fn flow_band(k: &Kit, highlight: Color, corner: f32) -> Option<El> {
+    if is_clay(k) || is_solid(k) || k.is_increased_contrast() {
+        return None;
+    }
     use crate::view::motion::{BAND_TILE, band};
     let clear = highlight.alpha(0.0);
     let tile = |_| {
@@ -1369,44 +1376,41 @@ pub(crate) fn flow_band_corner(highlight: Color, corner: f32) -> El {
             [(0.25, clear), (0.5, highlight), (0.75, clear)],
         )
     };
-    rune::el()
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .clip_rounded(corner)
-        .child(
-            rune::el().w_full().h_full().clip_x().child(
-                rune::row()
-                    .absolute(0.0, 0.0)
-                    .h_full()
-                    .children((0..4).map(tile))
-                    .live_offset(&band()),
-            ),
-        )
-        .a11y_hidden()
+    Some(
+        rune::el()
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .clip_rounded(corner)
+            .child(
+                rune::el().w_full().h_full().clip_x().child(
+                    rune::row()
+                        .absolute(0.0, 0.0)
+                        .h_full()
+                        .children((0..4).map(tile))
+                        .live_offset(&band()),
+                ),
+            )
+            .a11y_hidden(),
+    )
 }
 
-/// Settings groups use one quiet shadow. Reserve raised edges for interactive controls.
+/// Reading groups take a quieter edge than the free-standing controls on them.
 pub fn card(k: &Kit) -> El {
     let fill = face_fill(k);
     let group = if is_solid(k) || is_clay(k) {
-        raise_on(k, rune::col(), fill)
+        raised_on(k, rune::col(), fill)
     } else {
-        let ink = if k.dark {
-            Color::BLACK.alpha(0.23)
-        } else {
-            cast(k).alpha(0.09)
-        };
+        let ink = cast(k).alpha(if k.dark { 0.23 } else { 0.09 });
+        let light = Color::WHITE.alpha(if k.dark { 0.12 } else { 0.48 });
         on_face(
             rune::col(),
             fill,
-            vec![rune::Shadow {
-                y: 1.0,
-                blur: 3.0,
-                color: ink,
-                ..Default::default()
-            }],
+            [
+                shadow(0.0, 1.0, 3.0, 0.0, ink, false),
+                shadow(0.6, 0.8, 0.6, 0.0, light, true),
+            ],
         )
     };
-    group.w_full().radius(crate::theme::radius::MD)
+    group.w_full().radius(radius::MD)
 }
 
 /// A block inside a bubble or another card (a reply's figures, form, table, chart or code, an
@@ -1484,15 +1488,13 @@ pub fn tint(k: &Kit) -> Color {
     base_ink(k.dark).alpha(0.04)
 }
 
-/// --gm-raised-fill: a bubble's face.
+/// Messages take a nearly closed frost so wallpaper cannot compete with the words.
 pub fn raised_fill(k: &Kit) -> Color {
-    neutral_25(k).alpha(if is_solid(k) {
-        1.0
-    } else if k.dark {
-        0.9
+    if is_solid(k) || is_clay(k) || k.is_increased_contrast() {
+        neutral_25(k)
     } else {
-        0.94
-    })
+        neutral_25(k).alpha(if k.dark { 0.88 } else { 0.84 })
+    }
 }
 
 fn accent(k: &mut Kit, color: Color, ink: Color, on_color: Color) {
@@ -1752,8 +1754,8 @@ impl ThemeFingerprint {
 
 const THEME_CACHE_CAP: usize = 4;
 
-/// Dark, zoomed, increased contrast, and the chosen look.
-type ThemeCacheKey = (bool, bool, bool, ThemeFingerprint);
+/// Dark, zoomed, system contrast and transparency, and the chosen look.
+type ThemeCacheKey = (bool, bool, (bool, bool), ThemeFingerprint);
 
 thread_local! {
     static THEME_CACHE: std::cell::RefCell<Vec<(ThemeCacheKey, Kit)>> =
@@ -1800,7 +1802,7 @@ pub fn is_dark(s: &crate::model::State, system_dark: bool) -> bool {
 
 fn with_system_scaled(s: &crate::model::State, system_dark: bool, zoomed: bool) -> Kit {
     let dark = is_dark(s, system_dark);
-    let contrast = s.increased_contrast.get();
+    let system = (s.increased_contrast.get(), s.reduced_transparency.get());
     THEME_CACHE.with(|cache| {
         let mut entries = cache.borrow_mut();
         if let Some(pos) = entries
@@ -1808,7 +1810,7 @@ fn with_system_scaled(s: &crate::model::State, system_dark: bool, zoomed: bool) 
             .position(|((cached_dark, cached_zoomed, more, fp), _)| {
                 *cached_dark == dark
                     && *cached_zoomed == zoomed
-                    && *more == contrast
+                    && *more == system
                     && fp.matches_kit(s)
             })
         {
@@ -1821,7 +1823,7 @@ fn with_system_scaled(s: &crate::model::State, system_dark: bool, zoomed: bool) 
         drop(entries);
         let built = with_system_uncached(s, dark, zoomed);
         let mut entries = cache.borrow_mut();
-        let key = (dark, zoomed, contrast, ThemeFingerprint::of(s));
+        let key = (dark, zoomed, system, ThemeFingerprint::of(s));
         entries.insert(0, (key, built.clone()));
         entries.truncate(THEME_CACHE_CAP);
         built
@@ -1834,23 +1836,30 @@ fn with_system_uncached(s: &crate::model::State, dark: bool, zoomed: bool) -> Ki
     let tones = chosen_theme(s).tones(dark);
     let mut k = themed_kit(dark, &tones);
     match s.glass_mode.as_str() {
-        // Opaque paper has no light behind it to part a card from its sheet, so the sheet is a
-        // step further from the card.
+        // Keep Flow's colours when the system asks us to paint opaque controls.
+        "flow" if system_opaque(s) => k.c.std_icon_strong = SOLID,
         "solid" => {
             k.c.std_icon_strong = SOLID;
+            k.c.page = if dark {
+                mix_oklab(tones.page, Color::BLACK, 0.12)
+            } else {
+                mix_oklab(tones.page, tones.face, 0.30)
+            };
             let [l, a, b, _] = tones.sheet.to_oklab();
-            k.c.bg_deep = Color::from_oklab([l - if dark { 0.045 } else { 0.065 }, a, b, 1.0]);
+            k.c.bg_deep = Color::from_oklab([l - if dark { 0.03 } else { 0.035 }, a, b, 1.0]);
             k.c.border_base = tones.ink.alpha(if dark { 0.16 } else { 0.14 });
             k.c.border_muted = k.c.border_base;
             k.c.border_weak = k.c.border_base;
         }
-        // clay.css: white sheets and soft keys in the accent's hue.
+        // A lightly pigmented ground sets off the rounded white pieces.
         "clay" => {
             k.c.std_icon_strong = CLAY;
+            k.c.page = mix_oklab(tones.page, tones.control, if dark { 0.06 } else { 0.075 });
             if !dark {
                 k.c.bg_base = Color::WHITE;
             }
-            k.c.bg_deep = k.c.bg_base;
+            // Keep the top of the sheet just below the keys so that white catches its lip.
+            k.c.bg_deep = mix_oklab(k.c.bg_base, k.c.page, 0.36);
             [k.c.layer_01, k.c.layer_02, k.c.layer_03] = tones.clay;
         }
         _ => {}
@@ -1899,12 +1908,7 @@ pub fn is_clay(k: &Kit) -> bool {
     k.c.std_icon_strong == CLAY
 }
 
-/// clay.css's shadow: the warm ink, or black on a dark paper.
-fn clay_shade(k: &Kit) -> Color {
-    if k.dark { Color::BLACK } else { c("#45423f") }
-}
-
-/// clay.css --clay-tint: the soft key under an icon.
+/// The soft key under an icon.
 pub fn clay_tint(k: &Kit) -> Color {
     k.c.layer_01
 }
@@ -2017,10 +2021,30 @@ pub(crate) fn compact_surface(
     radius: f32,
     material: rune::SystemMaterial,
 ) -> El {
-    let outer = rune::col().key("widget-compact").clip_rounded(radius);
+    let outer = rune::col()
+        .key("widget-compact")
+        .radius(radius)
+        .clip_rounded(radius);
     let face = sheet(s, k);
     if !native_glass(s) {
-        return outer.fill(face).child(content);
+        let outer = outer.fill(face);
+        let outer = if matches!(material, rune::SystemMaterial::Popover) {
+            // Quick chat and its tail share one opaque surface, without a seam.
+            outer
+        } else if is_clay(k) && !k.is_increased_contrast() {
+            outer.box_shadows_slice(&clay_layers(k, 1.3)[..2])
+        } else if uses_flow(s) {
+            // A gradient splits a border into a second outline over the focus ring.
+            flow_sheen(
+                outer.box_shadow(rim(0.5, k.c.border_base)),
+                s,
+                k.c.bg_base,
+                if k.dark { 0.18 } else { 0.26 },
+            )
+        } else {
+            outer.border(0.5, k.c.border_base)
+        };
+        return outer.child(content);
     }
     let tint = (s.glass_tint / 100.0).clamp(0.0, 1.0);
     outer.system_material(material).child(
@@ -2031,11 +2055,11 @@ pub(crate) fn compact_surface(
     )
 }
 
-/// A dialog defocuses its parent without changing the material of the dialog itself.
+/// Only a glass backdrop defocuses the window. The dialog itself stays opaque.
 pub(crate) fn shade(e: El, s: &crate::model::State, k: &Kit) -> El {
     // The appearance page changes the look of what is behind it, so that stays in focus: glass
     // made clearer has to be seen getting clearer.
-    let blur = if crate::view::quota::PHONE || s.panel.as_deref() == Some("appearance") {
+    let blur = if !uses_glass(s) || s.panel.as_deref() == Some("appearance") {
         0.0
     } else {
         8.0
@@ -2131,30 +2155,18 @@ pub fn sheet(_: &crate::model::State, k: &Kit) -> Color {
 /// system setting takes the lens away, a line keeps them apart from the page under them.
 pub(crate) fn tab_sheet(e: El, s: &crate::model::State, k: &Kit) -> El {
     let e = e.fill(sheet(s, k)).mark(crate::liquid::BOOKMARK_TAB);
-    if system_opaque(s) {
+    if system_opaque(s) || is_solid(k) {
         e.border(0.5, k.c.border_base)
+    } else if is_clay(k) {
+        e.box_shadows_slice(&clay_layers(k, 1.0)[..2])
     } else {
         e
     }
 }
 
-/// A solid surface: the sheet, so a panel keeps its colour, corner and depth without the lens.
+/// Everyday paper surfaces sit on the page. Only a floating menu or dialog casts a shadow.
 fn solid_face(e: El, s: &crate::model::State, k: &Kit) -> El {
-    e.fill(sheet(s, k))
-        .border(0.5, k.c.border_base)
-        .box_shadow(rune::Shadow {
-            y: 24.0,
-            blur: 56.0,
-            spread: -24.0,
-            color: cast(k).alpha(if k.dark { 0.5 } else { 0.28 }),
-            ..Default::default()
-        })
-        .box_shadow(rune::Shadow {
-            y: 1.0,
-            blur: 2.0,
-            color: cast(k).alpha(if k.dark { 0.22 } else { 0.1 }),
-            ..Default::default()
-        })
+    e.fill(sheet(s, k)).border(0.5, k.c.border_base)
 }
 
 // Phones paint the corner colours on the sheet, without sampling text or shadows
@@ -2164,10 +2176,13 @@ fn phone_flow_face(e: El, s: &crate::model::State, k: &Kit, id: u32) -> El {
     if !matches!(id, 1 | 2 | 4 | 21 | 64..=127 | crate::liquid::BOOKMARK_RAIL) {
         return face;
     }
+    flow_sheen(face, s, k.c.bg_base, if k.dark { 0.18 } else { 0.26 })
+}
+
+/// Opaque Flow surfaces catch light at their ends without sampling the page underneath.
+fn flow_sheen(face: El, s: &crate::model::State, base: Color, peak: f32) -> El {
     let [a, b] = flow_light(s);
-    let base = k.c.bg_base;
-    let strength =
-        if k.dark { 0.18 } else { 0.26 } * (1.0 - (s.glass_tint / 100.0).clamp(0.0, 1.0));
+    let strength = peak * (1.0 - (s.glass_tint / 100.0).clamp(0.0, 1.0));
     face.linear_gradient(
         std::f32::consts::PI * 0.8,
         [
@@ -2194,17 +2209,34 @@ pub fn surface(e: El, s: &crate::model::State, k: &Kit, id: u32) -> El {
     };
     let ruled = k.is_increased_contrast();
     let (face, needs_rim) = match (s.glass_mode.as_str(), kind) {
-        ("clay", _) => (
-            e.fill(sheet(s, k))
-                .border(if ruled { 0.5 } else { 0.0 }, k.c.border_base)
-                .shadow(10.0, 28.0, clay_shade(k).alpha(0.07))
-                .shadow(2.0, 0.0, clay_shade(k).alpha(0.06)),
-            !ruled,
-        ),
+        ("clay", _) => {
+            let face = e
+                .fill(sheet(s, k))
+                .border(if ruled { 0.5 } else { 0.0 }, k.c.border_base);
+            let depth = if round == radius::XL || round == radius::LG {
+                2.1
+            } else {
+                1.2
+            };
+            (face.box_shadows_slice(&clay_layers(k, depth)), !ruled)
+        }
         (_, Some(Material::Frosted(weight, bezel))) if uses_glass(s) => {
             (glass_face(e, s, k, id, weight, bezel), true)
         }
         (_, Some(Material::Frosted(..))) if uses_flow(s) => (phone_flow_face(e, s, k, id), false),
+        _ if uses_flow(s) && matches!(id, 5 | 7 | 13 | 15) => {
+            let [high, low] = glass_edge(s, k);
+            let face = solid_face(e, s, k)
+                .box_shadow(shadow(1.0, 1.0, 0.8, 0.0, high, true))
+                .box_shadow(shadow(-0.6, -0.6, 0.5, 0.0, low, true));
+            // Only the settings sheet takes colour. Small prompts keep plain paper.
+            let face = if id == 5 {
+                flow_sheen(face, s, sheet(s, k), if k.dark { 0.055 } else { 0.17 })
+            } else {
+                face
+            };
+            (face, false)
+        }
         _ => (solid_face(e, s, k), false),
     };
     // The broad contact shadow separates the top and sides too, including on Clay.
@@ -2333,8 +2365,15 @@ fn glass_face(
             Color::WHITE.alpha(if k.dark { 0.03 } else { 0.30 }),
             true,
         ),
-        (0.0, 24.0, 56.0, -24.0, cast(k).alpha(0.50), false),
-        (0.0, 1.0, 2.0, 0.0, cast(k).alpha(0.22), false),
+        (
+            0.0,
+            12.0,
+            32.0,
+            -12.0,
+            cast(k).alpha(if k.dark { 0.45 } else { 0.24 }),
+            false,
+        ),
+        (0.0, 1.0, 3.0, 0.0, cast(k).alpha(0.16), false),
         (0.0, 0.0, 22.0, -8.0, depth, true),
         // The polished edge: white where the page's light falls on it, the theme's second light
         // where it leaves.
@@ -2351,6 +2390,38 @@ fn glass_face(
         });
     }
     glass
+}
+
+/// A small sample on each material choice. No optical slot, clock or extra hit target.
+pub(crate) fn material_sample(k: &Kit, mode: &str, size: f32) -> El {
+    let sample = el().size(size, size).radius(radius::PILL).a11y_hidden();
+    let pigment = k.c.bg_accent;
+    match mode {
+        "solid" => sample.radius(radius::XS).fill(pigment),
+        "clay" => sample
+            .fill(pigment)
+            .radial_gradient(
+                [0.29, 0.23],
+                [size * 0.85; 2],
+                [
+                    (0.0, Color::WHITE.alpha(0.55)),
+                    (0.8, Color::WHITE.alpha(0.0)),
+                ],
+            )
+            .box_shadows_slice(&clay_layers(k, 1.25)),
+        _ => sample
+            .linear_gradient(
+                std::f32::consts::PI * 0.8,
+                [
+                    (0.0, pigment),
+                    (0.42, pigment.alpha(0.2)),
+                    (0.53, Color::WHITE.alpha(0.85)),
+                    (1.0, pigment),
+                ],
+            )
+            .box_shadow(rim(0.65, pigment.alpha(0.8)))
+            .box_shadow(shadow(0.6, 1.0, 0.5, 0.0, Color::WHITE.alpha(0.9), true)),
+    }
 }
 
 /// The colours of the page's corner light.
@@ -2392,16 +2463,13 @@ pub fn aurora(s: &crate::model::State, k: &Kit, width: f32, height: f32) -> El {
     if !uses_flow(s) {
         return layers;
     }
-    // Fixed, feathered corners keep colour out of the reading area at any aspect ratio.
-    // Keep the clock below even on plain paper: glass edges share its paint cadence.
+    // Two broad fixed pools of light. Keep their colour near the window edges so
+    // that the centre stays quiet at any aspect ratio.
     {
         let [a, b] = flow_light(s);
-        let (w, h) = (width * 0.60, height * 0.82);
-        let strength = if k.c.page.luminance() < 0.27 {
-            0.15
-        } else {
-            0.24
-        } * if background.is_some() { 0.6 } else { 1.0 };
+        let (w, h) = (width * 0.69, height * 0.78);
+        let strength =
+            if k.dark { 0.21 } else { 0.29 } * if background.is_some() { 0.6 } else { 1.0 };
         for (i, colour) in [a, b].into_iter().enumerate() {
             let corner = i as f32;
             layers = layers.child(
@@ -2413,8 +2481,9 @@ pub fn aurora(s: &crate::model::State, k: &Kit, width: f32, height: f32) -> El {
                         [w, h],
                         [
                             (0.0, colour.alpha(strength)),
-                            (0.48, colour.alpha(strength * 0.46)),
-                            (0.80, colour.alpha(strength * 0.08)),
+                            (0.32, colour.alpha(strength * 0.62)),
+                            (0.66, colour.alpha(strength * 0.17)),
+                            (0.87, colour.alpha(strength * 0.035)),
                             (1.0, colour.alpha(0.0)),
                         ],
                     )
@@ -2743,13 +2812,102 @@ mod tests {
             .into_iter()
             .find(|e| e.key.as_deref() == Some("material"))
             .unwrap();
-        assert_eq!(material.fill, Color::WHITE);
+        let k = with_system(&rt.state, false);
+        assert_eq!(material.fill, sheet(&rt.state, &k));
+        assert_eq!(material.fill.a, 1.0);
+        assert!(material.fill.luminance() > k.c.page.luminance());
+        assert!(material.fill.luminance() < face_fill(&k).luminance());
         assert!(
             !rt.instances
                 .iter()
                 .any(|i| i.params[1] == rune::render::KIND_EFFECT)
         );
         assert_eq!(rt.state.composer.text, "保留草稿");
+    }
+
+    #[test]
+    fn reduced_transparency_closes_flow_without_changing_colours_or_leaking_into_other_windows() {
+        let s = State {
+            glass_mode: "flow".into(),
+            ..State::default()
+        };
+        let normal = for_state(&s);
+        for reduce in [true, false, true, false] {
+            s.reduced_transparency.set(reduce);
+            let k = for_state(&s);
+            assert_eq!(k.c.page, normal.c.page);
+            assert_eq!(k.c.bg_accent, normal.c.bg_accent);
+            assert_eq!(face_fill(&k).a == 1.0, reduce);
+            assert_eq!(raised_fill(&k).a == 1.0, reduce);
+            assert_eq!(uses_flow(&s), !reduce);
+        }
+    }
+
+    #[test]
+    fn materials_keep_their_depth_and_controls_in_a_monochrome_palette() {
+        use rune_kit::ButtonVariant;
+        fn controls(s: &State, _: &mut Cx<State>) -> El {
+            let k = for_state(s);
+            col().padding(8.0).gap(10.0).children(
+                [
+                    surface(el(), s, &k, 4).key("composer"),
+                    card(&k).key("card"),
+                    raised_on(&k, el(), raised_fill(&k)).key("message"),
+                    well(&k, el(), false).key("entry"),
+                    Button::new("OK")
+                        .variant(ButtonVariant::Submit)
+                        .build(&k)
+                        .key("submit"),
+                ]
+                .map(|e| e.size(150.0, 38.0)),
+            )
+        }
+        let s = State {
+            colour_theme: "graphite".into(),
+            ..State::default()
+        };
+        let mut rt = Runtime::new(s, controls, (200.0, 270.0), Env::new(false, 1.0));
+        for dark in [false, true] {
+            for mode in ["solid", "clay", "flow", "solid"] {
+                rt.update(|s, _| {
+                    s.glass_mode = mode.into();
+                    s.theme_mode = if dark { "dark" } else { "light" }.into();
+                });
+                rt.frame(0.0);
+                rt.settle_all();
+                rt.frame(0.0);
+                let k = for_state(&rt.state);
+                assert_eq!(
+                    flow_band(&k, action_highlight(&k), radius::PILL).is_some(),
+                    mode == "flow"
+                );
+                if mode != "flow" {
+                    assert_eq!(raised_fill(&k).a, 1.0);
+                }
+                for key in ["composer", "message", "card", "submit", "entry"] {
+                    let pose = rt.presented_pose(key).unwrap();
+                    let layers = pose.shadows();
+                    if mode == "solid" {
+                        assert!(layers.iter().all(|sh| sh.inset && sh.blur == 0.0), "{key}");
+                    } else if mode == "flow" && key == "message" {
+                        assert!(layers.iter().all(|sh| !sh.inset));
+                        assert!(rt.elements().iter().any(|e| {
+                            e.key.as_deref() == Some(key) && e.border_color.is_some()
+                        }));
+                    } else if key == "entry" {
+                        assert!(
+                            layers
+                                .iter()
+                                .any(|sh| sh.inset && sh.y > 0.0 && sh.blur > 0.0)
+                        );
+                    } else if mode == "clay" {
+                        assert!(layers.iter().any(|sh| sh.inset && sh.y < 0.0), "{key}");
+                        assert!(layers.iter().any(|sh| sh.inset && sh.y > 0.0), "{key}");
+                        assert!(layers.iter().any(|sh| !sh.inset && sh.y > 0.0), "{key}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -3192,11 +3350,8 @@ mod tests {
                 continue;
             }
             assert_eq!(glass, 0, "{mode}");
-            let paper = if mode == "clay" {
-                Color::WHITE
-            } else {
-                sheet(&rt.state, &with_system(&rt.state, false))
-            };
+            let paper = sheet(&rt.state, &with_system(&rt.state, false));
+            assert_eq!(paper.a, 1.0);
             let mut checked = 0;
             for e in rt.elements() {
                 if e.key.as_deref().is_some_and(|k| k.starts_with("surface-")) {

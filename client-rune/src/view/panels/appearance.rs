@@ -259,6 +259,9 @@ fn mode_row(s: &State, k: &Kit, width: f32, material: bool) -> El {
     };
     let room = control_width(k, title, width);
     let natural = tabs::text_width(k, options.iter().map(|(_, name, _)| name.as_str()));
+    const SAMPLE: f32 = 14.0;
+    const GAP: f32 = 5.0;
+    let samples = material && natural + (SAMPLE + GAP) * options.len() as f32 <= room;
     let tight = room < tabs::closed_strip_width(options.len());
     let label = if tight && !material { "外观" } else { title };
     let mut bar = choices(k, strip, title);
@@ -279,7 +282,15 @@ fn mode_row(s: &State, k: &Kit, width: f32, material: bool) -> El {
             }
         };
         bar = bar.child(if natural <= room {
-            choice_on(k, strip, &key, &name, selected == mode, false, choose)
+            let choice = choice_on(k, strip, &key, &name, selected == mode, false, choose);
+            if samples {
+                choice.gap(GAP).child(
+                    crate::theme::material_sample(k, mode, SAMPLE)
+                        .key(format!("material-sample-{mode}")),
+                )
+            } else {
+                choice
+            }
         } else {
             tabs::named(
                 s,
@@ -899,6 +910,34 @@ mod tests {
                     let k = crate::theme::with_system(&rt.state, dark);
                     assert_eq!(k.c.bg_accent, theme.tones(dark).control);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn texture_samples_share_the_tab_target_and_give_way_to_labels_in_a_narrow_row() {
+        for width in [205.0, 480.0] {
+            let mut rt = Runtime::new(
+                State::default(),
+                |s, cx| mode_row(s, &crate::theme::for_state(s), cx.window_size().0, true),
+                (width, 48.0),
+                Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            for mode in ["solid", "clay", "flow"] {
+                let key = format!("glass-mode-{mode}");
+                let sample = format!("material-sample-{mode}");
+                let wide = width == 480.0;
+                assert_eq!(rt.find(&sample).is_some(), wide);
+                let [x, _, w, _] = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key.as_str()))
+                    .unwrap()
+                    .rect;
+                assert!(x >= 0.0 && x + w <= width, "{key} at {width}");
+                tap(&mut rt, if wide { &sample } else { &key });
+                assert_eq!(rt.state.glass_mode, mode);
             }
         }
     }

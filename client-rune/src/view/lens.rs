@@ -360,6 +360,8 @@ pub(crate) fn glass(s: &State, k: &rune_kit::Kit, origin: [f32; 2], zoom: f32) -
         .size(width / zoom, height / zoom)
         .radius(if column {
             crate::theme::radius::LG
+        } else if crate::theme::is_solid(k) {
+            crate::theme::radius::MD
         } else {
             crate::theme::radius::PILL
         });
@@ -367,13 +369,9 @@ pub(crate) fn glass(s: &State, k: &rune_kit::Kit, origin: [f32; 2], zoom: f32) -
         let id = if column { NAV_GLASS } else { GLASS };
         crate::liquid::slot(glass, id, crate::liquid::Weight::Pill, 0.0)
     } else {
-        crate::theme::raised_on(
-            k,
-            glass.border(
-                0.7,
-                crate::theme::accent_line(k, k.c.text_accent.alpha(0.28)),
-            ),
-            crate::theme::face_fill(k).alpha(0.15),
+        crate::theme::raised_on(k, glass, crate::theme::face_fill(k).alpha(0.15)).border(
+            0.7,
+            crate::theme::accent_line(k, k.c.text_accent.alpha(0.28)),
         )
     };
     // Rune's scale preset also fades. A fading layer samples the page behind

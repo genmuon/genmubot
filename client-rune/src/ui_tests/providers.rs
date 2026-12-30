@@ -546,13 +546,13 @@ fn hiding_the_preferred_model_sends_a_complete_choice_payload_and_clears_prefere
 }
 
 #[test]
-fn a_settings_dropdown_and_its_dialog_keep_the_opaque_theme_when_switching_looks() {
+fn switching_looks_updates_an_open_menu_and_its_dialog_backdrop() {
     use rune::render::{KIND_BACKDROP_BLUR, KIND_EFFECT};
     let mut s = provider_state();
     s.colour_theme = "#ff0055".into();
     let mut rt = runtime(s, (1180.0, 800.0));
     rt.clicks(&["provider-toggle-codex", "provider-preferred-codex-trigger"]);
-    for look in ["solid", "clay"] {
+    for look in ["flow", "solid", "clay", "flow"] {
         rt.upd(|s| s.glass_mode = look.into());
         settle_rt(&mut rt);
         let dropdown = rt
@@ -560,22 +560,28 @@ fn a_settings_dropdown_and_its_dialog_keep_the_opaque_theme_when_switching_looks
             .into_iter()
             .find(|e| e.key.as_deref() == Some("provider-preferred-codex-content"))
             .unwrap();
-        assert_eq!(dropdown.fill.a, 1.0, "{look}");
+        let glass = crate::theme::uses_glass(&rt.state);
+        if !glass {
+            assert_eq!(dropdown.fill.a, 1.0, "{look}");
+        }
         assert_eq!(dropdown.backdrop_blur, 0.0, "{look}");
         let blurs: Vec<_> = rt
             .elements()
             .into_iter()
             .filter(|e| e.backdrop_blur > 0.0)
             .collect();
-        assert_eq!(blurs.len(), 1, "{look}");
-        assert_eq!(blurs[0].key.as_deref(), Some("modal-shade"));
-        assert_eq!(blurs[0].backdrop_blur, 8.0);
-        assert!(
-            rt.instances
-                .iter()
-                .any(|i| i.params[1] == KIND_BACKDROP_BLUR)
-        );
-        assert!(!rt.instances.iter().any(|i| i.params[1] == KIND_EFFECT));
+        assert_eq!(blurs.len(), usize::from(glass), "{look}");
+        if glass {
+            assert_eq!(blurs[0].key.as_deref(), Some("modal-shade"));
+            assert_eq!(blurs[0].backdrop_blur, 8.0);
+        }
+        for kind in [KIND_BACKDROP_BLUR, KIND_EFFECT] {
+            assert_eq!(
+                rt.instances.iter().any(|i| i.params[1] == kind),
+                glass,
+                "{look}"
+            );
+        }
     }
     rt.tap_key("option0");
     assert!(rt.no("provider-preferred-codex-content"));

@@ -2027,7 +2027,7 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
                 .radius(radius::PILL)
                 .a11y_hidden()
                 .children((fill_w > 0.0).then(|| {
-                    crate::theme::groove_fill(el(), bar_fill)
+                    crate::theme::groove_fill(k, el(), bar_fill)
                         .w(fill_w)
                         .h(5.0)
                         .radius(radius::PILL)
