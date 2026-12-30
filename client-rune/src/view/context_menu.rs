@@ -39,7 +39,11 @@ pub enum Target {
     /// Selected text inside a surface with its own menu.
     Text(String),
     /// A letter in a mailbox's list.
-    Mail { island: String, id: String },
+    Mail {
+        island: String,
+        id: String,
+        scope: Option<crate::mail_operations::Scope>,
+    },
     /// A folder pinned among a mailbox's tabs.
     MailFolder { island: String, name: String },
     /// An open card: what was selected in it, and its page elsewhere with the words that open it.
@@ -415,7 +419,7 @@ fn items(s: &State, target: &Target) -> Vec<(&'static str, bool, Pick)> {
             true,
             Box::new(move |_: &mut State, tx: &mut Tx| tx.copy(source.clone())),
         )],
-        Target::Mail { island, id } => super::mail::menu_items(s, &island, &id),
+        Target::Mail { island, id, .. } => super::mail::menu_items(s, &island, &id),
         Target::MailFolder { island, name } => super::mail::folder_menu_items(s, &island, &name),
         Target::Text(text) => vec![(
             "复制",
@@ -451,13 +455,41 @@ fn items(s: &State, target: &Target) -> Vec<(&'static str, bool, Pick)> {
     }
 }
 
+// A message number can name a different letter after a folder or account change.
+fn stale_mail(s: &State) -> bool {
+    let Some(Target::Mail { island, id, scope }) = &s.context_menu else {
+        return false;
+    };
+    s.mail.scope_for(island) != *scope
+        || !s
+            .mail
+            .boxes
+            .get(island)
+            .and_then(|b| b.page())
+            .is_some_and(|page| page.list.iter().any(|item| &item.id == id))
+}
+
 /// The open context menu, for the window's menu layer.
 pub fn menu(s: &State, _: &Kit) -> Option<Menu> {
     let target = s.context_menu.as_ref()?;
+    if stale_mail(s) {
+        return Some(
+            Menu::new(480.0)
+                .item(
+                    "context-item-0",
+                    tr("邮件列表已变化，请刷新后重新选择。"),
+                    |_| {},
+                )
+                .disabled(true),
+        );
+    }
     let mut menu = Menu::new(200.0);
     for (index, (label, enabled, pick)) in items(s, target).into_iter().enumerate() {
         menu = menu
             .item_tx(format!("context-item-{index}"), tr(label), move |s, tx| {
+                if stale_mail(s) {
+                    return close(s);
+                }
                 close(s);
                 pick(s, tx);
             })
