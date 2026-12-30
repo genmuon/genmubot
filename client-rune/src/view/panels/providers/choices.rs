@@ -91,7 +91,7 @@ fn matches_model_id(p: &Value, a: &str, b: &str) -> bool {
     )
 }
 
-/// Reuse the same ID rules for the count, preferred model, switches and bulk actions.
+/// The provider list, preferred model and switches share the same IDs.
 fn model_key(p: &Value) -> fn(&str) -> &str {
     if crate::composition::models::is_gemini_source(p) {
         crate::composition::models::normalize_gemini_model
@@ -155,19 +155,16 @@ fn set_hidden(provider: &Value, body: &mut Value, hidden: Vec<String>) {
 fn visibility_action(
     provider: Rc<Value>,
     custom: bool,
-    ids: Vec<String>,
+    id: String,
     hide: bool,
 ) -> impl Fn(&mut State) {
     move |s| {
-        let key = model_key(&provider);
         let mut body = payload(&provider, custom);
         let mut hidden = list(&body, "hidden");
         if hide {
-            let mut seen = HashSet::new();
-            hidden.extend(ids.iter().filter(|id| seen.insert(key(id))).cloned());
+            hidden.push(id.clone());
         } else {
-            let show: HashSet<_> = ids.iter().map(|id| key(id)).collect();
-            hidden.retain(|id| !show.contains(key(id)));
+            hidden.retain(|other| !matches_model_id(&provider, other, &id));
         }
         set_hidden(&provider, &mut body, hidden);
         request(s, provider["id"].as_str().unwrap_or(""), "choices", body);
@@ -364,6 +361,7 @@ pub(super) fn model_section(
     let total = listed_models(p).count();
     let filter = format!("provider-filter-{id}");
     let needle = current(s, &filter, "").trim().to_lowercase();
+    let mut actions = refresh;
     let mut content = Vec::new();
     let paired = s.edits.get(ACROSS).map_or(wide, |edit| edit.text == "2");
     if let Some(control) = preferred(s, k, p, custom_vendor, None) {
@@ -403,16 +401,8 @@ pub(super) fn model_section(
             .map(|(id, name)| (id.to_owned(), name.into_owned(), hidden(id)))
             .collect::<Vec<_>>();
         let scroll = format!("provider-model-scroll-{id}");
-        let search = total > PAIRED || !needle.is_empty();
-        let mut heading = row()
-            .w_full()
-            .min_h(24.0)
-            .px(6.0)
-            .gap(8.0)
-            .flex_wrap()
-            .justify_end()
-            .center_y();
-        if search {
+        if total > PAIRED || !needle.is_empty() {
+            let width = (if wide { 200.0 } else { 156.0 }) / crate::theme::zoom(s).max(1.0);
             let escape = filter.clone();
             let clear = filter.clone();
             let on_clear = scroll.clone();
@@ -425,7 +415,7 @@ pub(super) fn model_section(
                 "搜索模型",
                 Vec::new(),
                 |input| {
-                    let input = input
+                    input
                         // A new query starts at its first match, even when the previous
                         // result still exists far down the unfiltered virtual list.
                         .on_change(move |_: &mut State, tx| tx.scroll_to_y(&reset, 0.0))
@@ -444,81 +434,24 @@ pub(super) fn model_section(
                             *s.edit_mut(&clear) = TextEdit::new("");
                             tx.focus_in(format!("field-{clear}"), "input", false);
                             tx.scroll_to_y(&on_clear, 0.0);
-                        });
-                    if needle.is_empty() {
-                        input
-                    } else {
-                        input.trailing(
-                            text(t("匹配 {0} 项", &[&shown.len().to_string()]))
-                                .key(format!("provider-matches-{id}"))
-                                .font(crate::theme::tnum(crate::theme::font(k, 12.0, 500.0)))
-                                .color(k.c.text_muted),
-                        )
-                    }
+                        })
                 },
             );
-            heading = heading.child(if paired {
-                // Keep the query visible beside the count. Longer actions wrap below.
-                well.min_w(288.0).flex_basis(288.0).grow(1.0)
-            } else {
-                well.w_full()
-            });
-        }
-        let mut buttons = Vec::new();
-        for hide in [false, true] {
-            let ids = shown
-                .iter()
-                .filter(|(_, _, off)| *off != hide)
-                .map(|(id, _, _)| id.clone())
-                .collect::<Vec<_>>();
-            if ids.is_empty() {
-                continue;
-            }
-            let title = match (shared_vendor(s, p), needle.is_empty(), hide) {
-                (true, _, false) => "开放 {0} 项",
-                (true, _, true) => "收回 {0} 项",
-                (false, true, false) => "全部显示",
-                (false, true, true) => "全部隐藏",
-                (false, false, false) => "显示 {0} 项",
-                (false, false, true) => "隐藏 {0} 项",
-            };
-            let title = t(title, &[&ids.len().to_string()]);
-            let key = format!(
-                "provider-{id}-{}",
-                if hide { "hide-all" } else { "show-all" }
-            );
-            let button = crate::theme::Button::new(title)
-                .variant(ButtonVariant::Ghost)
-                .disabled(locked(s))
-                .on_press(visibility_action(record.clone(), custom_vendor, ids, hide));
-            let button = if paired && search {
-                button.control_size(ControlSize::Small)
-            } else {
-                button.compact()
-            };
-            buttons.push(button.build(k).key(key));
-        }
-        if !buttons.is_empty() {
-            heading = heading.child(
+            actions = Some(
                 row()
                     .gap(8.0)
                     .center_y()
                     .justify_end()
-                    .flex_wrap()
+                    .grow(4.0)
+                    .flex_basis(width)
                     .min_w(0.0)
-                    .shrink()
-                    .children(buttons),
+                    .child(well.w(width).min_w(0.0).shrink())
+                    .children(actions),
             );
         }
         // Its width says whether two columns fit; a scroll that only moves it runs no view.
-        let mut section = col()
-            .w_full()
-            .min_w(0.0)
-            .px(10.0)
-            .py(10.0)
-            .gap(8.0)
-            .child(heading)
-            .on_layout_tx(|s: &mut State, [_, _, width, _], tx| {
+        let mut section = col().w_full().min_w(0.0).px(10.0).py(6.0).on_layout_tx(
+            |s: &mut State, [_, _, width, _], tx| {
                 let fits = if width - 20.0 >= 2.0 * MODEL_COLUMN + 16.0 {
                     "2"
                 } else {
@@ -529,7 +462,8 @@ pub(super) fn model_section(
                 } else {
                     s.edits.insert(ACROSS.into(), TextEdit::new(fits));
                 }
-            });
+            },
+        );
         if !shown.is_empty() {
             let kit = k.clone();
             let across = if paired && total > PAIRED { 2 } else { 1 };
@@ -569,8 +503,13 @@ pub(super) fn model_section(
                                         )
                                     }))
                                 };
+                            // The section already separates the first result from the row above.
+                            if i == 0 {
+                                return line;
+                            }
                             line.child(
                                 crate::theme::hairline(&kit)
+                                    .key("model-divider")
                                     .pin(Some(0.0), Some(0.0), Some(0.0), None)
                                     .a11y_hidden(),
                             )
@@ -700,24 +639,6 @@ pub(super) fn model_section(
     if content.is_empty() {
         return None;
     }
-    let count = summary(s, p).map(|label| {
-        text(label)
-            .key(format!("provider-count-{id}"))
-            .font(crate::theme::tnum(crate::theme::font(k, 12.0, 500.0)))
-            .color(k.c.text_muted)
-    });
-    let actions = match refresh {
-        Some(refresh) => Some(
-            row()
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
-                .justify_end()
-                .children(count)
-                .child(refresh),
-        ),
-        None => count,
-    };
     Some(section(k, "模型", actions, content))
 }
 
@@ -762,7 +683,7 @@ fn model_row(
     crate::view::list_row::states(k, line, false).on_press(visibility_action(
         p.clone(),
         vendor,
-        vec![mid.clone()],
+        mid.clone(),
         on,
     ))
 }

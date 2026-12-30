@@ -2105,10 +2105,10 @@ fn providers_list_beside_the_chosen_ones_settings_and_a_phone_goes_back_to_the_l
     // Desktop opens on the full-width grouped provider list; clicking a provider drills into it.
     assert!(rt.has("provider-toggle-codex") && rt.no("provider-visible-codex-gpt-test"));
     rt.tap_key("provider-toggle-codex");
-    assert!(rt.has("provider-visible-codex-gpt-test") && rt.has("provider-codex-hide-all"));
-    assert!(rt.no("provider-codex-show-all"));
-    set_ed(&mut rt, "provider-filter-codex", "no match");
+    rt.shown(&["provider-visible-codex-gpt-test"]);
     rt.hidden(&["provider-codex-hide-all", "provider-codex-show-all"]);
+    set_ed(&mut rt, "provider-filter-codex", "no match");
+    assert!(rt.no("provider-visible-codex-gpt-test") && rt.has_text("没有找到匹配的模型"));
     rt.upd(|s| {
         s.edits.remove("provider-filter-codex");
     });
