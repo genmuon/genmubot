@@ -195,7 +195,7 @@ pub(super) fn body(b: &Value, h: &Hint, k: &Kit) -> El {
             &icons::MAXIMIZE2,
             28.0,
             k,
-            Look::inline(),
+            Look::default(),
             move |s, _| full(s, &id),
         ));
     } else {
@@ -205,7 +205,7 @@ pub(super) fn body(b: &Value, h: &Hint, k: &Kit) -> El {
             &icons::X,
             28.0,
             k,
-            Look::inline(),
+            Look::default(),
             close,
         ));
     }

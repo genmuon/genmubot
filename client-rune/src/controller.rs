@@ -499,6 +499,17 @@ impl AsyncJob {
                     crate::view::panels::connections::repositories_read(s, read, reply)
                 })
             })),
+            Action::ReadDesktopReply(read) => {
+                let failed = read.clone();
+                Ok(Self::new(read.scope.session, move |api| {
+                    let result = api
+                        .and_then(|c| c.get(&read.path()))
+                        .map(|page| read.text(page))
+                        .map_err(|_| ());
+                    UiApply::state(move |s| read.apply(s, result))
+                })
+                .with_fail(move |s, _| failed.apply(s, Err(()))))
+            }
             Action::ReadBotIntro(read) => {
                 let failed = read.clone();
                 Ok(Self::new(read.session, move |api| {

@@ -5,19 +5,26 @@ use crate::model::{Action, AttachmentScope, SendOrigin};
 use crate::view::{
     composer_attachments, context_menu,
     icon_key::{self, Look, icon_key_tx},
-    icons, list_row, timeline, working,
+    icons, list_row, parts, timeline, working,
 };
 use std::path::PathBuf;
 
 mod hint;
+mod reply;
 pub(super) use hint::{announce, hover};
+pub(crate) use reply::ReplyRead;
 
 pub(crate) const REQUEST_PREFIX: &str = "desktop-bot:";
 
 // Compact avatar diameter inside the 32pt popup header and 36pt switch rows.
 const HEADER_AVATAR: f32 = 24.0;
+const CHAT_WIDTH: f32 = 356.0;
+const MENU_WIDTH: f32 = 246.0;
 const TAIL: f32 = 13.0;
-const MIN_HEIGHT: f32 = 128.0;
+// Header, row gap and the two 10pt insets around the content.
+const CHROME: f32 = 32.0 + 6.0 + 20.0;
+const INPUT_GAP: f32 = 6.0;
+const MIN_HEIGHT: f32 = CHROME + INPUT_GAP + 36.0 + 4.0;
 const MAX_HEIGHT: f32 = 384.0;
 
 pub(super) struct RollbackDraft {
@@ -42,7 +49,11 @@ pub(super) struct Open {
     voice_on_mount: bool,
     request_key: Option<String>,
     reply_task: Option<String>,
-    sent_cursor: u64,
+    reply_cursor: u64,
+    answer: Option<String>,
+    retry_reply: Option<ReplyRead>,
+    content_height: f32,
+    composer_height: f32,
 }
 
 enum Page {
@@ -339,15 +350,15 @@ fn open(s: &mut State, id: &str, page: Page, tx: &mut Tx) {
             let Some(b) = bot(s, id) else { return };
             h.size(s, b)
         }
-        Page::Ask(_) => (356.0, MIN_HEIGHT),
+        Page::Ask(_) => (CHAT_WIDTH, MIN_HEIGHT),
         Page::Review { .. } => (382.0, 236.0),
         Page::Menu => {
             let extra = u8::from(can_switch(s)) + u8::from(needs_review(s, id));
-            (238.0, 256.0 + 32.0 * f32::from(extra))
+            (MENU_WIDTH, CHROME + 32.0 * f32::from(6 + extra) + 1.0)
         }
         Page::Switch => (
-            246.0,
-            58.0 + 36.0 * (s.bots.iter().filter(|b| eligible(b)).count().clamp(1, 6) as f32),
+            MENU_WIDTH,
+            CHROME + 36.0 * (s.bots.iter().filter(|b| eligible(b)).count().clamp(1, 6) as f32),
         ),
     };
     let (at, bubble) = anchor(p, size);
@@ -419,7 +430,11 @@ fn open(s: &mut State, id: &str, page: Page, tx: &mut Tx) {
         voice_on_mount: false,
         request_key,
         reply_task: None,
-        sent_cursor: 0,
+        content_height: 0.0,
+        composer_height: 0.0,
+        reply_cursor: 0,
+        answer: None,
+        retry_reply: None,
     });
 }
 
@@ -515,7 +530,7 @@ pub(crate) fn accepted(s: &mut State, key: &str, task: Option<String>) -> bool {
         && p.request_key.as_deref() == Some(key)
     {
         p.reply_task = task;
-        p.sent_cursor = rb.sent_cursor;
+        p.reply_cursor = rb.sent_cursor;
         p.request_key = None;
     }
     true
@@ -553,6 +568,7 @@ pub(super) fn poll(s: &mut State, tx: &mut Tx) -> bool {
         p.window.0.set_color_scheme(scheme);
         changed = true;
     }
+    changed |= reply::poll(s);
     // Keep the quick-chat input synced if the same conversation was edited in the workbench.
     let active_scope = s.attachment_scope();
     let active_text = (s.composer.preedit().is_none()).then(|| s.composer.text.clone());
@@ -639,6 +655,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         return el();
     };
     let Some(b) = bot(s, &p.id) else { return el() };
+    // This popup can redraw while the main window is closed.
+    s.characters.begin_view();
+    crate::art::sharpness(s, cx.env().scale);
     let k = &theme::with_system_unscaled(s, cx.system_dark());
     let wk = cx.window_key();
     let (width, height) = cx.window_size();
@@ -664,16 +683,24 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let name = b.str_nonempty("name").unwrap_or("Bot");
     let body = match &p.page {
         Page::Ask(scope) => editor(s, p, b, scope, name, k),
-        Page::Review { .. } => scroll().child(fit_content(
-            col().w_full().children(
-                decision(s, b["id"].as_str().unwrap_or_default())
-                    .map(|a| timeline::waiting_card(s, a, None, k)),
-            ),
-            58.0,
-        )),
-        Page::Menu => actions(s, b["id"].as_str().unwrap_or_default(), k),
+        Page::Review { .. } => parts::dialog_scroll(
+            k,
+            scroll().child(fit_content(
+                col().w_full().children(
+                    decision(s, b["id"].as_str().unwrap_or_default())
+                        .map(|a| timeline::waiting_card(s, a, None, k)),
+                ),
+                false,
+            )),
+        ),
+        Page::Menu => parts::dialog_scroll(k, actions(s, b["id"].as_str().unwrap_or_default(), k)),
         Page::Hint(h) => return wrap(hint::body(b, h, k)),
-        Page::Switch => picker(s, b, k),
+        Page::Switch => parts::dialog_scroll(k, picker(s, b, k)),
+    };
+    let body = match p.page {
+        Page::Menu => body.role("menu").label(name).focus_group(),
+        Page::Switch => body.role("menu").label(tr("切换 Bot")).focus_group(),
+        _ => body,
     };
     let panel =
         content(s, b, matches!(p.page, Page::Switch), body, k).on_mount(|_: &mut State, tx| {
@@ -699,7 +726,7 @@ fn content(s: &State, b: &Value, switching: bool, body: El, k: &Kit) -> El {
                 &icons::ARROW_LEFT,
                 28.0,
                 k,
-                Look::inline(),
+                Look::default(),
                 back,
             ),
             tr("切换 Bot"),
@@ -731,7 +758,7 @@ fn content(s: &State, b: &Value, switching: bool, body: El, k: &Kit) -> El {
                 &icons::MAXIMIZE2,
                 28.0,
                 k,
-                Look::inline(),
+                Look::default(),
                 move |s, _| full(s, &id),
             )
         }))
@@ -741,7 +768,7 @@ fn content(s: &State, b: &Value, switching: bool, body: El, k: &Kit) -> El {
             &icons::X,
             28.0,
             k,
-            Look::inline(),
+            Look::default(),
             close,
         ));
     col()
@@ -857,13 +884,13 @@ fn actions(s: &State, id: &str, k: &Kit) -> El {
                 &panels::icons::ARROWS_LEFT_RIGHT,
                 |s, id, tx| open(s, id, Page::Switch, tx),
             )
+            .child(crate::view::disclosure_chevron(k, false))
         }))
         .child(toggle)
         .children([
             action("desktop-settings", "设置", &icons::GEAR, |s, _, tx| {
                 close(s, tx);
-                crate::desktop::return_to_window();
-                panels::open(s, "settings", Some("/settings"));
+                popout::request_settings(s);
             }),
             action(
                 "desktop-hide",
@@ -884,6 +911,8 @@ fn picker(s: &State, b: &Value, k: &Kit) -> El {
         let yes = b["id"] == item["id"];
         list_row::pressable(k, yes)
             .key(format!("desktop-switch-{id}"))
+            .role("menuitemradio")
+            .checked(yes)
             .label(name)
             .min_h(36.0)
             .child(crate::art::avatar(s, item, HEADER_AVATAR, k.dark))
@@ -1029,6 +1058,8 @@ fn send(s: &mut State, tx: &mut Tx) {
         p.error = None;
         p.request_key = Some(req_key.clone());
         p.reply_task = None;
+        p.answer = None;
+        p.retry_reply = None;
     }
     s.island_dock.companions.rollbacks.insert(
         req_key.clone(),
@@ -1076,16 +1107,16 @@ fn active_task<'a>(s: &'a State, p: &Open) -> Option<&'a str> {
 
 fn progress(s: &State, p: &Open, b: &Value, k: &Kit) -> Option<El> {
     let id = b["id"].as_str().unwrap_or_default();
-    let working_now = p.request_key.is_some()
-        || active_task(s, p).is_some()
-        || face::status(s, b) == face::Status::Working;
+    let task = active_task(s, p);
+    let working_now =
+        p.request_key.is_some() || task.is_some() || face::status(s, b) == face::Status::Working;
     if !working_now {
         return None;
     }
     let tool = s
         .thinking
         .iter()
-        .find(|(_, owner, _)| owner == id)
+        .find(|(tid, owner, _)| owner == id && task == Some(tid.as_str()))
         .and_then(|(_, _, step)| step.split(':').next())
         .filter(|kind| !kind.is_empty());
     let badge = match tool {
@@ -1111,22 +1142,8 @@ fn progress(s: &State, p: &Open, b: &Value, k: &Kit) -> Option<El> {
     )
 }
 
-fn answer(s: &State, p: &Open, b: &Value, k: &Kit) -> Option<El> {
-    let raw = if let Some(task) = p.reply_task.as_deref()
-        && s.selected.as_deref() == Some(p.id.as_str())
-        && let Some(reply) = s.messages.iter().rev().find(|m| {
-            m["role"] == "assistant" && m["task_id"] == task && m.str_nonempty("text").is_some()
-        }) {
-        reply["text"].as_str()
-    } else if p.reply_task.is_some()
-        && let Page::Ask(scope) = &p.page
-        && b["unread_tab"].as_str() == Some(scope.thread.as_deref().unwrap_or(""))
-        && b["unread_cursor"].as_u64().unwrap_or(0) > p.sent_cursor
-    {
-        b.str_nonempty("unread_preview")
-    } else {
-        None
-    }?;
+fn answer(p: &Open, k: &Kit) -> Option<El> {
+    let raw = p.answer.as_deref()?;
     let content = genmubot_widget::reply::readable(raw);
     if content.trim().is_empty() {
         return None;
@@ -1142,7 +1159,7 @@ fn answer(s: &State, p: &Open, b: &Value, k: &Kit) -> Option<El> {
                     .font(font(k, 14.0, 400.0).lh(line(k, 20.0)))
                     .color(k.c.text_base)
                     .wrap_anywhere()
-                    .max_lines(5)
+                    .key("desktop-answer-text")
                     .selectable(true),
             )
             .child(theme::hairline(k)),
@@ -1151,14 +1168,22 @@ fn answer(s: &State, p: &Open, b: &Value, k: &Kit) -> Option<El> {
 
 // Lay out the actual content at its natural height inside a bounded scroll
 // area. Font scale, multiline drafts and translated approvals all fit.
-fn fit_content(body: El, chrome: f32) -> El {
+fn fit_content(body: El, composer: bool) -> El {
     body.on_layout_tx(move |s: &mut State, [.., height], tx| {
-        let Some(p) = current(s, tx) else { return };
+        if current(s, tx).is_none() {
+            return;
+        }
+        let p = s.island_dock.companions.panel.as_mut().unwrap();
+        if composer {
+            p.composer_height = height + INPUT_GAP;
+        } else {
+            p.content_height = height;
+        }
         let Some(frame) = p.window.0.placement() else {
             return;
         };
         let (w, h) = frame.logical_content_size();
-        let height = (height + chrome + TAIL)
+        let height = (p.content_height + p.composer_height + CHROME + TAIL)
             .ceil()
             .clamp(MIN_HEIGHT + TAIL, p.bubble.max_height);
         if (height - h).abs() > 1.0 {
@@ -1237,60 +1262,67 @@ fn editor(s: &State, p: &Open, b: &Value, scope: &AttachmentScope, name: &str, k
     let label = t("给 {0} 发消息", &[name]);
     let busy = p.request_key.is_some()
         || (s.attachment_scope().as_ref() == Some(scope) && s.long_send_active());
+    // Same compact placeholder as the workbench. Leave the accessible label
+    // intact. Deduct the panel and field insets, the three keys and their gaps.
+    let input_font = font(k, 14.0, 400.0).lh(line(k, 20.0));
+    let room = CHAT_WIDTH - 20. - 12. - 3. * 28. - 8.;
+    let placeholder = if label.len() > 512
+        || label.contains(['\r', '\n'])
+        || rune::text::measure(&label, &[], input_font, None).0 > room - 2.
+    {
+        tr("发送消息")
+    } else {
+        label.clone()
+    };
     let paste_scope = scope.clone();
-    let input = conversation::chat_text_input(
-        k,
-        &p.edit,
-        font(k, 14.0, 400.0).lh(line(k, 20.0)),
-        "desktop-input",
-        label.clone(),
-    )
-    .placeholder(label, k.c.text_muted)
-    .disabled(busy)
-    .on_mount(|s: &mut State, tx| {
-        tx.focus("desktop-input", false);
-        if let Some(p) = &mut s.island_dock.companions.panel
-            && p.voice_on_mount
-        {
-            p.voice_on_mount = false;
-            voice(s, tx);
-        }
-    })
-    .on_edit(|s: &mut State| &mut s.island_dock.companions.panel.as_mut().unwrap().edit)
-    .on_input_change(|s: &mut State, _| {
-        record_edit(s);
-        protect(s, None);
-    })
-    .on_input_paste(move |s: &mut State, content, _| {
-        protect(s, Some(content.text()))
-            || composer_attachments::paste_for(s, &paste_scope, content)
-    })
-    .on_input_key(|s: &mut State, e, tx| {
-        let preedit = s
-            .island_dock
-            .companions
-            .panel
-            .as_ref()
-            .is_some_and(|p| p.edit.preedit().is_some());
-        if preedit || e.key != rune::Key::Enter {
-            return false;
-        }
-        if conversation::submits_on_enter(s, e) {
-            send(s, tx);
-        } else {
-            if let Some(p) = &mut s.island_dock.companions.panel {
-                p.edit.insert("\n");
+    let input = conversation::chat_text_input(k, &p.edit, input_font, "desktop-input", label)
+        .placeholder(placeholder, k.c.text_muted)
+        .disabled(busy)
+        .on_mount(|s: &mut State, tx| {
+            tx.focus("desktop-input", false);
+            if let Some(p) = &mut s.island_dock.companions.panel
+                && p.voice_on_mount
+            {
+                p.voice_on_mount = false;
+                voice(s, tx);
             }
+        })
+        .on_edit(|s: &mut State| &mut s.island_dock.companions.panel.as_mut().unwrap().edit)
+        .on_input_change(|s: &mut State, _| {
             record_edit(s);
-        }
-        true
-    });
+            protect(s, None);
+        })
+        .on_input_paste(move |s: &mut State, content, _| {
+            protect(s, Some(content.text()))
+                || composer_attachments::paste_for(s, &paste_scope, content)
+        })
+        .on_input_key(|s: &mut State, e, tx| {
+            let preedit = s
+                .island_dock
+                .companions
+                .panel
+                .as_ref()
+                .is_some_and(|p| p.edit.preedit().is_some());
+            if preedit || e.key != rune::Key::Enter {
+                return false;
+            }
+            if conversation::submits_on_enter(s, e) {
+                send(s, tx);
+            } else {
+                if let Some(p) = &mut s.island_dock.companions.panel {
+                    p.edit.insert("\n");
+                }
+                record_edit(s);
+            }
+            true
+        });
     let conv = crate::composition::Conversation::new(&scope.bot, scope.thread.as_deref());
     let refs = s.references_for(&scope.bot, scope.thread.as_deref());
     let mut top = col()
         .w_full()
         .gap(4.0)
-        .children(answer(s, p, b, k))
+        .children(answer(p, k))
+        .children(reply::failure(s, p, k))
         .children(progress(s, p, b, k))
         .children(
             refs.reply
@@ -1315,19 +1347,12 @@ fn editor(s: &State, p: &Open, b: &Value, scope: &AttachmentScope, name: &str, k
                 .wrap_anywhere(),
         );
     }
-    let field = theme::well_state(
-        k,
-        rune::auto_grow(input, 1, 5),
-        theme::Field::new(p.edit.focused).disabled(busy),
-    )
-    .px(8.0)
-    .py(6.0);
     let stop_task = active_task(s, p).map(str::to_owned);
     let ok = can_send(s, scope, p);
     let mut controls = row()
-        .w_full()
         .center_y()
-        .gap(4.0)
+        .gap(2.0)
+        .self_end()
         .child(icon_key_tx(
             "desktop-select",
             tr("圈选提问"),
@@ -1341,7 +1366,6 @@ fn editor(s: &State, p: &Open, b: &Value, scope: &AttachmentScope, name: &str, k
                 }
             },
         ))
-        .child(el().grow(1.0))
         .child(icon_key_tx(
             "desktop-mic",
             tr("语音输入"),
@@ -1352,37 +1376,49 @@ fn editor(s: &State, p: &Open, b: &Value, scope: &AttachmentScope, name: &str, k
             voice,
         ));
     if let Some(task) = stop_task.filter(|_| !ok) {
-        controls = controls.child(icon_key_tx(
-            "desktop-stop",
-            tr("停止"),
-            &icons::SQUARE_BOLD,
-            28.0,
-            k,
-            Look::inline(),
-            move |s, tx| {
-                if s.ready && current(s, tx).and_then(|p| active_task(s, p)) == Some(task.as_str())
-                {
-                    s.dispatch(Action::Stop(task.clone()));
-                }
-            },
-        ));
+        controls = controls.child(
+            conversation::send_key(k, "desktop-stop", "停止", 28., true, s.ready, false).on_press(
+                move |s: &mut State, tx: &mut Tx| {
+                    if s.ready
+                        && current(s, tx).and_then(|p| active_task(s, p)) == Some(task.as_str())
+                    {
+                        s.dispatch(Action::Stop(task.clone()));
+                    }
+                },
+            ),
+        );
     } else {
-        controls = controls.child(icon_key_tx(
-            "desktop-send",
-            tr("发送"),
-            &icons::ARROW_UP_SEND,
-            28.0,
-            k,
-            Look::accent().disabled(!ok),
-            send,
-        ));
+        controls = controls.child(
+            conversation::send_key(k, "desktop-send", "发送", 28., false, ok, false).on_press(send),
+        );
     }
+    let field = theme::well_state(
+        k,
+        row()
+            .key("desktop-composer")
+            .w_full()
+            .center_y()
+            .gap(4.0)
+            .child(rune::auto_grow(input, 1, 5).w(0.0).min_w(0.0).grow(1.0))
+            .child(controls),
+        theme::Field::new(p.edit.focused).disabled(busy),
+    )
+    .pl(8.0)
+    .pr(4.0)
+    .py(4.0);
     let form = col()
+        .w_full()
         .min_h(0.0)
         .grow(1.0)
-        .gap(6.0)
-        .child(scroll().child(fit_content(top.child(field).padding(3.0), 96.0)))
-        .child(controls);
+        .gap(INPUT_GAP)
+        .child(parts::dialog_scroll(
+            k,
+            scroll()
+                .key("desktop-replies")
+                .min_h(4.0)
+                .child(fit_content(top, false)),
+        ))
+        .child(fit_content(field, true));
     face::drops(form, &scope.bot)
 }
 

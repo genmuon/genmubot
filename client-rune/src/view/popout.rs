@@ -134,6 +134,7 @@ pub(crate) struct Cards {
     frames: std::collections::BTreeMap<&'static str, rune::WindowPlacement>,
     /// The workbench had the keyboard after every card did, so it lies in front of them.
     pub(super) main_in_front: bool,
+    settings_on_main: Option<std::time::Instant>,
     pub(crate) width: std::cell::Cell<Option<f32>>,
 }
 
@@ -330,9 +331,52 @@ pub(super) fn show(s: &mut State, page: &str) {
         // The next PR or letter can come from a different widget, even if
         // the reader kind (and therefore s.panel) did not change.
         s.popouts.observed = None;
+        // A native child can still be hidden after its parent returns from the tray.
+        if cfg!(target_os = "macos") && host.name == "settings" {
+            host.window.show();
+        }
         host.window.focus();
     }
     s.panel = Some(page.to_owned());
+}
+
+/// Restoring the main window is asynchronous. Its next poll can place the
+/// card once native coordinates are available, even with an idle workbench.
+pub(crate) fn request_settings(s: &mut State) {
+    // Raising an open workbench preserves activation for the card. Sending a
+    // second asynchronous Open here could cover it after the first frame.
+    if let Some(main) = crate::desktop::main_window() {
+        main.raise();
+    } else {
+        crate::desktop::return_to_window();
+    }
+    s.popouts.settings_on_main = Some(std::time::Instant::now());
+}
+
+/// Keep the user's card size, but open over the restored workbench even
+/// when Settings last lived on another display or is already open.
+fn desktop_settings(s: &mut State) {
+    if let Some(main) = crate::desktop::main_placement() {
+        let previous = s.popouts.panel.as_ref().filter(|h| h.name == "settings");
+        let frame = previous
+            .and_then(|h| h.window.placement())
+            .or_else(|| s.popouts.frames.get("settings").copied());
+        if let Some(frame) = frame.filter(|f| !f.minimized && !f.maximized && !f.full_screen) {
+            let size = frame.logical_content_size();
+            let mut centred = centered_on(main, size);
+            if let Some((origin, bounds)) = main.work_area {
+                centred.position = fit(centred.position, centred.content_size, origin, bounds);
+                centred.content_position = centred.position;
+            }
+            s.popouts.frames.insert("settings", centred);
+            if let Some(host) = previous {
+                host.window.set_position(centred.position);
+            }
+        }
+    }
+    panels::open(s, "settings", Some("/settings"));
+    observe(s, None);
+    s.popouts.main_in_front = false;
 }
 
 fn placed(s: &mut State, frame: rune::WindowPlacement, tx: &mut Tx) -> bool {
@@ -651,12 +695,28 @@ pub(crate) fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
     if tx.window_key().is_some_and(|key| menu_turn(s, key)) {
         return false;
     }
+    // Native restore can outlive the menu that requested it. Keep the idle
+    // workbench awake briefly, and never replay a failed restore much later.
+    let settings = match s.popouts.settings_on_main.take() {
+        Some(start) if start.elapsed() < std::time::Duration::from_secs(3) => {
+            if s.fixture || crate::desktop::window_open() {
+                desktop_settings(s);
+                true
+            } else {
+                s.popouts.settings_on_main = Some(start);
+                tx.wake_after(std::time::Duration::from_millis(32));
+                false
+            }
+        }
+        _ => false,
+    };
     observe(s, tx.window_key());
     let mut changed = if !crate::desktop::shown() || s.island_dock.has_pending_window_work() {
         super::island_dock::poll_windows(s, tx)
     } else {
         false
     };
+    changed |= settings;
     let stage = stage_name(s);
     if needs_window(s, &s.popouts.stage, stage) {
         s.popouts.stage = stage.map(|page| open(s, true, page, tx));
@@ -675,9 +735,15 @@ pub(crate) fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
                     .is_none_or(|owner| owner.key() != source)
         })
     });
-    if new_opener || needs_window(s, &s.popouts.panel, page) {
+    if new_opener
+        || (settings && s.popouts.panel.as_ref().is_some_and(|h| h.owner.is_some()))
+        || needs_window(s, &s.popouts.panel, page)
+    {
         s.popouts.panel = page.map(|page| open(s, false, page, tx));
         changed = true;
+    }
+    if settings && let Some(host) = &s.popouts.panel {
+        tx.focus_window(host.window.key().to_owned());
     }
     if let Some(host) = &mut s.popouts.panel
         && fullscreen
@@ -694,6 +760,36 @@ pub(crate) fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
 
 fn needs_window(s: &State, slot: &Option<Host>, page: Option<&str>) -> bool {
     slot.as_ref().map(|h| h.name.as_ref()) != page.map(|p| host_name(s, p))
+}
+
+fn centered_on(anchor: rune::WindowPlacement, size: (f32, f32)) -> rune::WindowPlacement {
+    let scale = anchor.scale;
+    let content_size = (
+        (f64::from(size.0) * scale).round() as u32,
+        (f64::from(size.1) * scale).round() as u32,
+    );
+    let center = |start: i32, outer: u32, inner: u32| {
+        start.saturating_add(((i64::from(outer) - i64::from(inner)) / 2) as i32)
+    };
+    let position = (
+        center(
+            anchor.content_position.0,
+            anchor.content_size.0,
+            content_size.0,
+        ),
+        center(
+            anchor.content_position.1,
+            anchor.content_size.1,
+            content_size.1,
+        ),
+    );
+    rune::WindowPlacement {
+        position,
+        content_position: position,
+        content_size,
+        scale,
+        ..Default::default()
+    }
 }
 
 fn open(s: &State, stage_slot: bool, page: &str, tx: &mut Tx) -> Host {
@@ -765,8 +861,15 @@ fn open(s: &State, stage_slot: bool, page: &str, tx: &mut Tx) -> Host {
         });
     let size = (w.min(xmax), h.min(ymax));
     let mut options = frameless().min_size(((mw * zoom).min(size.0), (mh * zoom).min(size.1)));
-    if let Some(owner) = owner {
-        options = options.transient_for(owner.clone());
+    // Restoring an AppKit window can finish after the new card has focus.
+    // Keep Settings above its own workbench without pinning it above other apps.
+    let parent = owner.or_else(|| {
+        primary
+            .as_ref()
+            .filter(|_| cfg!(target_os = "macos") && name == "settings")
+    });
+    if let Some(parent) = parent {
+        options = options.transient_for(parent.clone());
     }
     let mut spec = shared_window(key, title, size, view)
         .options(options)
@@ -787,16 +890,9 @@ fn open(s: &State, stage_slot: bool, page: &str, tx: &mut Tx) -> Host {
         });
     let mut frame = None;
     if let Some(anchor) = anchor {
-        let scale = anchor.scale;
-        let (aw, ah) = anchor.logical_content_size();
-        let pos = (
-            anchor.position.0 + ((aw - size.0) as f64 * scale * 0.5).round() as i32,
-            anchor.position.1 + ((ah - size.1) as f64 * scale * 0.5).round() as i32,
-        );
-        let content_size = (
-            (size.0 as f64 * scale).round() as u32,
-            (size.1 as f64 * scale).round() as u32,
-        );
+        let mut placement = centered_on(anchor, size);
+        let (pos, content_size, scale) =
+            (placement.position, placement.content_size, placement.scale);
         let position = area.map_or(pos, |(origin, bounds)| {
             let saved = saved.filter(|f| {
                 widget.is_none()
@@ -810,13 +906,8 @@ fn open(s: &State, stage_slot: bool, page: &str, tx: &mut Tx) -> Host {
                 bounds,
             )
         });
-        let placement = rune::WindowPlacement {
-            position,
-            content_position: position,
-            content_size,
-            scale,
-            ..Default::default()
-        };
+        placement.position = position;
+        placement.content_position = position;
         frame = Some(placement);
         spec = spec.window_placement(placement);
     }
@@ -1101,6 +1192,26 @@ mod tests {
     use crate::hooks::*;
     use rune::{App, AppSpec, Env, Key, KeyEvent, Runtime};
 
+    #[test]
+    fn settings_center_uses_the_restored_content_and_its_display_scale() {
+        for scale in [1., 1.25, 2.] {
+            let main = rune::WindowPlacement {
+                position: (-1730, 24),
+                content_position: (-1724, 54),
+                content_size: (1500, 930),
+                scale,
+                ..Default::default()
+            };
+            let card = centered_on(main, (732., 490.));
+            for (origin, span, at, size) in [
+                (-1724, 1500, card.position.0, card.content_size.0),
+                (54, 930, card.position.1, card.content_size.1),
+            ] {
+                assert!((2 * origin + span - (2 * at + size as i32)).abs() <= 1);
+            }
+        }
+    }
+
     fn runtime(setup: fn(&mut State)) -> Runtime<State> {
         let size = (1180., 800.);
         let mut spec = AppSpec::new(
@@ -1355,6 +1466,29 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    #[test]
+    fn desktop_settings_return_to_the_workbench_and_reuse_the_card() {
+        let mut rt = runtime(|s| {
+            fixtures::settings(s);
+            s.panel = None;
+        });
+        rt.window_focus(false);
+        rt.update(|s, _| {
+            main_focused(s);
+            request_settings(s);
+        });
+        rt.frame(0.);
+        let key = check(&mut rt, "settings-navigation");
+        assert!(rt.find("popout-shade").is_some());
+        rt.update(|s, _| {
+            main_focused(s);
+            request_settings(s);
+        });
+        rt.frame(0.);
+        assert_eq!(check(&mut rt, "settings-navigation"), key);
+        assert!(rt.find("popout-shade").is_some());
     }
 
     #[test]

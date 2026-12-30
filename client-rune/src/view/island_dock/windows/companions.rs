@@ -6,7 +6,7 @@ use crate::view::{chat_drop, conversation, selection_bar};
 pub(super) mod capture;
 pub(super) mod face;
 mod panel;
-pub(crate) use panel::{REQUEST_PREFIX, accepted, failed};
+pub(crate) use panel::{REQUEST_PREFIX, ReplyRead, accepted, failed};
 
 const SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "windows"));
 const SIZE: f32 = 80.;
