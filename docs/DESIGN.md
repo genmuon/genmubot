@@ -331,8 +331,10 @@ the two names in the middle of its bar and every message on the left, the speake
 bubble and the face at its foot.
 
 A page's tabs use `tabs::named` in a single content-width track at the right, just before Close.
-The selected tab shows its name until another is hovered. Below 520pt of **pane** width show
-only glyphs with accessible names and hints. Below 500pt move the strip under the title, still
+At 520pt of **pane** width and above, keep the selected name visible as a second tab opens
+on hover. Measure the translated labels with `tabs::named_width`. If both names would crowd
+the title, Back or Close, use glyphs with accessible names and hints for the whole strip.
+Use the same compact layout below 520pt. Below 500pt move the strip under the title, still
 right aligned. Keep Close in place. Tools go below the tabs, or beside the title on a page
 without tabs if they fit. List filters stay with their list. A filter in a search field shares
 its well and has a separate hit area. A routine filter strip has its own row. Keep its selected
