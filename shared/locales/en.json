@@ -1833,6 +1833,7 @@
     "日本": "Japan",
     "日程": "Schedule",
     "日程说明": "Event description",
+    "日程进行中": "Event in progress",
     "日程邮件管家": "Mail & Calendar Manager",
     "旧版": "Old",
     "旧版备份未加密，可能包含登录凭据。请只导入来源可信的文件。": "This older backup is unencrypted and may contain sign-in credentials. Import files only from a trusted source.",
