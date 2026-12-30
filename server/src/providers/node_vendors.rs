@@ -235,16 +235,12 @@ async fn discover(
     let slot = slot(&node.0.provider_scope(), &id);
     let old = a.node_providers.get(&slot);
     let previous = old.as_ref().and_then(NodeVendor::read);
-    // Checking an existing copy must not detach it from its primary.
-    let synced = if let Some(model) = refreshing {
+    if let Some(model) = refreshing {
         let saved = previous.as_ref().ok_or_else(missing)?;
         if !google_transition(model, &json!(saved.choices)) {
             return Ok(Json(Value::Null));
         }
-        saved.vendor.synced.clone()
-    } else {
-        None
-    };
+    }
     let key = form.api_key.trim();
     valid_vendor_key(&id, key, false)?;
     let preset = PRESETS.iter().find(|p| p.id == id);
@@ -303,6 +299,18 @@ async fn discover(
             (models, Some(error))
         }
     };
+    // A catalogue refresh reuses the current key. Only a new local connection
+    // should stop following the primary's future changes.
+    let synced = previous
+        .as_ref()
+        .filter(|old| {
+            refreshing.is_some()
+                || (key.is_empty()
+                    && old.vendor.name == name
+                    && old.vendor.engine == engine
+                    && (preset.is_some() || old.vendor.base_url == base_url))
+        })
+        .and_then(|old| old.vendor.synced.clone());
     let updated = SyncVendor {
         id,
         name,

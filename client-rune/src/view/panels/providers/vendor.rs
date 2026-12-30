@@ -400,41 +400,44 @@ pub(super) fn row(
             });
         }
     }
-    let save_label = if local_preset {
-        if vendor.is_some() {
-            "刷新模型"
-        } else {
-            "连接本地模型"
-        }
+    let refresh = (has_key || local || local_preset) && vendor.is_some() && !pending_changes(s, id);
+    let in_heading = refresh && vendor.is_some_and(|v| choices::listed_models(v).next().is_some());
+    let save_label = if in_heading && !wide {
+        "刷新"
+    } else if refresh {
+        "刷新模型"
+    } else if local_preset && vendor.is_none() {
+        "连接本地模型"
     } else if embedded && !has_key {
         "登录"
     } else {
         "保存"
     };
-    let calm_save = is_preset && !local_preset && has_key && key_value.trim().is_empty();
-    let save_btn = settings_default(
+    let save_btn = keyed(
         s,
-        keyed(
-            s,
-            k,
-            &format!("vendor-save-{id}"),
-            save_label,
-            if calm_save {
-                ButtonVariant::Neutral
-            } else {
-                ButtonVariant::Submit
-            },
-            save.clone(),
-        )
-        .disabled(!pressable),
-    );
+        k,
+        &format!("vendor-save-{id}"),
+        save_label,
+        if refresh {
+            ButtonVariant::Ghost
+        } else {
+            ButtonVariant::Submit
+        },
+        save.clone(),
+    )
+    .disabled(!pressable);
+    let (mut form_action, model_action) = if in_heading {
+        (None, Some(save_btn.help(tr("刷新模型"))))
+    } else {
+        (Some(settings_default(s, save_btn)), None)
+    };
     let inline_save = is_preset && id != "vertex";
     if is_preset && local_preset {
         let placeholder = default_local_url(id, preset);
         let input = field_with(s, k, url_key, "本地地址", saved_url, false, |input| {
             submit_field(input.placeholder(placeholder))
         });
-        let local_row = form_row_with_action("本地地址", input, Some(save_btn), k);
+        let local_row = form_row_with_action("本地地址", input, form_action.take(), k);
         if !url.trim().is_empty() && !local {
             body.push(
                 col().w_full().child(local_row).child(
@@ -462,14 +465,6 @@ pub(super) fn row(
             on_submit(pressable, save),
         );
         body.push(form_row("API Key", key_field, k));
-        body.push(
-            rune::row()
-                .w_full()
-                .px(16.0)
-                .py(10.0)
-                .justify_end()
-                .child(save_btn),
-        );
     } else {
         let key_field = field_with(s, k, key_key, "API Key", "", true, |input| {
             let input = if has_key && !target_changed {
@@ -481,24 +476,22 @@ pub(super) fn row(
             };
             submit_field(input)
         });
-        if inline_save {
-            body.push(form_row_with_action(
-                "API Key",
-                key_field,
-                Some(save_btn),
-                k,
-            ));
+        let action = if inline_save {
+            form_action.take()
         } else {
-            body.push(form_row("API Key", key_field, k));
-            body.push(
-                rune::row()
-                    .w_full()
-                    .px(16.0)
-                    .py(10.0)
-                    .justify_end()
-                    .child(save_btn),
-            );
-        }
+            None
+        };
+        body.push(form_row_with_action("API Key", key_field, action, k));
+    }
+    if let Some(action) = form_action {
+        body.push(
+            rune::row()
+                .w_full()
+                .px(16.0)
+                .py(10.0)
+                .justify_end()
+                .child(action),
+        );
     }
     if target_changed && key_value.trim().is_empty() {
         body.push(
@@ -558,10 +551,7 @@ pub(super) fn row(
         );
     }
     panel.child(group(k, body)).children(
-        vendor
-            .map(|v| choices::choices(s, k, v, true, !is_preset, wide))
-            .filter(|rows| !rows.is_empty())
-            .map(|rows| section(k, "模型", None, rows)),
+        vendor.and_then(|v| choices::model_section(s, k, v, true, !is_preset, wide, model_action)),
     )
 }
 
@@ -602,7 +592,8 @@ fn form_row_with_action(name: &str, input: El, action: Option<El>, k: &Kit) -> E
             .gap(8.0)
             .center_y()
             .flex_wrap()
-            .child(input.grow(1.0).flex_basis(140.0).min_w(0.0))
+            .justify_end()
+            .child(input.grow(1.0).flex_basis(112.0).min_w(0.0))
             .child(action),
         None => input,
     };

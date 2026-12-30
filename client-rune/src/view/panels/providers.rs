@@ -1742,10 +1742,13 @@ fn cli_row(
     if usable && supports_edge_limits(s, id) {
         content = content.child(edge_usage_section(s, k, id));
     }
-    let choices = choosing
-        .then(|| choices::choices(s, k, provider, false, false, wide))
-        .filter(|rows| !rows.is_empty());
-    content.children(choices.map(|rows| section(k, "模型", None, rows)))
+    if choosing {
+        content.children(choices::model_section(
+            s, k, provider, false, false, wide, None,
+        ))
+    } else {
+        content
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]

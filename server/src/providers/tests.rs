@@ -47,6 +47,86 @@ fn form(url: &str) -> VendorForm {
 }
 
 #[tokio::test]
+async fn catalogue_refresh_follows_the_vendor_cursor_and_keeps_the_first_entry() {
+    for (engine, query) in [("codex", "?after="), ("claude", "?limit=1000&after_id=")] {
+        let (url, served) = vendor_replies(vec![
+            (200, r#"{"data":[{"id":"chat"},{"id":"embed-v1"}],"last_id":"group/end","has_more":true}"#),
+            (200, r#"{"data":[{"id":"chat","name":"duplicate"},{"id":"chat-new"}],"has_more":false}"#),
+        ]).await;
+        let models = probe_custom(engine, &url, "fixture-key").await.unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0]["name"], "chat");
+        assert_eq!(models[1]["id"], "chat-new");
+        let requests = served.await.unwrap();
+        assert!(
+            requests.contains(&format!("GET /v1/models{query}group%2Fend HTTP/")),
+            "{requests}"
+        );
+        assert_eq!(requests.matches("fixture-key").count(), 2);
+    }
+    let (url, served) = vendor_replies(vec![
+        (200, r#"{"models":[{"name":"models/gemini-one","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"a+b="}"#),
+        (200, r#"{"models":[{"name":"models/gemini-two","supportedGenerationMethods":["generateContent"]}]}"#),
+    ]).await;
+    let models = probe_google(&format!("{url}/models?pageSize=1000"), "fixture-key")
+        .await
+        .unwrap();
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[1]["id"], "gemini-two");
+    assert!(served
+        .await
+        .unwrap()
+        .contains("GET /models?pageSize=1000&pageToken=a%2Bb%3D HTTP/"));
+}
+
+#[tokio::test]
+async fn incomplete_catalogues_do_not_replace_the_last_good_list() {
+    let page = r#"{"data":[{"id":"partial"}],"last_id":"same","has_more":true}"#;
+    for last in [
+        (200, page),
+        (200, r#"{"data":[],"has_more":true}"#),
+        (
+            200,
+            r#"{"data":[],"has_more":true,"last_id":"sk-never-shown"}"#,
+        ),
+        (503, "{}"),
+    ] {
+        let (url, served) = vendor_replies(vec![
+            (200, r#"{"data":[{"id":"original"}]}"#),
+            (200, page),
+            last,
+        ])
+        .await;
+        let (a, _dir) = crate::tests::with_bot();
+        let saved = create_vendor(State(a.clone()), Json(form(&url)))
+            .await
+            .unwrap()
+            .0;
+        let mut refresh = form(&url);
+        refresh.api_key.clear();
+        let reply = update_vendor(
+            State(a),
+            Path(saved["id"].as_str().unwrap().into()),
+            Json(refresh),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(reply["error"].is_string());
+        assert!(!reply.to_string().contains("sk-never-shown"));
+        assert_eq!(reply["models"], saved["models"]);
+        assert_eq!(served.await.unwrap().matches("GET ").count(), 3);
+    }
+    let (url, served) = vendor_replies(vec![
+        (200, r#"{"models":[],"nextPageToken":"next"}"#),
+        (200, r#"{"models":[],"nextPageToken":123}"#),
+    ])
+    .await;
+    assert!(probe_google(&url, "fixture-key").await.is_err());
+    assert_eq!(served.await.unwrap().matches("GET ").count(), 2);
+}
+
+#[tokio::test]
 async fn failed_personal_credential_changes_leave_the_vendor_and_selection_consistent() {
     let (mut a, dir) = crate::tests::with_bot();
     let credential_dir = dir.path().join("credentials");
