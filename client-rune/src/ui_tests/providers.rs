@@ -906,6 +906,34 @@ fn filtered_bulk_actions_only_affect_matches_and_keep_the_total_at_phone_width()
 }
 
 #[test]
+#[ignore = "changes the process language; run localization_tests serially"]
+fn localization_tests_model_actions_leave_the_query_readable() {
+    use genmubot_client_core::i18n::{LANGUAGES, set_language};
+    let mut clipped = Vec::new();
+    for &(lang, _) in &LANGUAGES {
+        set_language(lang);
+        let mut s = provider_state();
+        s.language = lang.into();
+        s.ui_size = 80.0;
+        s.font_size = 18.0;
+        let p = &mut s.panel_cache.get_mut("/providers").unwrap()["providers"][0];
+        p["models"] = (0..14).map(|n| json!({"id":format!("item-{n}")})).collect();
+        p["hidden"] = json!(["item-1"]);
+        s.ed("providers-open", "codex");
+        s.ed("provider-filter-codex", "item");
+        let rt = runtime(s, (1180.0, 850.0));
+        let field = rect(&rt, "field-provider-filter-codex");
+        let count = rect(&rt, "provider-matches-codex");
+        // Leave room for the magnifier and the typed word, even with both actions.
+        if count[0] - field[0] < 80.0 {
+            clipped.push(lang);
+        }
+    }
+    set_language("zh");
+    assert!(clipped.is_empty(), "{clipped:?}");
+}
+
+#[test]
 fn a_team_primary_shows_the_default_provider_and_every_cli_as_it_is() {
     // Whether Bots may run a CLI is the model menu's to say; this page only shows the CLI.
     let mut s = provider_state();

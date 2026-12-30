@@ -453,7 +453,8 @@ pub(super) fn model_section(
                 },
             );
             heading = heading.child(if paired {
-                well.flex_basis(180.0).grow(1.0).min_w(0.0)
+                // Keep the query visible beside the count. Longer actions wrap below.
+                well.min_w(288.0).flex_basis(288.0).grow(1.0)
             } else {
                 well.w_full()
             });
