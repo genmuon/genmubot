@@ -1207,6 +1207,17 @@ pub(super) fn chat(
                 .child(over_composer(narrow).justify_center().child(notice)),
         );
     }
+    if s.panel.is_none()
+        && let Some(toast) = super::company_link_toast(s, k)
+    {
+        surface = surface.child(
+            composer_column(s, narrow, pad_left).pb(6.0).child(
+                over_composer(narrow)
+                    .justify_center()
+                    .child(toast.shrink().min_w(0.0)),
+            ),
+        );
+    }
     if let Some(bar) = super::sidebar::review::bar(s, k) {
         surface = surface.child(
             composer_column(s, narrow, pad_left)

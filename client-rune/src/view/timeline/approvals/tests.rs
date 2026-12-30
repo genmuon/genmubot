@@ -1282,12 +1282,14 @@ fn forwarded_mail_and_primary_files_render_before_decision() {
     // The request does not say what the forwarded letter carries, and files named on the primary
     // are not the owner's to attach from here: nothing to take over and change.
     assert!(forward.find("edit-letter-f").is_none());
+    assert!(forward.find("edit-f").is_none());
     let files = runtime(
         json!({"id":"p","connector":"mail","status":"pending","payload_hash":"h",
             "request":{"method":"POST","path":"/box/send","body":{"to":["to@example.invalid"],
                 "files":["/Users/me/报价.pdf"]}}}),
     );
     assert!(files.find("edit-letter-p").is_none());
+    assert!(files.find("edit-p").is_none());
     // A file whose name could not be read is still named as one that goes along.
     let unnamed = runtime(
         json!({"id":"g","connector":"gmail","status":"pending","payload_hash":"h",

@@ -709,6 +709,13 @@ fn company_link_notice(s: &mut State, words: String) {
         .insert(COMPANY_LINK_NOTICE.into(), rune::TextEdit::new(words));
 }
 
+fn company_link_toast(s: &State, k: &Kit) -> Option<El> {
+    let notice = s.edits.get(COMPANY_LINK_NOTICE)?;
+    Some(parts::toast(k, COMPANY_LINK_NOTICE, &notice.text, |s| {
+        s.edits.remove(COMPANY_LINK_NOTICE);
+    }))
+}
+
 fn open_company_link(s: &mut State, path: &str) {
     s.edits.remove(COMPANY_LINK_NOTICE);
     let Some((team, record)) = path
@@ -1336,13 +1343,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             cx.is_reduced_motion(),
         ));
     }
-    if let Some(notice) = s.edits.get(COMPANY_LINK_NOTICE) {
-        window = window.child(
-            parts::toast(&k, COMPANY_LINK_NOTICE, &notice.text, |s| {
-                s.edits.remove(COMPANY_LINK_NOTICE);
-            })
-            .pin(Some(16.0), Some(16.0), None, Some(60.0)),
-        );
+    if (s.selected.is_none() || stage_alone || s.panel.is_some())
+        && let Some(toast) = company_link_toast(s, &k)
+    {
+        let bottom = if narrow { island_dock::TAB_FLOOR } else { 60.0 };
+        window = window.child(toast.pin(Some(16.0), None, Some(16.0), Some(bottom)));
     }
     window = window.children(icon_key::name_layer(
         s,

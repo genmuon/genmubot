@@ -1060,6 +1060,26 @@ fn the_error_toast_reads_across() {
     }
 }
 
+#[test]
+fn phone_link_error_clears_the_controls() {
+    for target in ["composer", "tab-bar"] {
+        let mut rt = open_rt((320.0, 800.0), |s| {
+            if target == "tab-bar" {
+                s.selected = None;
+            }
+            open_link(
+                s,
+                "genmubot-company:team/11111111-2222-4333-8444-555555555555/invoice/11",
+            );
+        });
+        let [x, y, w, h] = rect(&rt, COMPANY_LINK_NOTICE);
+        assert!(x >= 0.0 && x + w <= 320.5 && y > 400.0);
+        assert!(y + h <= rect(&rt, target)[1], "{target}");
+        rt.tap_key("company-link-notice-close");
+        assert!(rt.no(COMPANY_LINK_NOTICE) && rt.has(target));
+    }
+}
+
 /// A phone that cannot start says what went wrong: no update frees its storage.
 #[test]
 fn a_failed_start_does_not_ask_for_an_update() {

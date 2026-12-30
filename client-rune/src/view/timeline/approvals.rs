@@ -927,6 +927,11 @@ fn typed(value: &Value) -> String {
 /// server holds the same list; any other kind carries fields Genmubot made), not a card Genmubot
 /// raises itself, and with something to change.
 fn can_edit(s: &State, action: &Value) -> bool {
+    // Letters have their own composer. The generic field editor cannot take over
+    // a forward or attachments that live on another computer.
+    if is_mail_letter(action) {
+        return false;
+    }
     !matches!(
         value(action, "connector"),
         "question" | "computer" | "report" | COMPANY_SPACE | PERMISSION

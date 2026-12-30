@@ -1479,9 +1479,14 @@ fn meters(cx: &Cx, nodes: &[&Value]) -> El {
     col().w_full().gap(6.0).children(items.iter().map(|n| {
         let label = str_of(n, "label");
         let share = share_figure(n);
-        let said = share
-            .as_ref()
-            .map_or_else(|| tr("未知"), |(_, v)| v.clone());
+        let (said, figure) = match &share {
+            Some((_, v)) => (v.clone(), amount(k, v.clone(), "", 13.0)),
+            None => {
+                let unknown = tr("未知");
+                let dash = amount(k, "—".into(), "", 13.0).help(unknown.clone());
+                (unknown, dash)
+            }
+        };
         let tone = series_color(k, props(n)["tone"].as_str());
         let filled = share.as_ref().map(|(frac, _)| {
             el().absolute(0.0, 0.0)
@@ -1499,10 +1504,7 @@ fn meters(cx: &Cx, nodes: &[&Value]) -> El {
         cx.block()
             .clip_rounded(R::MD)
             .children(filled)
-            .child(
-                line.children(words)
-                    .child(flex(amount(k, said.clone(), "", 13.0))),
-            )
+            .child(line.children(words).child(flex(figure)))
             .role(if share.is_some() {
                 "progressbar"
             } else {
@@ -4171,12 +4173,13 @@ fn chart_label(cx: &Cx, node: &Value, values: &[Option<f64>], count: usize) -> S
 
 fn sample(cx: &Cx, node: &Value, key: &str, values: &[(usize, f64)]) -> El {
     if values.is_empty() {
-        let absent = props(node).list("values").is_empty();
-        return named_chart(
-            cx,
-            node,
-            wmuted(cx.k, 13.0, tr(if absent { "暂无记录" } else { "未知" })),
-        );
+        let message = if props(node).list("values").is_empty() {
+            wmuted(cx.k, 13.0, tr("暂无记录"))
+        } else {
+            let unknown = tr("未知");
+            wmuted(cx.k, 13.0, "—").label(unknown.clone()).help(unknown)
+        };
+        return named_chart(cx, node, message);
     }
     let labels = props(node).list("labels");
     let name = labels
@@ -4525,18 +4528,22 @@ fn progress_a11y_label(cx: &Cx, caption: Option<&str>, value: &str) -> String {
     }
 }
 
+fn missing_share(cx: &Cx, caption: Option<&str>) -> El {
+    let unknown = tr("未知");
+    let label = caption.map_or_else(|| unknown.clone(), |name| format!("{name}: {unknown}"));
+    readout(cx, caption.unwrap_or_default(), "—".into(), 0.0)
+        .role("group")
+        .label(label)
+        .help(unknown)
+}
+
 fn ring(cx: &Cx, node: &Value) -> El {
     if cx.is_reply() {
         return meters(cx, &[node]);
     }
     let (k, p) = (cx.k, props(node));
     let Some((share, center)) = share_figure(node) else {
-        return readout(
-            cx,
-            str_of(node, "label").unwrap_or_default(),
-            tr("未知"),
-            0.0,
-        );
+        return missing_share(cx, str_of(node, "label"));
     };
     let size = f32_clamped(p, "size", 56.0, 44.0, 128.0);
     let (stroke, half) = ((size * 6.0 / 56.0).clamp(4.5, 10.0), size / 2.0);
@@ -4601,7 +4608,7 @@ fn progress(cx: &Cx, node: &Value) -> El {
     }
     let caption = str_of(node, "label");
     let Some((share, fig)) = share_figure(node) else {
-        return readout(cx, caption.unwrap_or_default(), tr("未知"), 0.0);
+        return missing_share(cx, caption);
     };
     vcol(6.0)
         .children(caption.map(|l| readout(cx, l, fig.clone(), 0.0)))
@@ -6017,6 +6024,12 @@ mod tests {
         let all = rt.elements();
         let labels: Vec<_> = all.iter().filter_map(|e| e.label.as_deref()).collect();
         let unknown = tr("未知");
+        assert_eq!(
+            all.iter()
+                .filter(|e| e.text.as_deref() == Some("—") && e.help.as_ref() == Some(&unknown))
+                .count(),
+            2
+        );
         assert!(
             labels.contains(&format!("A: {unknown}").as_str()),
             "{labels:?}"
@@ -6051,6 +6064,46 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn missing_widget_values_keep_spoken_names_and_show_dashes() {
+        let mut rt = rune::Runtime::new(
+            State::default(),
+            |s, _| {
+                let widget = json!({"t":"stack","c":[
+                    {"t":"ring","p":{"label":"A","value":null,"center":"0%"}},
+                    {"t":"progress","p":{"label":"B","value":8,"max":0}},
+                    {"t":"line","p":{"values":[null]}},
+                    {"t":"bars","p":{"values":[]}},
+                    {"t":"progress","p":{"label":"C","value":0}}
+                ]});
+                tree(s, &crate::theme::kit(false), "w", &widget)
+            },
+            (320.0, 400.0),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let all = rt.elements();
+        let text: Vec<_> = all.iter().filter_map(|e| e.text.as_deref()).collect();
+        let unknown = tr("未知");
+        assert_eq!(text.iter().filter(|v| **v == "—").count(), 3);
+        assert!(text.contains(&tr("暂无记录").as_str()));
+        assert!(
+            all.iter()
+                .any(|e| e.role == "progressbar" && e.label.as_deref() == Some("0%"))
+        );
+        for name in [
+            format!("A: {unknown}"),
+            format!("B: {unknown}"),
+            unknown.clone(),
+        ] {
+            assert!(
+                all.iter()
+                    .any(|e| e.label.as_ref() == Some(&name) && e.help.as_ref() == Some(&unknown)),
+                "{name}"
+            );
+        }
     }
 
     #[test]
