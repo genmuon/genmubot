@@ -568,16 +568,18 @@ impl BatchData {
         let mut activity = HashMap::<String, Activity>::new();
         {
             // Every active task counts for the queue, including hidden and delegated jobs.
-            // Only visible messages put a working indicator on a reader's tab.
-            let mut stmt = c.prepare_cached(
+            // A paused message is still queued, but it cannot be working.
+            let mut stmt = c.prepare_cached(&format!(
                 "SELECT t.bot_id,t.status='running',
                      CASE WHEN m.task_id IS NOT NULL AND json_extract(m.payload,'$.hidden') IS NULL
+                     AND (t.status='running' OR ({}))
                      AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
                      THEN COALESCE(x.thread_id,'') END
                  FROM tasks t LEFT JOIN bot_messages m ON m.task_id=t.id
                  LEFT JOIN thread_tasks x ON x.task_id=t.id
                  WHERE t.status IN ('queued','running')",
-            )?;
+                crate::bot_workbench::READY,
+            ))?;
             let mut rows = stmt.query([])?;
             while let Some(r) = rows.next()? {
                 let active = activity.entry(r.get(0)?).or_default();

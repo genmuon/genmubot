@@ -1109,6 +1109,15 @@ async fn stop_holds_only_pending_corrections_in_this_chat_until_explicit_resume(
     let before = messages::queued_in(&a.db(), "b", "", None).unwrap();
     assert_eq!(before.len(), 2);
     assert!(before.iter().all(|row| row["held"] == true));
+    let Json(bots) = list(State(a.clone())).await.unwrap();
+    assert_eq!(
+        bots["bots"][0]["working"], false,
+        "paused messages wait for the user"
+    );
+    a.db()
+        .execute("INSERT OR IGNORE INTO bot_metadata(bot_id) VALUES('b')", [])
+        .unwrap();
+    assert_eq!(fleet::others(&a.db(), "peer").unwrap()[0]["busy"], false);
     let _ = stop_busy().await.unwrap();
     assert_eq!(messages::queued_in(&a.db(), "b", "", None).unwrap(), before);
 }
