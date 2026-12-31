@@ -14,6 +14,7 @@ pub use delegation::{
     active_descendants, ask, back, continue_in, delegated, descendants, lineage, scope, source,
     stopped,
 };
+pub(crate) use delegation::{chat_parents, handed};
 
 pub use exchange::{get_exchange, mark as mark_exchanges};
 
@@ -86,16 +87,18 @@ type OtherRow = (String, String, String, bool, Option<std::path::PathBuf>);
 
 fn collect_other_rows(c: &Connection, bot: &str) -> rusqlite::Result<Vec<OtherRow>> {
     // The protected bot and the workspace list must come from the same snapshot.
-    let mut q = c.prepare_cached(
+    let mut q = c.prepare_cached(&format!(
         "SELECT b.id,b.name,b.provider,
-                EXISTS(SELECT 1 FROM tasks t WHERE t.bot_id=b.id AND t.status IN ('running','queued')),
+                EXISTS(SELECT 1 FROM tasks t WHERE t.bot_id=b.id AND t.status IN ('running','queued')
+                       AND (t.status='running' OR ({}))),
                 CASE WHEN b.id IS NOT (SELECT value FROM app_settings WHERE key=?3) THEN w.project END
          FROM bots b
          JOIN bot_metadata m ON m.bot_id=b.id
          LEFT JOIN managed_bot_workspaces w ON w.bot_id=b.id
          WHERE m.deleted_at IS NULL AND b.id<>?1 AND b.provider<>?2
          ORDER BY b.created_at",
-    )?;
+        bot_workbench::READY,
+    ))?;
     let rows = q.query_map(params![bot, rooms::PROVIDER, cat::KEY], |r| {
         let soul_path = r
             .get::<_, Option<String>>(4)?

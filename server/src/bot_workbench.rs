@@ -1049,6 +1049,14 @@ async fn chat_for(
     if let Some(ref latest) = latest_task {
         ids.insert(latest.as_str());
     }
+    // A report or continuation finishing can change an earlier turn without
+    // appending anything to that turn. Refresh just its visible ancestors.
+    let parents = if after > 0 && !ids.is_empty() {
+        fleet::chat_parents(&c, &id, &q.thread, &ids)?
+    } else {
+        Vec::new()
+    };
+    ids.extend(parents.iter().map(String::as_str));
     let id_list: Vec<&str> = ids.into_iter().collect();
     let mut tasks = tasks_batch(&c, &id_list)?;
     place_tasks(&c, &mut tasks, &id_list, room.then_some(id.as_str()))?;

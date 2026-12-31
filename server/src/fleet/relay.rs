@@ -14,7 +14,20 @@ pub(super) fn init(c: &Connection) -> rusqlite::Result<()> {
 /// A job from the other workbench still reports there after an approval card, an answer typed
 /// in the chat or a local report continues it in the new turn `task`.
 pub fn continue_in(c: &Connection, previous: &str, task: &str) -> rusqlite::Result<()> {
-    c.execute("INSERT OR IGNORE INTO team_relays(task_id,workbench,bot,source,job,hops) SELECT ?2,workbench,bot,source,job,hops FROM team_relays WHERE task_id=?1", params![previous, task])?;
+    if c.execute(
+        "INSERT OR IGNORE INTO team_relays(task_id,workbench,bot,source,job,hops)
+         SELECT ?2,workbench,bot,source,job,hops FROM team_relays WHERE task_id=?1",
+        params![previous, task],
+    )? > 0
+    {
+        // A typed answer can be the first local continuation of a remote job.
+        // Link only to our own previous turn. The reply still goes through the relay.
+        c.execute(
+            "INSERT OR IGNORE INTO delegations(task_id,parent_task,from_bot,hops)
+             SELECT ?2,?1,NULL,hops FROM team_relays WHERE task_id=?1",
+            params![previous, task],
+        )?;
+    }
     Ok(())
 }
 
@@ -126,6 +139,7 @@ pub fn queue(target: &App, job: Job, asker: &Asker) -> Result<String, String> {
 pub struct Report {
     asker: Asker,
     task: String,
+    handed: String,
     worker: String,
     outcome: String,
     content: String,
@@ -180,6 +194,7 @@ pub fn finished(c: &Connection, task: &str, status: &str) -> rusqlite::Result<Op
             task: source,
         },
         task: task.to_owned(),
+        handed: super::delegation::root(c, task)?,
         worker,
         outcome: outcome.to_owned(),
         content: format!("{}{content}", quote(&job)),
@@ -263,7 +278,8 @@ fn report_to(
             c,
             &r.asker.task,
             &r.asker.bot,
-            &r.task,
+            &key,
+            &r.handed,
             &r.outcome,
             text,
             payload,

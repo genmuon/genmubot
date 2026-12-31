@@ -94,7 +94,7 @@ fn children() -> String {
 /// that go on from it (`own`: reports, answers, approvals) and everything handed out on the way.
 pub(super) const JOB: &str = "WITH RECURSIVE
     up(id,depth) AS (SELECT ?1,0 UNION ALL SELECT d.parent_task,up.depth+1 FROM up
-        JOIN delegations d ON d.task_id=up.id WHERE NOT EXISTS(SELECT 1 FROM bot_messages m
+        JOIN delegations d ON d.task_id=up.id WHERE up.depth<64 AND NOT EXISTS(SELECT 1 FROM bot_messages m
             WHERE m.task_id=up.id AND m.origin IN ('delegate','background'))),
     root(id) AS (SELECT id FROM up ORDER BY depth DESC LIMIT 1),
     job(id,own) AS (SELECT id,1 FROM root UNION SELECT d.task_id,job.own AND NOT EXISTS(SELECT 1 FROM bot_messages m
@@ -103,13 +103,23 @@ pub(super) const JOB: &str = "WITH RECURSIVE
 
 const ROOT_SQL: &str = "WITH RECURSIVE
     up(id,depth) AS (SELECT ?1,0 UNION ALL SELECT d.parent_task,up.depth+1 FROM up
-        JOIN delegations d ON d.task_id=up.id WHERE NOT EXISTS(SELECT 1 FROM bot_messages m
+        JOIN delegations d ON d.task_id=up.id WHERE up.depth<64 AND NOT EXISTS(SELECT 1 FROM bot_messages m
             WHERE m.task_id=up.id AND m.origin IN ('delegate','background'))),
     root(id) AS (SELECT id FROM up ORDER BY depth DESC LIMIT 1)
     SELECT id FROM root";
 
 pub(super) fn root(c: &Connection, task: &str) -> rusqlite::Result<String> {
     c.prepare_cached(ROOT_SQL)?.query_row([task], |r| r.get(0))
+}
+
+/// The original delegated or background turn this job started from, if `task` belongs to one.
+pub(crate) fn handed(c: &Connection, task: &str) -> rusqlite::Result<Option<String>> {
+    let root = root(c, task)?;
+    let is_job: bool = c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM bot_messages WHERE task_id=?1 AND origin IN ('delegate','background'))",
+    )?
+    .query_row([&root], |r| r.get(0))?;
+    Ok(is_job.then_some(root))
 }
 
 /// Whether anything in the job of the finished turn `task` is still to come: another turn, an
@@ -192,6 +202,35 @@ pub fn descendants(c: &Connection, task: &str) -> rusqlite::Result<Vec<String>> 
     let mut q = c.prepare(&format!("{} SELECT task_id FROM children", children()))?;
     let rows = q.query_map([task], |r| r.get(0))?.collect();
     rows
+}
+
+/// Ancestors whose live counts may have changed on a forward chat page.
+/// Follow the same edges as active_descendants, without crossing into another chat.
+pub(crate) fn chat_parents(
+    c: &Connection,
+    bot: &str,
+    thread: &str,
+    turns: &std::collections::BTreeSet<&str>,
+) -> rusqlite::Result<Vec<String>> {
+    let sql = format!(
+        "WITH RECURSIVE parents(id) AS (
+            SELECT d.parent_task FROM json_each(?1) i
+            CROSS JOIN delegations d ON d.task_id=i.value
+            CROSS JOIN tasks t ON t.id=d.task_id
+            WHERE t.status NOT IN ('queued','running') AND NOT {STARTS_RUN}
+            UNION SELECT d.parent_task FROM parents p CROSS JOIN delegations d ON d.task_id=p.id
+            WHERE NOT {STARTS_RUN}
+         )
+         SELECT p.id FROM parents p
+         WHERE EXISTS(SELECT 1 FROM bot_chat_entries e INDEXED BY bot_chat_task WHERE e.task_id=p.id AND e.bot_id=?2)
+           AND {}=?3 AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=p.id)",
+        bot_workbench::threads::entry_shown("p.id", "?2")
+    );
+    let mut stmt = c.prepare_cached(&sql)?;
+    let rows = stmt.query_map(params![json!(turns).to_string(), bot, thread], |row| {
+        row.get(0)
+    })?;
+    rows.collect()
 }
 
 pub fn active_descendants(c: &Connection, task: &str) -> rusqlite::Result<i64> {
@@ -418,9 +457,10 @@ pub fn back(
     }
     // A continuation's immediate parent is the worker's previous turn. The original handoff
     // records both the job to quote and the source conversation it can be quoted in.
+    let handed = root(c, task)?;
     let (parent, asked) = match &background {
         Some(_) => (parent, String::new()),
-        None => job(c, task)?
+        None => job(c, &handed)?
             .map(|(source, text)| (source, quote(&text)))
             .unwrap_or((parent, String::new())),
     };
@@ -452,7 +492,8 @@ pub fn back(
         c,
         &parent,
         &from,
-        task,
+        &key,
+        &handed,
         outcome,
         (&content, &prompt),
         payload,
@@ -532,7 +573,8 @@ pub(super) fn outcome<'s>(
     })
 }
 
-/// Queues the report of `task` (`outcome`, `(content, prompt)`) on `from` as part of the turn
+/// The request key identifies the final turn, but the result answers the job
+/// originally handed out. Queue it on `from` as part of the turn
 /// `parent`, in that turn's tab. `None` when the asking Bot is out of tokens: the outcome is
 /// recorded on `parent` without a turn.
 #[allow(clippy::too_many_arguments)]
@@ -541,13 +583,13 @@ pub(super) fn report(
     c: &Connection,
     parent: &str,
     from: &str,
-    task: &str,
+    key: &str,
+    handed: &str,
     outcome: &str,
     (content, prompt): (&str, &str),
     payload: Value,
     hops: i64,
 ) -> rusqlite::Result<Option<String>> {
-    let key = format!("report:{task}");
     // If the asking turn belonged to a group chat, keep the follow-up report in that room.
     let room: Option<String> = c
         .query_row(
@@ -560,7 +602,7 @@ pub(super) fn report(
         a,
         c,
         from,
-        &key,
+        key,
         content,
         prompt,
         &payload.to_string(),
@@ -577,7 +619,7 @@ pub(super) fn report(
                 c,
                 parent,
                 "delegation_result",
-                json!({"task_id":task,"status":outcome,"report_paused":true}),
+                json!({"task_id":handed,"status":outcome,"report_paused":true}),
             )?;
             return Ok(None);
         }
@@ -603,7 +645,7 @@ pub(super) fn report(
         c,
         parent,
         "delegation_result",
-        json!({"task_id":task,"status":outcome,"report_task_id":queued}),
+        json!({"task_id":handed,"status":outcome,"report_task_id":queued}),
     )?;
     Ok(Some(queued))
 }
@@ -611,11 +653,10 @@ pub(super) fn report(
 /// The source turn and original request of the nearest job handed out by a Bot.
 fn job(c: &Connection, task: &str) -> rusqlite::Result<Option<(String, String)>> {
     c.query_row(
-        "WITH RECURSIVE up(id,depth) AS (SELECT ?1,0 UNION ALL SELECT d.parent_task,up.depth+1 FROM delegations d JOIN up ON d.task_id=up.id WHERE up.depth<?2)
-         SELECT d.parent_task,t.prompt FROM up JOIN delegations d ON d.task_id=up.id
-         JOIN bot_messages m ON m.task_id=up.id JOIN tasks t ON t.id=up.id
-         WHERE m.origin='delegate' AND d.from_bot IS NOT NULL ORDER BY up.depth LIMIT 1",
-        params![task, 64],
+        "SELECT d.parent_task,t.prompt FROM delegations d
+         JOIN bot_messages m ON m.task_id=d.task_id JOIN tasks t ON t.id=d.task_id
+         WHERE d.task_id=?1 AND m.origin='delegate' AND d.from_bot IS NOT NULL",
+        [task],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
     .optional()

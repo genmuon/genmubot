@@ -1540,18 +1540,160 @@ async fn what_two_bots_say_to_each_other_is_read_apart_from_the_owners_chat() {
     assert!(exchange(&a, "b", "a", "").await.is_err());
 }
 
-#[tokio::test]
-async fn a_chat_page_says_which_turns_are_between_bots() {
+fn chat_crew() -> App {
     let a = crew();
     a.db()
         .execute_batch(
             "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason)
              VALUES('m','a','k','t','{}','fresh','');
-             INSERT INTO bot_threads(id,bot_id) VALUES('tab-1','a');
-             INSERT INTO bot_chat_entries(bot_id,task_id,source_key,kind,content,created_at)
-             VALUES('a','t','k','user_message','p','2026-01-01T00:00:00.000Z');",
+             INSERT INTO bot_threads(id,bot_id) VALUES('tab-1','a');",
         )
         .unwrap();
+    a
+}
+
+async fn chat_page(a: &App, bot: &str, thread: &str, after: i64) -> Value {
+    let query = Query(serde_json::from_value(json!({"thread":thread,"after":after})).unwrap());
+    let Json(page) = bot_workbench::chat(State(a.clone()), Path(bot.into()), query)
+        .await
+        .unwrap();
+    page
+}
+
+fn of<'a>(page: &'a Value, task: &str) -> &'a Value {
+    page["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == task)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_nested_report_finishes_the_older_chat_turn() {
+    let a = chat_crew();
+    let page = |cursor| chat_page(&a, "a", "tab-1", cursor);
+    let job = hand(&a, "a", "t", "Bob");
+    end(&a, "t", "Waiting for Bob");
+    let helper = hand(&a, "b", &job, "Carol");
+    end(&a, &job, "Waiting for Carol");
+    let waiting = page(0).await;
+    assert_eq!(of(&waiting, "t")["active_descendants"], 1);
+    end(&a, &helper, "Carol's part");
+    let resumed = reports(&a, "b").pop().unwrap().0;
+    begin(&a, &resumed);
+    end(&a, &resumed, "All done");
+    let report = reports(&a, "a").pop().unwrap().0;
+    begin(&a, &report);
+    let reporting = page(waiting["next_cursor"].as_i64().unwrap()).await;
+    assert_eq!(of(&reporting, "t")["active_descendants"], 1);
+    assert!(reporting["entries"].as_array().unwrap().iter().any(|row| {
+        row["event"]["kind"] == "delegation_result"
+            && row["event"]["data"]["task_id"] == job
+            && row["event"]["data"]["report_task_id"] == report
+    }));
+    // Polling during a live report should not resend the whole chain.
+    let cursor = reporting["next_cursor"].as_i64().unwrap();
+    let live = page(cursor).await;
+    assert_eq!(live["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(of(&live, &report)["status"], "running");
+    end(&a, &report, "Here is the result");
+    let done = page(cursor).await;
+    assert_eq!(of(&done, "t")["active_descendants"], 0);
+    let quiet = page(done["next_cursor"].as_i64().unwrap()).await;
+    assert!(quiet["entries"].as_array().unwrap().is_empty());
+    assert_eq!(of(&quiet, "t")["active_descendants"], 0);
+}
+
+#[tokio::test]
+async fn reports_keep_siblings_live_and_refresh_only_their_own_chat() {
+    let a = chat_crew();
+    let page = |cursor| chat_page(&a, "a", "tab-1", cursor);
+    let bob = hand(&a, "a", "t", "Bob");
+    let carol = hand(&a, "a", "t", "Carol");
+    end(&a, "t", "Waiting");
+    let asked = page(0).await;
+    end(&a, &bob, "First");
+    let report = reports(&a, "a").pop().unwrap().0;
+    begin(&a, &report);
+    end(&a, &report, "One part left");
+    let part = page(asked["next_cursor"].as_i64().unwrap()).await;
+    assert_eq!(of(&part, "t")["active_descendants"], 1);
+    assert!(part["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|v| v["bot_id"] == "a"));
+    let worker = chat_page(&a, "b", "", 1).await;
+    assert!(worker["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|v| v["bot_id"] == "b"));
+    halt(&a, &a.db(), &carol).unwrap();
+    let stopped = page(part["next_cursor"].as_i64().unwrap()).await;
+    assert_eq!(of(&stopped, "t")["active_descendants"], 0);
+
+    let c = a.db();
+    let ids = std::collections::BTreeSet::from([report.as_str()]);
+    assert!(chat_parents(&c, "a", "", &ids).unwrap().is_empty());
+    c.execute(
+        "INSERT INTO forgotten_turns(task_id,bot_id) VALUES('t','a')",
+        [],
+    )
+    .unwrap();
+    assert!(chat_parents(&c, "a", "tab-1", &ids).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn stopping_a_continued_delegated_job_reports_the_original_handoff() {
+    let a = chat_crew();
+    let page = |cursor| chat_page(&a, "a", "tab-1", cursor);
+    let job = hand(&a, "a", "t", "Bob");
+    end(&a, "t", "Waiting for Bob");
+    let helper = hand(&a, "b", &job, "Carol");
+    end(&a, &job, "Waiting for Carol");
+    let waiting = page(0).await;
+    assert_eq!(of(&waiting, "t")["active_descendants"], 1);
+    end(&a, &helper, "Carol's part");
+    let resumed = reports(&a, "b").pop().unwrap().0;
+    begin(&a, &resumed);
+    halt(&a, &a.db(), &resumed).unwrap();
+    let stopped = page(waiting["next_cursor"].as_i64().unwrap()).await;
+    assert_eq!(of(&stopped, "t")["active_descendants"], 0);
+    assert!(stopped["entries"].as_array().unwrap().iter().any(|row| {
+        row["task_id"] == "t"
+            && row["event"]["kind"] == "delegation_result"
+            && row["event"]["data"]["task_id"] == job
+            && row["event"]["data"]["status"] == "stopped"
+    }));
+    let self_events: i64 = a
+        .db()
+        .query_row(
+            "SELECT count(*) FROM events WHERE task_id=?1 AND kind='delegation_result' AND json_extract(data,'$.task_id')=?1",
+            [&job],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(self_events, 0);
+}
+
+#[test]
+fn a_relay_continued_after_a_question_still_answers_the_original_job() {
+    let a = crew();
+    let c = a.db();
+    c.execute("INSERT INTO team_relays(task_id,workbench,bot,source,job,hops) VALUES('t','source','peer','request','check',1)", []).unwrap();
+    let next =
+        bot_workbench::insert_from(&a, &c, "a", "reply", "Yes", "Yes", "{}", "answer").unwrap();
+    relay::continue_in(&c, "t", &next).unwrap();
+    assert_eq!(delegation::root(&c, &next).unwrap(), "t");
+    assert!(!delegated(&c, &next));
+    assert!(relay::relayed(&c, &next).unwrap());
+}
+
+#[tokio::test]
+async fn a_chat_page_says_which_turns_are_between_bots() {
+    let a = chat_crew();
     let job = hand(&a, "a", "t", "Bob");
     let helper = hand(&a, "b", &job, "Carol");
     end(&a, &job, "Waiting for Carol");
@@ -1560,15 +1702,7 @@ async fn a_chat_page_says_which_turns_are_between_bots() {
     begin(&a, &resumed);
     end(&a, &resumed, "All done");
     let report = reports(&a, "a").pop().unwrap().0;
-    let page = |bot: &'static str, thread: &str| {
-        let query = Query(serde_json::from_value(json!({"thread": thread})).unwrap());
-        bot_workbench::chat(State(a.clone()), Path(bot.into()), query)
-    };
-    let of = |page: &Value, task: &str| {
-        let tasks = page["tasks"].as_array().unwrap();
-        tasks.iter().find(|t| t["id"] == task).unwrap().clone()
-    };
-    let Json(bob) = page("b", "").await.unwrap();
+    let bob = chat_page(&a, "b", "", 0).await;
     // Every turn of the job, the one that brought Carol's answer too.
     for turn in [&job, &resumed] {
         let turn = of(&bob, turn);
@@ -1579,7 +1713,7 @@ async fn a_chat_page_says_which_turns_are_between_bots() {
     }
     assert_eq!(of(&bob, &job)["asked"][0]["job"], *helper);
     assert_eq!(of(&bob, &resumed)["reported"]["bot"], "c");
-    let Json(alice) = page("a", "tab-1").await.unwrap();
+    let alice = chat_page(&a, "a", "tab-1", 0).await;
     assert!(of(&alice, "t")["exchange"].is_null());
     assert_eq!(
         of(&alice, "t")["asked"],

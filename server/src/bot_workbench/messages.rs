@@ -293,7 +293,7 @@ pub fn steer_as(
     let Some((task, doing)) = interruption_target(c, bot, thread, author)? else {
         return Ok((prompt.to_owned(), None));
     };
-    crate::halt_tasks(c, &task, crate::STOP_REQUESTED, |_| {})?;
+    crate::halt_tasks(c, &task, crate::STOP_REQUESTED, |_| Ok(()))?;
     Ok((steering_prompt(&doing, prompt), Some(task)))
 }
 
@@ -1498,13 +1498,14 @@ pub(crate) fn hold_after_stop(c: &Connection, bot: &str, task: &str) -> rusqlite
               SELECT q.id FROM tasks t JOIN bot_messages current ON current.task_id=t.id
               JOIN tasks q ON q.bot_id=t.bot_id AND q.status='queued'
               JOIN bot_messages m ON m.task_id=q.id AND m.author IS current.author
-              WHERE t.id=?1 AND t.status='running' AND current.origin='user'
+              WHERE t.id=?1 AND t.bot_id=?2 AND t.status='running' AND current.origin IN ('user','report')
+              AND NOT EXISTS(SELECT 1 FROM delegations d WHERE d.task_id=t.id AND d.from_bot IS NOT NULL)
               AND m.continuation='queued' AND json_type(m.payload,'$.queued_prompt')='object'
               AND {}={})",
             threads::of("t.id"),
             threads::of("q.id")
         ),
-        [task],
+        params![task, bot],
     )?;
     Ok(())
 }
@@ -1666,7 +1667,8 @@ pub async fn edit_queued(
             )?;
             take_next(&tx, target, &task, &steering_prompt(&doing, ""))?;
             crate::halt_tasks(&tx, target, crate::STOP_REQUESTED, |id| {
-                stopped.push(id.to_owned())
+                stopped.push(id.to_owned());
+                Ok(())
             })?;
         }
     } else if edit.resume {

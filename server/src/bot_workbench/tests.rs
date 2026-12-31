@@ -1022,6 +1022,33 @@ async fn a_late_stop_cannot_cancel_the_next_worker_or_hold_its_queue() {
 }
 
 #[tokio::test]
+async fn stopping_a_report_or_its_source_pauses_the_same_queue() {
+    for target in ["source", "busy"] {
+        let (a, _d) = fixture();
+        let busy = hold_busy(&a);
+        let stopped = busy.subscribe();
+        a.db().execute_batch(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+             VALUES('source','b','request','completed','source');
+             UPDATE bot_messages SET origin='report' WHERE task_id='busy';
+             INSERT INTO delegations(task_id,parent_task,from_bot,hops) VALUES('busy','source',NULL,1);"
+        ).unwrap();
+        let mut msg = request("later");
+        msg.queue = true;
+        let sent = send(State(a.clone()), Path("b".into()), Json(msg))
+            .await
+            .unwrap();
+        let _ = crate::stop(State(a.clone()), Path(target.into()), HeaderMap::new())
+            .await
+            .unwrap();
+        assert!(*stopped.borrow());
+        let queue = messages::queued_in(&a.db(), "b", "", None).unwrap();
+        assert_eq!(queue[0]["task"], sent["task"]["id"]);
+        assert_eq!(queue[0]["held"], true, "stopped {target}");
+    }
+}
+
+#[tokio::test]
 async fn stop_holds_only_pending_corrections_in_this_chat_until_explicit_resume() {
     let (a, _d) = fixture();
     let busy = hold_busy(&a);
@@ -1109,6 +1136,15 @@ async fn stop_holds_only_pending_corrections_in_this_chat_until_explicit_resume(
     let before = messages::queued_in(&a.db(), "b", "", None).unwrap();
     assert_eq!(before.len(), 2);
     assert!(before.iter().all(|row| row["held"] == true));
+    let Json(bots) = list(State(a.clone())).await.unwrap();
+    assert_eq!(
+        bots["bots"][0]["working"], false,
+        "paused messages wait for the user"
+    );
+    a.db()
+        .execute("INSERT OR IGNORE INTO bot_metadata(bot_id) VALUES('b')", [])
+        .unwrap();
+    assert_eq!(fleet::others(&a.db(), "peer").unwrap()[0]["busy"], false);
     let _ = stop_busy().await.unwrap();
     assert_eq!(messages::queued_in(&a.db(), "b", "", None).unwrap(), before);
 }
