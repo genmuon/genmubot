@@ -2042,12 +2042,7 @@ fn team_redirect_uris_and_https_stdio_validation_match_server_limits() {
 fn connections_banner_shows_live_featured_icons_and_opens_detail_on_press() {
     let mut s = state("github");
     select(&mut s, None);
-    let mut rt = Runtime::new(
-        s,
-        crate::view::view,
-        (1180.0, 800.0),
-        Env::new(false, 1.0),
-    );
+    let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
     rt.settle_all();
     rt.frame(0.0);
     assert!(rt.find("connection-banner").is_some());

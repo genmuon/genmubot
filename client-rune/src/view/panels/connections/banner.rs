@@ -235,8 +235,7 @@ pub(super) fn view(all: &[Value], k: &Kit, width: f32) -> Option<El> {
             crate::theme::accent_line(k, k.c.bg_accent.alpha(if k.dark { 0.30 } else { 0.22 })),
         )
     } else if crate::theme::is_clay(k) {
-        crate::theme::raised_on(k, shell, start)
-            .linear_gradient(2.18, [(0.0, start), (1.0, end)])
+        crate::theme::raised_on(k, shell, start).linear_gradient(2.18, [(0.0, start), (1.0, end)])
     } else {
         let light = if k.dark { 0.22 } else { 0.85 };
         shell.border_gradient(
@@ -246,10 +245,5 @@ pub(super) fn view(all: &[Value], k: &Kit, width: f32) -> Option<El> {
         )
     };
 
-    Some(
-        shell
-            .child(mosaic_glow)
-            .child(corner_glow)
-            .child(content),
-    )
+    Some(shell.child(mosaic_glow).child(corner_glow).child(content))
 }
