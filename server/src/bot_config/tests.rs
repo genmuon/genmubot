@@ -662,7 +662,9 @@ async fn delete_with_files_removes_only_the_managed_workspace_and_is_retriable()
     a.virtual_browser.shutdown_all().await;
     let cookies = |bot: &str| a.virtual_browser.bot_profile_dir(bot).unwrap();
     assert!(!cookies("erase").exists());
-    assert!(cookies("keep").join("storage.json").is_file());
+    assert!(cookies("keep").join("storage.bin").is_file());
+    assert!(cookies("keep").join("storage.key").is_file());
+    assert!(!cookies("keep").join("storage.json").exists());
     // Nor does anything it said stay behind outside its folder.
     assert!(gone.iter().all(|dir| !dir.exists()));
     assert!(stay.iter().all(|dir| dir.join("copy").is_file()));

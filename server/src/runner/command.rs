@@ -242,6 +242,7 @@ pub(super) fn pipe_prompt(provider: &str, bridged: bool, args: &mut Vec<String>)
 #[derive(Default)]
 pub(super) struct Walls {
     pub(super) paths: Vec<PathBuf>,
+    pub(super) plugin: Option<PathBuf>,
     /// The owner's Bots' shared projects folder (`space::root::PROJECTS`), writable below Full.
     pub(super) shared: Option<PathBuf>,
     pub(super) hosts: Vec<String>,

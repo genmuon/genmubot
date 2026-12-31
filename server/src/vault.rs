@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path as FsPath, PathBuf},
 };
 use uuid::Uuid;
@@ -775,6 +775,116 @@ pub struct Vault {
     items: Items,
 }
 
+/// Read only a regular file, without following a replaced key or payload.
+fn open_private(path: &FsPath) -> io::Result<Option<fs::File>> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    if path.is_symlink() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(Some(file))
+}
+
+pub(crate) fn read_private(path: &FsPath) -> io::Result<Option<Vec<u8>>> {
+    let Some(mut file) = open_private(path)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+pub(crate) fn open_payload<'a>(
+    base: &FsPath,
+    domain: &str,
+    sealed: &'a mut [u8],
+) -> Result<&'a [u8], ApiError> {
+    if sealed.len() < NONCE_LEN {
+        return Err(unavailable());
+    }
+    let (nonce, contents) = sealed.split_at_mut(NONCE_LEN);
+    let nonce = Nonce::try_assume_unique_for_key(nonce).map_err(|_| unavailable())?;
+    let contents = file_key(base, false)?
+        .open_in_place(nonce, Aad::from(domain.as_bytes()), contents)
+        .map_err(|_| unavailable())?;
+    Ok(contents)
+}
+
+fn file_key(base: &FsPath, create: bool) -> Result<LessSafeKey, ApiError> {
+    let path = base.with_extension("key");
+    let bytes = match open_private(&path).map_err(|_| unavailable())? {
+        Some(mut file) => {
+            let mut bytes = [0; 32];
+            if file.metadata().map_err(|_| unavailable())?.len() != bytes.len() as u64 {
+                return Err(unavailable());
+            }
+            file.read_exact(&mut bytes).map_err(|_| unavailable())?;
+            bytes
+        }
+        None if create => {
+            let mut bytes = [0; 32];
+            SystemRandom::new()
+                .fill(&mut bytes)
+                .map_err(|_| unavailable())?;
+            let mut file = tempfile::NamedTempFile::new_in(path.parent().ok_or_else(unavailable)?)
+                .map_err(|_| unavailable())?;
+            file.write_all(&bytes)
+                .and_then(|()| file.as_file().sync_all())
+                .map_err(|_| unavailable())?;
+            file.persist_noclobber(&path).map_err(|_| unavailable())?;
+            #[cfg(unix)]
+            fs::File::open(path.parent().ok_or_else(unavailable)?)
+                .and_then(|dir| dir.sync_all())
+                .map_err(|_| unavailable())?;
+            bytes
+        }
+        None => return Err(unavailable()),
+    };
+    Ok(LessSafeKey::new(
+        UnboundKey::new(&AES_256_GCM, &bytes).map_err(|_| unavailable())?,
+    ))
+}
+
+pub(crate) fn prepare_sealed(
+    base: &FsPath,
+    domain: &str,
+    mut sealed: Vec<u8>,
+) -> Result<tempfile::NamedTempFile, ApiError> {
+    let mut nonce = [0; NONCE_LEN];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| unavailable())?;
+    file_key(base, true)?
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(domain.as_bytes()),
+            &mut sealed,
+        )
+        .map_err(|_| unavailable())?;
+    let path = base.with_extension("bin");
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().ok_or_else(unavailable)?)
+        .map_err(|_| unavailable())?;
+    file.write_all(&nonce)
+        .and_then(|()| file.write_all(&sealed))
+        .and_then(|()| file.as_file().sync_all())
+        .map_err(|_| unavailable())?;
+    Ok(file)
+}
+
 impl Vault {
     pub fn open_personal(data: &FsPath) -> Result<Self, ApiError> {
         Self::open(personal_path(data), PERSONAL_DOMAIN)
@@ -795,51 +905,14 @@ impl Vault {
             domain,
             items: BTreeMap::new(),
         };
-        let mut sealed = match fs::read(store.base.with_extension("bin")) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(store),
-            Err(_) => return Err(unavailable()),
+        let Some(mut sealed) =
+            read_private(&store.base.with_extension("bin")).map_err(|_| unavailable())?
+        else {
+            return Ok(store);
         };
-        if sealed.len() < NONCE_LEN {
-            return Err(unavailable());
-        }
-        let (nonce, contents) = sealed.split_at_mut(NONCE_LEN);
-        let nonce = Nonce::try_assume_unique_for_key(nonce).map_err(|_| unavailable())?;
-        let contents = store
-            .key(false)?
-            .open_in_place(nonce, Aad::from(domain.as_bytes()), contents)
-            .map_err(|_| unavailable())?;
+        let contents = open_payload(&store.base, domain, &mut sealed)?;
         store.items = serde_json::from_slice(contents).map_err(|_| unavailable())?;
         Ok(store)
-    }
-
-    fn key(&self, create: bool) -> Result<LessSafeKey, ApiError> {
-        let path = self.base.with_extension("key");
-        let bytes: [u8; 32] = match fs::read(&path) {
-            Ok(bytes) => bytes.try_into().map_err(|_| unavailable())?,
-            Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
-                let mut bytes = [0; 32];
-                SystemRandom::new()
-                    .fill(&mut bytes)
-                    .map_err(|_| unavailable())?;
-                let mut file =
-                    tempfile::NamedTempFile::new_in(path.parent().ok_or_else(unavailable)?)
-                        .map_err(|_| unavailable())?;
-                file.write_all(&bytes)
-                    .and_then(|()| file.as_file().sync_all())
-                    .map_err(|_| unavailable())?;
-                file.persist_noclobber(&path).map_err(|_| unavailable())?;
-                #[cfg(unix)]
-                fs::File::open(path.parent().ok_or_else(unavailable)?)
-                    .and_then(|dir| dir.sync_all())
-                    .map_err(|_| unavailable())?;
-                bytes
-            }
-            Err(_) => return Err(unavailable()),
-        };
-        Ok(LessSafeKey::new(
-            UnboundKey::new(&AES_256_GCM, &bytes).map_err(|_| unavailable())?,
-        ))
     }
 
     fn persist(&self) -> Result<(), ApiError> {
@@ -850,26 +923,11 @@ impl Vault {
     }
 
     fn prepare_payload(&self) -> Result<tempfile::NamedTempFile, ApiError> {
-        let mut sealed = serde_json::to_vec(&self.items).map_err(|_| unavailable())?;
-        let mut nonce = [0; NONCE_LEN];
-        SystemRandom::new()
-            .fill(&mut nonce)
-            .map_err(|_| unavailable())?;
-        self.key(true)?
-            .seal_in_place_append_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(self.domain.as_bytes()),
-                &mut sealed,
-            )
-            .map_err(|_| unavailable())?;
-        let path = self.base.with_extension("bin");
-        let mut file = tempfile::NamedTempFile::new_in(path.parent().ok_or_else(unavailable)?)
-            .map_err(|_| unavailable())?;
-        file.write_all(&nonce)
-            .and_then(|()| file.write_all(&sealed))
-            .and_then(|()| file.as_file().sync_all())
-            .map_err(|_| unavailable())?;
-        Ok(file)
+        prepare_sealed(
+            &self.base,
+            self.domain,
+            serde_json::to_vec(&self.items).map_err(|_| unavailable())?,
+        )
     }
 
     pub fn list(&self, owner: &str) -> Vec<Value> {

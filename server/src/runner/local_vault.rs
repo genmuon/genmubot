@@ -43,7 +43,24 @@ pub(super) fn boundary(
     access: Access,
     keyed: bool,
 ) -> Result<Option<Boundary>, &'static str> {
-    if !local || access == Access::Full {
+    if !local {
+        return Ok(None);
+    }
+    if crate::isolate_workspaces() {
+        // Keep provider-specific restrictions below. A full-access run still
+        // receives only its own workspace, state and delegated credentials.
+        if !Path::new(BWRAP).is_file() {
+            return Err("Workspace isolation requires Bubblewrap");
+        }
+        if access == Access::Full {
+            return match provider {
+                "codex" | "claude" | "opencode" | "gemini" | "antigravity" | "cursor" => {
+                    Ok(Some(Boundary::Bubblewrap))
+                }
+                _ => Err("Unsupported isolated runtime"),
+            };
+        }
+    } else if access == Access::Full {
         return Ok(None);
     }
     match provider {
@@ -53,8 +70,12 @@ pub(super) fn boundary(
         }
         // Codex's Linux sandbox masks the whole denied subtree, including a read-only
         // exception under it. Open a private read-only view outside that subtree.
-        "codex" if !(cfg!(target_os = "linux") && keyed) => Ok(Some(Boundary::Native)),
-        "claude" if access == Access::Workspace => Ok(Some(Boundary::Native)),
+        "codex" if !crate::isolate_workspaces() && !(cfg!(target_os = "linux") && keyed) => {
+            Ok(Some(Boundary::Native))
+        }
+        "claude" if access == Access::Workspace && !crate::isolate_workspaces() => {
+            Ok(Some(Boundary::Native))
+        }
         "opencode" | "claude" if cfg!(target_os = "macos") && Path::new(SANDBOX_EXEC).is_file() => {
             Ok(Some(Boundary::Seatbelt))
         }
@@ -275,7 +296,7 @@ where
         Ok(Some(boundary)) => boundary,
         Err(message) => return Err(message.to_owned()),
     };
-    if initial != Boundary::Native && provider != "codex" {
+    if access == Access::Full || (initial != Boundary::Native && provider != "codex") {
         return Ok(Some(initial));
     }
     match check_native().await {
@@ -307,6 +328,7 @@ where
 /// MCP proxy reads). Nor can it reach Genmubot's own API on these loopback `api_ports`, which
 /// trusts local callers as the owner; its MCP proxy talks to the turn's own listener instead.
 pub(super) struct Writes<'a> {
+    pub(super) isolated_home: Option<&'a Path>,
     pub(super) state_dirs: Vec<PathBuf>,
     pub(super) state_prefixes: Vec<PathBuf>,
     pub(super) project: &'a Path,
@@ -334,12 +356,15 @@ pub(super) fn command(
     own: Option<(&Path, &Path)>,
     machine_data: Option<(&Path, &Path)>,
     writes: Option<Writes>,
-) -> (PathBuf, Vec<OsString>) {
+) -> Result<(PathBuf, Vec<OsString>), String> {
     debug_assert!(
         boundary.is_none_or(|b| !b.is_fallback() || writes.is_some()),
         "OS-sandbox fallback must always pass full Writes restrictions"
     );
-    match boundary.zip(root) {
+    if boundary.is_some() && root.is_none() {
+        return Err("Missing sandbox root".into());
+    }
+    Ok(match boundary.zip(root) {
         Some((Boundary::Seatbelt | Boundary::SeatbeltFallback, root)) => {
             let (protected, lease) =
                 machine_data.map_or((root, None), |(data, lease)| (data, Some(lease)));
@@ -352,11 +377,11 @@ pub(super) fn command(
             )
         }
         Some((Boundary::Bubblewrap | Boundary::BubblewrapFallback, root)) => {
-            let writes = writes.expect("Bubblewrap needs the rules for what the run may write");
-            bubblewrap(program, root, own, writes)
+            let writes = writes.ok_or("Missing workspace rules")?;
+            bubblewrap(program, root, own, writes)?
         }
         _ => (program, Vec::new()),
-    }
+    })
 }
 
 /// Mounts `path` at the same place inside the sandbox.
@@ -369,10 +394,11 @@ fn bubblewrap(
     root: &Path,
     own: Option<(&Path, &Path)>,
     writes: Writes,
-) -> (PathBuf, Vec<OsString>) {
+) -> Result<(PathBuf, Vec<OsString>), String> {
     let root_real = real_path(root);
-    let data = root_real
-        .parent()
+    let data = writes
+        .isolated_home
+        .or_else(|| root_real.parent())
         .filter(|dir| dir.is_dir())
         .map(Path::to_path_buf);
     let project_real = real_path(writes.project);
@@ -393,12 +419,45 @@ fn bubblewrap(
         "/proc",
         "--dev",
         "/dev",
-        "--bind",
-        "/tmp",
-        "/tmp",
     ]
     .map(Into::into)
     .into();
+
+    if let Some(home) = writes.isolated_home {
+        // A redirected state directory must never grant a bind of its new target.
+        if data.is_none()
+            || !root_real.starts_with(home)
+            || root != root_real
+            || writes.project != project_real
+            || !project_real.is_dir()
+            || shared_real
+                .iter()
+                .map(PathBuf::as_path)
+                .ne(writes.shared.iter().copied())
+            || state_dirs != writes.state_dirs
+            || state_prefixes != writes.state_prefixes
+            || readable
+                .iter()
+                .map(PathBuf::as_path)
+                .ne(writes.readable_files.iter().copied())
+            || own
+                .is_some_and(|(source, _)| !source.starts_with(root) || real_path(source) != source)
+        {
+            return Err("Cannot isolate redirected workspace paths".into());
+        }
+        for state in &state_dirs {
+            if state.starts_with(home) && !state.exists() {
+                crate::service::private_dir(std::fs::DirBuilder::new().recursive(true))
+                    .create(state)
+                    .map_err(|_| "Cannot prepare provider state")?;
+            }
+        }
+        // Neither a sibling's files created after launch nor its temporary
+        // configuration can appear in this mount namespace.
+        args.extend(["--tmpfs", "/tmp", "--tmpfs", "/var/tmp"].map(OsString::from));
+    } else {
+        bind(&mut args, "--bind", Path::new("/tmp"));
+    }
 
     let under_data = |path: &Path| data.as_deref().is_some_and(|d| path.starts_with(d));
 
@@ -428,7 +487,32 @@ fn bubblewrap(
     // only this turn's read-only vault, lease/key files, own project (if nested), and CLI state.
     if let Some(data_dir) = &data {
         args.extend(["--tmpfs".into(), data_dir.as_path().into()]);
-        if project_real.starts_with(data_dir) && project_real.is_dir() {
+        if let Some(home) = writes.isolated_home {
+            args.extend(["--tmpfs".into(), home.join(".cache").into_os_string()]);
+            // The account's installed executables are shared. Never follow a
+            // redirected install root into a workspace or the service database.
+            for dir in [
+                ".local/bin",
+                ".local/lib",
+                ".local/share/claude",
+                ".local/share/agent",
+                ".opencode/bin",
+            ] {
+                let path = home.join(dir);
+                if path.is_dir() && real_path(&path) == path {
+                    bind(&mut args, "--ro-bind", &path);
+                }
+            }
+            for file in &state_prefixes {
+                if file.starts_with(home) && file.is_file() {
+                    bind(&mut args, "--bind", file);
+                }
+            }
+        }
+        if (project_real.starts_with(data_dir)
+            || (writes.isolated_home.is_some() && project_real.starts_with("/tmp")))
+            && project_real.is_dir()
+        {
             let flag = if writes.write_project {
                 "--bind"
             } else {
@@ -455,7 +539,9 @@ fn bubblewrap(
             args.extend(["--ro-bind".into(), source.into(), target.into()]);
         }
         for file in &readable {
-            if file.starts_with(data_dir) && file.is_file() {
+            if (file.starts_with(data_dir) && file.is_file())
+                || (writes.isolated_home.is_some() && file.starts_with("/tmp") && file.exists())
+            {
                 bind(&mut args, "--ro-bind", file);
             }
         }
@@ -500,7 +586,7 @@ fn bubblewrap(
     }
 
     args.extend(["--".into(), program.into()]);
-    (BWRAP.into(), args)
+    Ok((BWRAP.into(), args))
 }
 
 fn seatbelt(
@@ -727,6 +813,7 @@ mod tests {
         let tool_port = tool.local_addr().unwrap().port().to_string();
         let run = |workspace: bool| {
             let writes = Writes {
+                isolated_home: None,
                 state_dirs: vec![state.clone(), home.join("Library/Caches")],
                 state_prefixes: Vec::new(),
                 project: project.as_path(),
@@ -850,7 +937,8 @@ mod tests {
             Some((&own, &own)),
             Some((&data, &lease)),
             None,
-        );
+        )
+        .unwrap();
         let output = Command::new(program)
             .args(args)
             .args([
@@ -1229,6 +1317,7 @@ mod tests {
 
         let run = |write_project: bool| {
             let writes = Writes {
+                isolated_home: None,
                 state_dirs: vec![state_dir.clone()],
                 state_prefixes: vec![home.join(".claude.json")],
                 project: project.as_path(),
@@ -1245,7 +1334,8 @@ mod tests {
                 Some((&own, &own)),
                 None,
                 Some(writes),
-            );
+            )
+            .unwrap();
             Command::new(program)
                 .args(args)
                 .args([
@@ -1304,6 +1394,39 @@ mod tests {
         assert!(!project.join("written").exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_isolated_launch_rejects_a_redirected_provider_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap();
+        let project = home.join("project");
+        let data = home.join("data");
+        let state = home.join("state");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(&data).unwrap();
+        std::os::unix::fs::symlink(&data, &state).unwrap();
+        let writes = Writes {
+            isolated_home: Some(&home),
+            state_dirs: vec![state],
+            state_prefixes: Vec::new(),
+            project: &project,
+            write_project: true,
+            shared: vec![],
+            hidden: &[],
+            readable_files: vec![],
+            api_ports: Vec::new(),
+        };
+        assert!(super::command(
+            Some(Boundary::Bubblewrap),
+            "/bin/sh".into(),
+            Some(&data),
+            None,
+            None,
+            Some(writes)
+        )
+        .is_err());
+    }
+
     #[test]
     fn bubblewrap_fallback_masks_data_and_restricts_writes() {
         let fixture = tempfile::tempdir().unwrap();
@@ -1325,6 +1448,7 @@ mod tests {
 
         let build = |write_project: bool| {
             let writes = Writes {
+                isolated_home: None,
                 state_dirs: Vec::new(),
                 state_prefixes: Vec::new(),
                 project: project.as_path(),
@@ -1342,6 +1466,7 @@ mod tests {
                 None,
                 Some(writes),
             )
+            .unwrap()
         };
 
         let has_seq = |args: &[OsString], expected: &[&OsStr]| {
@@ -1421,6 +1546,7 @@ mod tests {
         fs::write(&lease_file, "lease-token").unwrap();
         let hidden = super::super::protected_paths(&data, &workspaces, &project).unwrap();
         let writes = Writes {
+            isolated_home: None,
             state_dirs: vec![sessions_a.clone()],
             state_prefixes: Vec::new(),
             project: project.as_path(),
@@ -1437,7 +1563,8 @@ mod tests {
             None,
             None,
             Some(writes),
-        );
+        )
+        .unwrap();
         let output = Command::new(program)
             .args(args)
             .args([
@@ -1485,6 +1612,7 @@ mod tests {
         fs::write(&creds_file, r#"{"token":"secret"}"#).unwrap();
         let hidden = super::super::protected_paths(&data, &workspaces, &project).unwrap();
         let writes = Writes {
+            isolated_home: None,
             state_dirs: vec![sessions_a.clone()],
             state_prefixes: Vec::new(),
             project: project.as_path(),
@@ -1501,7 +1629,8 @@ mod tests {
             None,
             None,
             Some(writes),
-        );
+        )
+        .unwrap();
         let output = Command::new(program)
             .args(args)
             .args([
@@ -1655,6 +1784,99 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires unprivileged user namespaces and Bubblewrap"]
+    fn isolated_linux_concurrent_workspaces() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap();
+        let data = home.join(".genmubot/data");
+        let vault = data.join("vault-runs");
+        let bots = home.join("Bot");
+        let shared = home.join("Projects");
+        let secret = data.join("credentials.json");
+        let temporary = tempfile::NamedTempFile::new().unwrap();
+        for folder in [&vault, &bots, &shared] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(&secret, "private").unwrap();
+        let launch = |id: &str, peer: &str| {
+            let project = bots.join(id);
+            let own = vault.join(id);
+            let state = data.join("api-sessions").join(id);
+            for dir in [&project, &own, &state] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            std::fs::write(own.join("key"), id).unwrap();
+            let writes = Writes {
+                isolated_home: Some(&home),
+                state_dirs: vec![state.clone()],
+                state_prefixes: vec![],
+                project: &project,
+                write_project: true,
+                shared: vec![&shared],
+                hidden: &[],
+                readable_files: vec![],
+                api_ports: vec![],
+            };
+            let (program, args) =
+                bubblewrap("/bin/sh".into(), &vault, Some((&own, &own)), writes).unwrap();
+            Command::new(program)
+                .args(args)
+                .args([
+                    "-ec",
+                    r#"
+                echo ready
+                read -r gate
+                test "$(cat "$own/key")" = "$id"
+                test ! -e "$secret"
+                test ! -e "$temporary"
+                test ! -e "$vault/$peer/key"
+                test ! -e "$bots/$peer"
+                test ! -e "$bots/late"
+                echo ok > "$project/ok"
+                echo ok > "$shared/$id"
+                echo ok > "$state/ok"
+                if touch "$own/new" 2>/dev/null; then exit 1; fi
+            "#,
+                ])
+                .env("id", id)
+                .env("peer", peer)
+                .env("secret", &secret)
+                .env("temporary", temporary.path())
+                .env("own", own)
+                .env("vault", &vault)
+                .env("bots", &bots)
+                .env("project", project)
+                .env("shared", &shared)
+                .env("state", state)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let mut children = [launch("a", "b"), launch("b", "a")];
+        for child in &mut children {
+            use std::io::BufRead;
+            let mut ready = String::new();
+            std::io::BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut ready)
+                .unwrap();
+            assert_eq!(ready, "ready\n");
+        }
+        std::fs::create_dir(bots.join("late")).unwrap();
+        for mut child in children {
+            child.stdin.as_mut().unwrap().write_all(b"go\n").unwrap();
+            assert!(child.wait().unwrap().success());
+        }
+        for id in ["a", "b"] {
+            assert!(bots.join(id).join("ok").is_file());
+            assert!(shared.join(id).is_file());
         }
     }
 }

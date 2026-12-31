@@ -1,4 +1,4 @@
-//! Async Chrome DevTools Protocol (CDP) client over `tokio-tungstenite` WebSocket.
+//! Async Chrome DevTools Protocol client over a private pipe or WebSocket.
 //!
 //! Supports flat-session multiplexing (`sessionId` per isolated `BrowserContext` / target),
 //! normalized `0.0..=1.0` input dispatch mapped to a `1280x800` viewport, SHA-256 screenshot
@@ -530,7 +530,51 @@ impl CdpClient {
                 .map_err(|_| CdpError::Timeout("connect".into()))?
                 .map_err(|e| CdpError::Connect(e.to_string()))?;
 
-        let (mut ws_sink, mut ws_read) = ws_stream.split();
+        let (sink, stream) = ws_stream.split();
+        Ok(Self::from_parts(sink, stream, timeout))
+    }
+
+    /// Chromium's debugging pipe frames JSON with NUL. Keep the same backpressure,
+    /// cancellation and session routing as the WebSocket transport.
+    pub(super) fn over_pipe(
+        reader: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+        writer: impl tokio::io::AsyncWrite + Unpin + Send + 'static,
+    ) -> Self {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+        let sink = futures_util::sink::unfold(writer, |mut writer, msg: Message| async move {
+            writer.write_all(&msg.into_data()).await?;
+            writer.write_all(&[0]).await?;
+            writer.flush().await?;
+            Ok::<_, std::io::Error>(writer)
+        });
+        let stream =
+            futures_util::stream::unfold(BufReader::new(reader), |mut reader| async move {
+                let mut frame = Vec::new();
+                let count = (&mut reader)
+                    .take(64 * 1024 * 1024 + 1)
+                    .read_until(0, &mut frame)
+                    .await
+                    .ok()?;
+                if count == 0 || frame.pop() != Some(0) {
+                    return None;
+                }
+                Some((
+                    String::from_utf8(frame).map(|json| Message::Text(json.into())),
+                    reader,
+                ))
+            });
+        Self::from_parts(sink, stream, DEFAULT_CDP_TIMEOUT)
+    }
+
+    fn from_parts<W, R, E>(sink: W, stream: R, timeout: Duration) -> Self
+    where
+        W: futures_util::Sink<Message> + Send + 'static,
+        W::Error: Send,
+        R: futures_util::Stream<Item = Result<Message, E>> + Send + 'static,
+        E: Send + 'static,
+    {
+        let mut ws_sink = Box::pin(sink);
+        let mut ws_read = Box::pin(stream);
         let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
@@ -656,11 +700,11 @@ impl CdpClient {
         })
         .abort_handle();
 
-        Ok(Self {
+        Self {
             transport,
             shutdown_tx,
             tasks: Mutex::new(vec![writer_handle, reader_handle]),
-        })
+        }
     }
 
     pub fn is_closed(&self) -> bool {

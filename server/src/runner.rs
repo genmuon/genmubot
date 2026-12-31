@@ -903,7 +903,7 @@ fn os_sandbox_writes<'a>(
     api_sessions_dir: Option<&'a Path>,
     gemini_sessions: Option<&Path>,
 ) -> Option<local_vault::Writes<'a>> {
-    let (state_dirs, state_prefixes) = if let Some(sessions_dir) = api_sessions_dir {
+    let (mut state_dirs, state_prefixes) = if let Some(sessions_dir) = api_sessions_dir {
         vault_boundary?;
         (vec![sessions_dir.to_path_buf()], Vec::new())
     } else {
@@ -952,6 +952,13 @@ fn os_sandbox_writes<'a>(
                 }
                 (dirs, prefixes)
             }
+            "cursor" if crate::isolate_workspaces() => {
+                let home = launch.profile.cli_home();
+                (
+                    vec![home.join(".cursor"), home.join(".config/cursor")],
+                    Vec::new(),
+                )
+            }
             "opencode" => {
                 let cli_home = launch.profile.cli_home();
                 let mut dirs = vec![
@@ -969,7 +976,12 @@ fn os_sandbox_writes<'a>(
             _ => return None,
         }
     };
-    let write_project = launch.access == Access::Workspace;
+    let isolated_home = crate::isolate_workspaces().then(|| launch.profile.cli_home());
+    if let Some(home) = isolated_home {
+        // Other providers' caches are not part of this turn's authorization.
+        state_dirs.retain(|dir| dir != &home.join(".cache") && dir != &home.join("Library/Caches"));
+    }
+    let write_project = launch.access != Access::ReadOnly;
     let shared = if write_project {
         walls.writable().map(PathBuf::as_path).collect()
     } else {
@@ -985,7 +997,11 @@ fn os_sandbox_writes<'a>(
             readable_files.push(key.0.as_path());
         }
     }
+    if let Some(plugin) = &walls.plugin {
+        readable_files.push(plugin);
+    }
     Some(local_vault::Writes {
+        isolated_home,
         state_dirs,
         state_prefixes,
         project,
@@ -1439,6 +1455,26 @@ impl Walls {
         asks: bool,
         use_api_bridge: bool,
     ) -> Result<(), String> {
+        if crate::isolate_workspaces() && launch.run.is_none() {
+            let home = launch.profile.cli_home();
+            let data = launch.data.canonicalize().map_err(|_| PROJECT_MISSING)?;
+            let bots = launch
+                .workspaces
+                .canonicalize()
+                .map_err(|_| PROJECT_MISSING)?;
+            if !vault_boundary.is_some_and(local_vault::Boundary::is_bubblewrap)
+                || !home.is_absolute()
+                || home.canonicalize().ok().as_deref() != Some(home)
+                || !data.starts_with(home)
+                || !bots.starts_with(home)
+                || bots.starts_with(project)
+                || data.starts_with(project)
+                || project.starts_with(&data)
+                || (project.starts_with(&bots) && launch.managed_project != Some(project))
+            {
+                return Err("Cannot isolate this workspace".into());
+            }
+        }
         // Antigravity uses the normal per-project OS boundary on both kinds of Mac.
         if launch.scoped_desktop_profile.is_none() || launch.provider == "antigravity" {
             self.paths = protected_paths(launch.data, launch.workspaces, project)?;
@@ -1737,7 +1773,7 @@ async fn run_warm_codex_unix(
                     None,
                     None,
                 ),
-            );
+            )?;
             let mut command = Command::from(
                 unsandboxed(launch.app, &program)
                     .map_err(|error| format!("Cannot prepare this workload: {error}"))?,
@@ -2374,6 +2410,7 @@ async fn run_cold(
                             lease,
                             launch.run.is_some(),
                         )?);
+                        walls.plugin = cursor_plugin.as_ref().map(|dir| dir.path().to_owned());
                     } else {
                         notice = Some("cursor_plugin_unavailable");
                     }
@@ -2548,7 +2585,7 @@ async fn run_cold(
                     local_api_sessions.as_deref(),
                     gemini_sessions.as_deref(),
                 ),
-            );
+            )?;
             unsandboxed(launch.app, &program).map(|mut command| {
                 command.args(boundary);
                 (command, false, false)

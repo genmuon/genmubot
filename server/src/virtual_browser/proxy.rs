@@ -37,7 +37,7 @@ pub struct EgressProxy {
 
 impl EgressProxy {
     pub async fn start() -> Result<Self, std::io::Error> {
-        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+        let listener = TcpListener::bind((crate::auxiliary_loopback(), 0)).await?;
         let addr = listener.local_addr()?;
         let (open, mut closed) = watch::channel(());
         let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
