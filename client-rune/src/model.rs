@@ -2133,6 +2133,7 @@ impl State {
         self.background.clear();
     }
     pub(crate) fn begin_chat_view(&mut self) -> u64 {
+        self.clear_compact_notice();
         self.pending_drop = None;
         self.island_dock.glance.change_view();
         self.motion.landing.clear();
@@ -4049,6 +4050,17 @@ impl State {
         }
         true
     }
+    // The toast translates the key at render time. The active language can
+    // change between posting the task and receiving its completion.
+    pub(crate) const COMPACT_NOTICE: &str = "正在压缩上下文…";
+
+    pub(crate) fn clear_compact_notice(&mut self) {
+        self.pending_compact_task = None;
+        if self.notice.as_deref() == Some(Self::COMPACT_NOTICE) {
+            self.notice = None;
+        }
+    }
+
     pub(crate) fn compact_running(&self) -> bool {
         (self.handoff_in_flight.is_some() && !self.handoff_is_fork)
             || self
