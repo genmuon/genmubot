@@ -2060,3 +2060,84 @@ fn team_redirect_uris_and_https_stdio_validation_match_server_limits() {
     add(&mut s);
     assert!(s.actions.is_empty() && s.connections.error.is_some());
 }
+
+#[test]
+fn connections_banner_shows_live_featured_icons_and_opens_detail_on_press() {
+    let mut s = state("github");
+    select(&mut s, None);
+    let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(rt.find("connection-banner").is_some());
+    assert!(rt.find("connection-banner-app-github").is_some());
+    assert!(rt.find("connection-banner-app-notion").is_some());
+    // Apps not present in the catalog never appear in the banner.
+    assert!(rt.find("connection-banner-app-slack").is_none());
+
+    // Clicking a banner icon opens that connector's detail view.
+    tap(&mut rt, "connection-banner-app-notion");
+    assert_eq!(rt.state.connections.selected.as_deref(), Some("notion"));
+    assert!(rt.find("connection-banner").is_none());
+
+    // Going back restores the banner; drilling into a category or searching hides it.
+    select(&mut rt.state, None);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(rt.find("connection-banner").is_some());
+    rt.state.connections.category = Some("代码".into());
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(rt.find("connection-banner").is_none());
+    rt.state.connections.category = None;
+    rt.state
+        .edits
+        .insert(SEARCH.into(), TextEdit::new("github"));
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(rt.find("connection-banner").is_none());
+
+    // Compact phone width also renders clickable banner icons.
+    let mut phone = state("github");
+    select(&mut phone, None);
+    let mut phone_rt = Runtime::new(
+        phone,
+        crate::view::view,
+        (390.0, 844.0),
+        Env::new(false, 1.0),
+    );
+    phone_rt.settle_all();
+    phone_rt.frame(0.0);
+    assert!(phone_rt.find("connection-banner").is_some());
+    tap(&mut phone_rt, "connection-banner-app-github");
+    assert_eq!(
+        phone_rt.state.connections.selected.as_deref(),
+        Some("github")
+    );
+}
+
+#[test]
+fn connections_banner_skips_closed_apps_but_keeps_disconnect_available() {
+    let mut s = state("github");
+    select(&mut s, None);
+    for app in s.boot["connectors"].as_array_mut().unwrap() {
+        if app["id"] != "notion" {
+            app["policy"] = json!("closed");
+        }
+    }
+    let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(rt.find("connection-banner-app-notion").is_some());
+    assert!(rt.find("connection-banner-app-github").is_none());
+    assert!(rt.find("connection-banner-app-google_play").is_none());
+
+    for app in rt.state.boot["connectors"].as_array_mut().unwrap() {
+        app["policy"] = json!("closed");
+    }
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(rt.find("connection-banner").is_none());
+    tap(&mut rt, "connection-on-google_play");
+    tap(&mut rt, "connection-more-trigger");
+    assert!(rt.find("connection-disconnect").is_some());
+}
