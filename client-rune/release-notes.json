@@ -1,6 +1,7 @@
 {
   "next": [],
   "dates": {
+    "1.0.27": "2026-12-31",
     "1.0.26": "2026-12-30",
     "1.0.25": "2026-12-29",
     "1.0.24": "2026-12-28",
@@ -29,6 +30,62 @@
     "1.0.1": "2026-12-11",
     "1.0.0": "2026-12-11"
   },
+  "1.0.27": [
+    {
+      "kind": "improvement",
+      "en": "Desktop Bots: Scroll through long replies in quick chat while the input box stays in place. Opening Settings from a Bot brings the workbench forward with Settings on top.",
+      "zh": "桌面 Bot：在快捷对话里上下滚动查看长回复时，输入框保持原位。从桌面 Bot 打开设置，工作台会回到前台，设置面板显示在最上层。",
+      "zh-Hant": "桌面 Bot：在快速對話中上下捲動查看長回覆時，輸入框會留在原位。從桌面 Bot 開啟設定時，工作台會回到前景，設定面板會顯示在最上層。",
+      "ja": "デスクトップ Bot：クイックチャットで長い返信をスクロールしても、入力欄は動きません。Bot から設定を開くと、ワークベンチが手前に戻り、その上に設定パネルが表示されます。",
+      "ko": "데스크톱 Bot：빠른 채팅에서 긴 답변을 스크롤해도 입력란은 제자리에 있습니다. Bot에서 설정을 열면 워크벤치가 앞으로 나오고 그 위에 설정 패널이 표시됩니다.",
+      "de": "Desktop-Bots: Beim Scrollen durch lange Antworten im Schnellchat bleibt das Eingabefeld an Ort und Stelle. Öffnen Sie die Einstellungen über einen Bot, erscheint die Werkbank im Vordergrund mit den Einstellungen darüber.",
+      "es": "Bots de escritorio: El campo de texto se queda fijo al recorrer respuestas largas en el chat rápido. Si abres los ajustes desde un Bot, el banco de trabajo pasa al frente con los ajustes encima.",
+      "fr": "Bots de bureau : La zone de saisie reste fixe quand vous faites défiler une longue réponse dans le chat rapide. Si vous ouvrez les réglages depuis un Bot, l’atelier revient au premier plan avec les réglages au-dessus.",
+      "id": "Bot desktop: Kolom input tetap di tempat saat Anda menggulir balasan panjang di obrolan cepat. Saat Anda membuka Pengaturan dari Bot, meja kerja muncul di depan dengan panel Pengaturan di atasnya.",
+      "it": "Bot sul desktop: Il campo di testo resta fermo mentre scorri le risposte lunghe nella chat rapida. Se apri le impostazioni da un Bot, il banco di lavoro torna in primo piano con le impostazioni in sovrimpressione.",
+      "nl": "Desktopbots: Het invoerveld blijft op zijn plek als je in de snelle chat door lange antwoorden scrolt. Open je Instellingen vanuit een Bot, dan komt de werkbank naar voren met de instellingen erbovenop.",
+      "pl": "Boty na pulpicie: Pole tekstowe pozostaje na miejscu podczas przewijania długich odpowiedzi w szybkim czacie. Gdy otworzysz ustawienia z poziomu Bota, pulpit roboczy wróci na pierwszy plan z panelem ustawień na wierzchu.",
+      "pt": "Bots na área de trabalho: O campo de texto fica fixo enquanto você percorre respostas longas no chat rápido. Ao abrir as configurações pelo Bot, a bancada de trabalho volta ao primeiro plano com as configurações por cima.",
+      "ru": "Боты на рабочем столе: При прокрутке длинных ответов в быстром чате поле ввода остаётся на месте. Если открыть настройки из бота, рабочая панель выйдет на передний план, а поверх неё появятся настройки.",
+      "tr": "Masaüstü Botları: Hızlı sohbette uzun yanıtları kaydırırken yazı alanı sabit kalır. Bir Bottan Ayarlar’ı açtığınızda çalışma tezgâhı öne gelir ve ayarlar paneli üstte görünür."
+    },
+    {
+      "kind": "improvement",
+      "en": "Appearance: Even with the same colors, Flow catches the light along edges, Solid outlines cards with fine lines, and Clay gives buttons a raised shape.",
+      "zh": "外观：即使用同一套配色，也能看出三种质感的区别。流光的边缘带有高光，纯色用细线勾勒卡片，软陶的按钮微微凸起。",
+      "zh-Hant": "外觀：即使用相同的配色，也能看出三種質感的差異。流光的邊緣帶有亮光，純色以細線勾勒卡片，軟陶的按鈕微微凸起。",
+      "ja": "外観：同じ色でも質感の違いが際立ちます。フローは縁に光が差し、単色は細い線でカードを囲み、クレイはボタンがふっくらと浮き上がります。",
+      "ko": "모양：같은 색상에서도 세 가지 질감이 뚜렷하게 구분됩니다. 플로우는 가장자리가 빛나고, 단색은 얇은 선으로 카드를 두르며, 클레이는 버튼이 살짝 도드라집니다.",
+      "de": "Darstellung: Bei gleicher Farbwahl setzt „Fluss“ Lichtakzente an den Kanten, „Einfarbig“ umrahmt Karten mit feinen Linien und „Ton“ lässt Schaltflächen hervortreten.",
+      "es": "Apariencia: Con los mismos colores, Flujo ilumina los bordes, Sólido perfila las tarjetas con líneas finas y Arcilla da relieve a los botones.",
+      "fr": "Apparence : À couleurs égales, Flux ajoute des reflets sur les bords, Uni souligne les cartes d’un trait fin et Argile donne du relief aux boutons.",
+      "id": "Tampilan: Dengan warna yang sama, Alur memberi kilau di tepi, Solid membingkai kartu dengan garis tipis, dan Clay membuat tombol tampak menonjol.",
+      "it": "Aspetto: A parità di colori, Flusso illumina i bordi, Tinta unita delinea le schede con tratti sottili e Argilla dà rilievo ai pulsanti.",
+      "nl": "Uiterlijk: Bij dezelfde kleuren laat Flow de randen oplichten, geeft Effen kaarten een dunne omtrek en laat Klei knoppen iets omhoogkomen.",
+      "pl": "Wygląd: Przy tych samych kolorach Przepływ rozświetla krawędzie, Jednolity obrysowuje karty cienką linią, a Glina nadaje przyciskom wypukły kształt.",
+      "pt": "Aparência: Com as mesmas cores, Fluxo ilumina as bordas, Sólido contorna os cartões com linhas finas e Argila dá relevo aos botões.",
+      "ru": "Оформление: При одной и той же палитре «Поток» добавляет блики по краям, «Однотонная» обводит карточки тонкой линией, а «Глина» делает кнопки объёмными.",
+      "tr": "Görünüm: Aynı renklerle bile Akış kenarlara ışıltı katar, Düz renk kartları ince çizgilerle çevreler, Kil ise düğmelere kabartma görünümü verir."
+    },
+    {
+      "kind": "improvement",
+      "en": "Startup: The workbench opens in a ripple from the three dancing Bots. You can type right away, and reducing motion skips the animation.",
+      "zh": "启动动画：工作台从三个跳舞的 Bot 中间向四周展开，动画还没结束就能输入。开启减少动态效果后会跳过这段动画。",
+      "zh-Hant": "啟動動畫：工作台從三個跳舞的 Bot 中間向四周展開，動畫結束前就能輸入。開啟減少動態效果後會略過這段動畫。",
+      "ja": "起動時のアニメーション：踊る 3 体の Bot の中央からワークベンチが波紋のように広がります。すぐに入力でき、視差効果を減らす設定ではアニメーションを省略します。",
+      "ko": "시작 애니메이션：춤추는 세 Bot 사이에서 워크벤치가 물결처럼 펼쳐집니다. 곧바로 입력할 수 있으며 동작 줄이기를 켜면 애니메이션을 건너뜁니다.",
+      "de": "Start: Die Werkbank breitet sich von der Mitte der drei tanzenden Bots aus wie eine Welle. Sie können sofort tippen. Bei reduzierter Bewegung entfällt die Animation.",
+      "es": "Inicio: El banco de trabajo se despliega como una onda desde el centro de los tres Bots que bailan. Puedes escribir de inmediato. Si reduces el movimiento, se omite la animación.",
+      "fr": "Démarrage : L’atelier se déploie en onde depuis le centre des trois Bots qui dansent. Vous pouvez écrire immédiatement. La réduction des animations désactive cet effet.",
+      "id": "Saat memulai: Meja kerja terbuka seperti riak dari tengah tiga Bot yang menari. Anda dapat langsung mengetik. Animasi ini dilewati jika gerakan dikurangi.",
+      "it": "Avvio: Il banco di lavoro si apre come un’onda dal centro dei tre Bot che ballano. Puoi scrivere subito. Se riduci il movimento, l’animazione viene saltata.",
+      "nl": "Opstarten: De werkbank ontvouwt zich als een golf vanuit het midden van de drie dansende Bots. Je kunt meteen typen. Bij verminderde beweging wordt de animatie overgeslagen.",
+      "pl": "Uruchamianie: Pulpit roboczy rozwija się jak fala spomiędzy trzech tańczących Botów. Możesz od razu pisać. Po włączeniu ograniczenia ruchu animacja jest pomijana.",
+      "pt": "Inicialização: A bancada de trabalho se abre como uma onda a partir do centro dos três Bots que dançam. Você já pode digitar durante a animação. Se você reduzir o movimento, o efeito será ignorado.",
+      "ru": "Запуск: Рабочая панель раскрывается волной из центра группы из трёх танцующих ботов. Печатать можно сразу. При уменьшении движения анимация пропускается.",
+      "tr": "Başlangıç: Çalışma tezgâhı dans eden üç Botun ortasından dalga gibi açılır. Hemen yazmaya başlayabilirsiniz. Hareketi azaltırsanız animasyon atlanır."
+    }
+  ],
   "1.0.26": [
     {
       "kind": "feature",
