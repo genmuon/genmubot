@@ -29,6 +29,7 @@ const COMPACT_MAX: f32 = 480.0;
 const WIDE_ICONS: usize = 10;
 const MEDIUM_ICONS: usize = 6;
 const COMPACT_ICONS: usize = 5;
+const CHECK_TICK: f32 = 10.0;
 
 fn featured_apps(all: &[Value], limit: usize) -> Vec<&Value> {
     let mut picked = Vec::with_capacity(limit.min(all.len()));
@@ -88,11 +89,18 @@ fn banner_tile(item: &Value, k: &Kit, compact: bool) -> El {
         )
         .children(connected.then(|| {
             // Rune pin order is (left, top, right, bottom).
-            el().pin(None, Some(4.0), Some(4.0), None)
-                .size(8.0, 8.0)
+            let check_ink = if k.dark {
+                crate::theme::neutral_25(k)
+            } else {
+                rune::Color::WHITE
+            };
+            el().pin(None, None, Some(-2.0), Some(-2.0))
+                .size(16.0, 16.0)
                 .radius(crate::theme::radius::PILL)
                 .fill(k.c.success.fg)
                 .border(1.5, tile_fill)
+                .center()
+                .child(rune::icon(k.glyph.check, CHECK_TICK).color(check_ink))
                 .a11y_hidden()
         }));
     crate::theme::focus_ring(k, tile, crate::theme::radius::LG)
