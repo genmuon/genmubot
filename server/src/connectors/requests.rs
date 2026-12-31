@@ -251,22 +251,6 @@ fn tool_name<'a>(c: &Connector, request: &'a Request) -> Result<&'a str, String>
         .ok_or_else(|| format!("{}: use connector_tools and connector_call", c.name))
 }
 
-fn hostinger_operation(arguments: &serde_json::Map<String, Value>) -> Option<&str> {
-    if arguments
-        .keys()
-        .any(|key| !matches!(key.as_str(), "operation" | "params"))
-        || arguments
-            .get("params")
-            .is_some_and(|params| !params.is_object())
-    {
-        return None;
-    }
-    arguments
-        .get("operation")?
-        .as_str()
-        .filter(|name| !name.trim().is_empty())
-}
-
 /// An MCP session that later calls with the same token may use.
 pub(super) struct McpSession {
     token: String,
@@ -770,83 +754,7 @@ impl Hub {
         if c.id.starts_with(ADDED) {
             return Ok(false);
         }
-        if c.id == "hostinger" && matches!(name, "execute" | "multi-execute") {
-            return Ok(self.operations_read(a, c, &tools, name, request).await);
-        }
         Ok(tool["annotations"]["readOnlyHint"] == true)
-    }
-    /// Hostinger's execute reads a top-level operation. Multi-execute reads only its steps.
-    async fn operations_read(
-        &self,
-        a: &crate::App,
-        c: &Connector,
-        tools: &[Value],
-        name: &str,
-        request: &Request,
-    ) -> bool {
-        if !tools
-            .iter()
-            .any(|t| t["name"] == "search" && t["annotations"]["readOnlyHint"] == true)
-        {
-            return false;
-        }
-        let Some(body) = request.body.as_ref().and_then(Value::as_object) else {
-            return false;
-        };
-        let operations = match name {
-            "execute" => hostinger_operation(body).map(|operation| vec![operation]),
-            "multi-execute" if body.len() == 1 => body
-                .get("steps")
-                .and_then(Value::as_array)
-                .filter(|steps| (1..=20).contains(&steps.len()))
-                .and_then(|steps| {
-                    steps
-                        .iter()
-                        .map(|step| hostinger_operation(step.as_object()?))
-                        .collect::<Option<Vec<_>>>()
-                }),
-            _ => None,
-        };
-        let Some(mut operations) = operations else {
-            return false;
-        };
-        operations.sort_unstable();
-        operations.dedup();
-        for operation in operations {
-            let Ok(found) = self
-                .mcp(
-                    a,
-                    c,
-                    "tools/call",
-                    json!({"name":"search","arguments":{"query":operation,"limit":20}}),
-                )
-                .await
-            else {
-                return false;
-            };
-            if !matches!(found.get("isError"), None | Some(Value::Bool(false))) {
-                return false;
-            }
-            let Some([content]) = found["content"].as_array().map(Vec::as_slice) else {
-                return false;
-            };
-            let Some(listed) = content["text"]
-                .as_str()
-                .filter(|_| content["type"] == "text")
-                .and_then(|text| serde_json::from_str::<Vec<Value>>(text).ok())
-            else {
-                return false;
-            };
-            let mut matches = listed.iter().filter(|op| op["operation"] == operation);
-            if !matches
-                .next()
-                .is_some_and(|op| op["readOnly"] == true && op["destructive"] != true)
-                || matches.next().is_some()
-            {
-                return false;
-            }
-        }
-        true
     }
     pub async fn request(&self, a: &crate::App, request: &Request) -> Result<Value, String> {
         self.request_with_rest_timeout(a, request, None).await
