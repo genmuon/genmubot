@@ -1956,7 +1956,9 @@ mod engine_permission {
         assert_eq!(again.await.unwrap()["behavior"], "allow");
     }
 
-    #[tokio::test]
+    // Card expirations use whole wall-clock seconds. Give the observer a
+    // full window even across a second boundary, then advance the task clock.
+    #[tokio::test(start_paused = true)]
     async fn always_and_this_conversation_skip_the_card_next_time() {
         for always in [true, false] {
             let a = fixture();
@@ -1985,7 +1987,7 @@ mod engine_permission {
                         "t",
                         Access::Workspace,
                         json!({"tool_name":"Bash","input":{"command":"rm -rf target"}}),
-                        Duration::from_secs(1),
+                        Duration::from_secs(60),
                     )
                     .await
                     .unwrap()
@@ -1995,11 +1997,12 @@ mod engine_permission {
                 shown(&a).await["request"]["body"]["rule"],
                 "Bash(rm -rf target)"
             );
+            tokio::time::advance(Duration::from_secs(60)).await;
             assert_eq!(other.await.unwrap()["behavior"], "deny");
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn no_and_no_answer_deny_cleanly() {
         let a = fixture();
         let run = ask(&a, Access::Workspace, 60);
@@ -2020,8 +2023,9 @@ mod engine_permission {
         assert_eq!(answer["behavior"], "deny");
         assert!(answer["message"].as_str().unwrap().contains("没有允许"));
 
-        let late = ask(&a, Access::Workspace, 1);
+        let late = ask(&a, Access::Workspace, 60);
         let card = shown(&a).await;
+        tokio::time::advance(Duration::from_secs(60)).await;
         let answer = late.await.unwrap();
         assert_eq!(answer["behavior"], "deny");
         assert!(answer["message"].as_str().unwrap().contains("没人回答"));
