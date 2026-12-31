@@ -15,6 +15,7 @@ mod requests;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use catalog::retired_name;
 pub use catalog::{added, known};
 use catalog::{builtin, register, steps, Auth, Connector, ADDED, CONNECTORS};
 #[cfg(any(unix, test))]
@@ -839,7 +840,15 @@ impl Hub {
     }
     /// Field values never leave; clients see only whether each one is filled.
     pub fn catalog(&self, a: &crate::App) -> Value {
-        Value::Array(self.all().into_iter().map(|c| self.entry(a, c)).collect())
+        let active = self.all().into_iter().map(|c| self.entry(a, c));
+        let retired = self.store.ids("").into_iter().filter_map(|id| {
+            let name = retired_name(&id)?;
+            Some(json!({
+                "id": id, "name": name, "vault": id, "category": "其他",
+                "status": "retired", "policy": "closed", "fields": []
+            }))
+        });
+        Value::Array(active.chain(retired).collect())
     }
     pub fn status(&self, a: &crate::App, id: &str) -> Result<Value, String> {
         Ok(self.entry(a, self.connector(id)?))
@@ -1505,6 +1514,9 @@ impl Hub {
         Ok(())
     }
     pub fn disconnect(&self, id: &str) -> Result<(), String> {
+        if retired_name(id).is_some() {
+            return self.store.remove(&[id]);
+        }
         let c = self.connector(id)?;
         let saved = self.store.get(c.vault).unwrap_or_default();
         if c.id.starts_with(ADDED) && saved.fields.contains_key(COMPANY) {

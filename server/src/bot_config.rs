@@ -138,7 +138,13 @@ pub fn run_settings(
 
 // Only an unset value grants all connectors. Invalid stored selections grant none.
 fn parse_connectors(connectors: Option<String>) -> Option<Vec<String>> {
-    connectors.map(|raw| serde_json::from_str(&raw).unwrap_or_default())
+    connectors.map(|raw| active_connectors(serde_json::from_str(&raw).unwrap_or_default()))
+}
+
+// Older clients can send a saved selection back verbatim. An empty selection still grants nothing.
+fn active_connectors(mut ids: Vec<String>) -> Vec<String> {
+    ids.retain(|id| crate::connectors::retired_name(id).is_none());
+    ids
 }
 
 pub fn connector_selection(a: &App, connectors: Option<Vec<String>>) -> Option<Vec<String>> {
@@ -2376,6 +2382,7 @@ fn apply_patch_field(
         "connectors" => {
             let ids: Option<Vec<String>> = serde_json::from_value(v.clone())
                 .map_err(|_| bad("connectors 只能是 null 或 ID 列表"))?;
+            let ids = ids.map(active_connectors);
             if ids.iter().flatten().any(|id| !a.connectors.exists(id)) {
                 return Err(bad("未知的连接器"));
             }

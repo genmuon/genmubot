@@ -3781,6 +3781,105 @@ async fn company_connector_late_probe_never_restores_or_overwrites_local_state()
 }
 
 #[tokio::test]
+async fn a_retired_connector_can_only_be_disconnected() {
+    let mut a = app_with_a_bot();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("credentials");
+    let store = Store::open(path.clone()).unwrap();
+    for id in ["hostinger", "github", "unrelated"] {
+        store
+            .update(id, |entry| {
+                entry
+                    .fields
+                    .insert("access_token".into(), "private-value".into());
+            })
+            .unwrap();
+    }
+    drop(store);
+    a.connectors = Arc::new(Hub::new(Store::open(path.clone()).unwrap()));
+    a.db().execute_batch(
+        r#"INSERT INTO bot_metadata(bot_id,connectors) VALUES('b','["github","hostinger"]');
+           INSERT INTO connector_grants VALUES('b','hostinger','order','m'),('b','github','search','m');"#,
+    ).unwrap();
+    let catalog = a.connectors.catalog(&a);
+    let rows = catalog.as_array().unwrap();
+    assert!(rows.iter().all(|c| c["id"] != "unrelated"));
+    let old = rows.iter().find(|c| c["id"] == "hostinger").unwrap();
+    assert_eq!(old["status"], "retired");
+    assert_eq!(old["policy"], "closed");
+    assert!(!old.to_string().contains("private-value"));
+    assert!(!a.connectors.exists("hostinger"));
+    assert!(!a.connectors.is_connected(&a, "hostinger"));
+    assert!(a.connectors.connector("hostinger").is_err());
+    assert!(a.connectors.disconnect("unrelated").is_err());
+    let (status, gone) = send(
+        &a,
+        "DELETE",
+        "/api/connectors/hostinger/credentials",
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        (status, gone),
+        (200, json!({"id":"hostinger","removed":true}))
+    );
+    let saved = Store::open(path).unwrap();
+    assert!(saved.get("hostinger").is_none());
+    assert!(saved.get("github").is_some() && saved.get("unrelated").is_some());
+    assert!(!a
+        .connectors
+        .catalog(&a)
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["id"] == "hostinger"));
+    let c = a.db();
+    let ids: String = c
+        .query_row(
+            "SELECT connectors FROM bot_metadata WHERE bot_id='b'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ids, r#"["github"]"#);
+    assert_eq!(
+        crate::approvals::grants(&c, "b").unwrap(),
+        vec![json!({"connector":"github","tool":"search"})]
+    );
+}
+
+#[tokio::test]
+async fn retired_connector_selections_never_expand_or_block_bot_access() {
+    let a = app_with_a_bot();
+    a.db()
+        .execute_batch(
+            r#"INSERT INTO bot_metadata(bot_id,connectors) VALUES('b','["hostinger","github"]');"#,
+        )
+        .unwrap();
+    let selected = || crate::bot_config::run_settings(&a.db(), "b").unwrap().1;
+    assert_eq!(selected(), Some(vec!["github".to_owned()]));
+    let (status, bot) = send(
+        &a,
+        "PATCH",
+        "/api/bots/b",
+        json!({"connectors":["hostinger"]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{bot}");
+    assert_eq!(bot["connectors"], json!([]));
+    assert_eq!(selected(), Some(vec![]));
+    let (status, _) = send(
+        &a,
+        "PATCH",
+        "/api/bots/b",
+        json!({"connectors":["hostinger","unknown"]}),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(selected(), Some(vec![]));
+}
+
+#[tokio::test]
 async fn removing_an_added_server_takes_it_off_every_bot() {
     let a = app_with_a_bot();
     let refused = send(
