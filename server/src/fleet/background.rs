@@ -280,6 +280,7 @@ pub fn stop(
     let mut stopped_tasks = Vec::new();
     let stopped_bots = crate::halt_tasks(&tx, &id, crate::STOP_REQUESTED, |t| {
         stopped_tasks.push(t.to_owned());
+        Ok(())
     })
     .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
@@ -316,6 +317,7 @@ pub fn add(
     let mut stopped_tasks = Vec::new();
     let stopped_bots = crate::halt_tasks(&tx, &id, crate::STOP_REQUESTED, |t| {
         stopped_tasks.push(t.to_owned());
+        Ok(())
     })
     .map_err(|e| e.to_string())?;
     start_in(a, &tx, bot, task, &content, Some((&prior, more)), &title)?;

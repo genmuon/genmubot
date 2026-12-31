@@ -220,14 +220,17 @@ pub fn halt_with_reason(
     id: &str,
     reason: &str,
 ) -> rusqlite::Result<Vec<String>> {
-    halt_tasks(c, id, reason, |task| signal_stop(a, task))
+    halt_tasks(c, id, reason, |task| {
+        signal_stop(a, task);
+        Ok(())
+    })
 }
 
 pub(crate) fn halt_tasks(
     c: &Connection,
     id: &str,
     reason: &str,
-    mut on_stop: impl FnMut(&str),
+    mut on_stop: impl FnMut(&str) -> rusqlite::Result<()>,
 ) -> rusqlite::Result<Vec<String>> {
     // A background run stops whole: its other helpers hang from its earlier turns.
     let id = &fleet::background::first(c, id)?;
@@ -246,7 +249,7 @@ pub(crate) fn halt_tasks(
         if !["queued", "running"].contains(&status.as_str()) {
             continue;
         }
-        on_stop(&task);
+        on_stop(&task)?;
         c.execute("UPDATE tasks SET status='stopped',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",[&task])?;
         event(c, &task, "stopped", json!({"message":reason}))?;
         bots.push(bot);
@@ -276,11 +279,20 @@ pub async fn stop(State(a): State<App>, Path(id): Path<String>, headers: HeaderM
         )?;
         let tx = c.unchecked_transaction()?;
         let thread = crate::effective_task_thread(&a, &tx, &id);
-        bot_workbench::hold_after_stop(&tx, &bot, &id)?;
-        let mut bots = halt(&a, &tx, &id)?;
+        // The visible source turn can be complete while its report is still running.
+        // Pause the queue of the live turn and signal workers only after commit.
+        let mut notify = Vec::new();
+        let mut bots = halt_tasks(&tx, &id, STOP_REQUESTED, |task| {
+            bot_workbench::hold_after_stop(&tx, &bot, task)?;
+            notify.push(task.to_owned());
+            Ok(())
+        })?;
         bots.extend(rooms::hush(&a, &tx, &id)?);
         let stopped = task(&tx, &id)?;
         tx.commit()?;
+        for task in notify {
+            signal_stop(&a, &task);
+        }
         (stopped, bot, bots, thread)
     };
     bots.sort();
