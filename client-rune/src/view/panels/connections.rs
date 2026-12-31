@@ -12,6 +12,7 @@ use std::{
 };
 use url::Url;
 
+mod banner;
 pub(crate) mod brands;
 
 pub(crate) const REPOSITORIES: &str = "/connectors/github/repositories";
@@ -1698,6 +1699,7 @@ fn connection_body(s: &State, k: &Kit, width: f32) -> El {
         .key("connection-categories")
         .w_full()
         .gap(20.0)
+        .children(banner::view(all, k, width))
         .children((!connected.is_empty()).then(|| {
             col()
                 .key("connection-connected")
