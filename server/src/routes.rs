@@ -254,13 +254,15 @@ pub(crate) fn halt_tasks(
         event(c, &task, "stopped", json!({"message":reason}))?;
         bots.push(bot);
     }
-    for (parent, _) in fleet::lineage(c, id)? {
-        if parent != *id {
+    let reported = fleet::handed(c, id)?;
+    let target = reported.as_deref().unwrap_or(id);
+    for (parent, _) in fleet::lineage(c, target)? {
+        if parent != target {
             event(
                 c,
                 &parent,
                 "delegation_result",
-                json!({"task_id":id,"status":"stopped"}),
+                json!({"task_id": target, "status": "stopped"}),
             )?;
         }
     }

@@ -94,7 +94,7 @@ fn children() -> String {
 /// that go on from it (`own`: reports, answers, approvals) and everything handed out on the way.
 pub(super) const JOB: &str = "WITH RECURSIVE
     up(id,depth) AS (SELECT ?1,0 UNION ALL SELECT d.parent_task,up.depth+1 FROM up
-        JOIN delegations d ON d.task_id=up.id WHERE NOT EXISTS(SELECT 1 FROM bot_messages m
+        JOIN delegations d ON d.task_id=up.id WHERE up.depth<64 AND NOT EXISTS(SELECT 1 FROM bot_messages m
             WHERE m.task_id=up.id AND m.origin IN ('delegate','background'))),
     root(id) AS (SELECT id FROM up ORDER BY depth DESC LIMIT 1),
     job(id,own) AS (SELECT id,1 FROM root UNION SELECT d.task_id,job.own AND NOT EXISTS(SELECT 1 FROM bot_messages m
@@ -103,13 +103,23 @@ pub(super) const JOB: &str = "WITH RECURSIVE
 
 const ROOT_SQL: &str = "WITH RECURSIVE
     up(id,depth) AS (SELECT ?1,0 UNION ALL SELECT d.parent_task,up.depth+1 FROM up
-        JOIN delegations d ON d.task_id=up.id WHERE NOT EXISTS(SELECT 1 FROM bot_messages m
+        JOIN delegations d ON d.task_id=up.id WHERE up.depth<64 AND NOT EXISTS(SELECT 1 FROM bot_messages m
             WHERE m.task_id=up.id AND m.origin IN ('delegate','background'))),
     root(id) AS (SELECT id FROM up ORDER BY depth DESC LIMIT 1)
     SELECT id FROM root";
 
 pub(super) fn root(c: &Connection, task: &str) -> rusqlite::Result<String> {
     c.prepare_cached(ROOT_SQL)?.query_row([task], |r| r.get(0))
+}
+
+/// The original delegated or background turn this job started from, if `task` belongs to one.
+pub(crate) fn handed(c: &Connection, task: &str) -> rusqlite::Result<Option<String>> {
+    let root = root(c, task)?;
+    let is_job: bool = c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM bot_messages WHERE task_id=?1 AND origin IN ('delegate','background'))",
+    )?
+    .query_row([&root], |r| r.get(0))?;
+    Ok(is_job.then_some(root))
 }
 
 /// Whether anything in the job of the finished turn `task` is still to come: another turn, an

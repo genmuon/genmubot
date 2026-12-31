@@ -1645,6 +1645,39 @@ async fn reports_keep_siblings_live_and_refresh_only_their_own_chat() {
     assert!(chat_parents(&c, "a", "tab-1", &ids).unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn stopping_a_continued_delegated_job_reports_the_original_handoff() {
+    let a = chat_crew();
+    let page = |cursor| chat_page(&a, "a", "tab-1", cursor);
+    let job = hand(&a, "a", "t", "Bob");
+    end(&a, "t", "Waiting for Bob");
+    let helper = hand(&a, "b", &job, "Carol");
+    end(&a, &job, "Waiting for Carol");
+    let waiting = page(0).await;
+    assert_eq!(of(&waiting, "t")["active_descendants"], 1);
+    end(&a, &helper, "Carol's part");
+    let resumed = reports(&a, "b").pop().unwrap().0;
+    begin(&a, &resumed);
+    halt(&a, &a.db(), &resumed).unwrap();
+    let stopped = page(waiting["next_cursor"].as_i64().unwrap()).await;
+    assert_eq!(of(&stopped, "t")["active_descendants"], 0);
+    assert!(stopped["entries"].as_array().unwrap().iter().any(|row| {
+        row["task_id"] == "t"
+            && row["event"]["kind"] == "delegation_result"
+            && row["event"]["data"]["task_id"] == job
+            && row["event"]["data"]["status"] == "stopped"
+    }));
+    let self_events: i64 = a
+        .db()
+        .query_row(
+            "SELECT count(*) FROM events WHERE task_id=?1 AND kind='delegation_result' AND json_extract(data,'$.task_id')=?1",
+            [&job],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(self_events, 0);
+}
+
 #[test]
 fn a_relay_continued_after_a_question_still_answers_the_original_job() {
     let a = crew();

@@ -10,11 +10,11 @@ mod exchange;
 pub mod relay;
 
 pub use delegation::active_descendants_batch;
-pub(crate) use delegation::chat_parents;
 pub use delegation::{
     active_descendants, ask, back, continue_in, delegated, descendants, lineage, scope, source,
     stopped,
 };
+pub(crate) use delegation::{chat_parents, handed};
 
 pub use exchange::{get_exchange, mark as mark_exchanges};
 
