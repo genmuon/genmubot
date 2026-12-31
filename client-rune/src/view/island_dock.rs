@@ -38,7 +38,7 @@ pub(crate) const USAGE: &str = "usage";
 const ORDER_LIMIT: usize = 160;
 /// Primaries up to 1.0.22 neither take a longer order nor open a workbench that has one.
 const OLD_ORDER_LIMIT: usize = 26;
-const RAIL: f32 = 48.0;
+const RAIL: f32 = 40.0;
 pub(super) const TOP_SCROLL: ScrollSpec = ScrollSpec {
     stick_bottom: false,
 };
@@ -73,16 +73,17 @@ pub(super) fn reveal_seq(s: &State, on: bool, el: El, beats: &'static [rune::Bea
 
 pub(super) const OWNER_HEIGHT: f32 = 52.0;
 const STEP: f32 = 32.0;
-const COLUMN: f32 = RAIL / 2.0;
 pub(crate) const TAB_DWELL: Duration = Duration::from_millis(135);
 pub(crate) const PREVIEW_DWELL: Duration = Duration::from_millis(600);
 const PASS_DWELL: Duration = Duration::from_millis(300);
 const LABEL_PAD: f32 = 10.0;
 pub(super) const MAX_LABEL: f32 = 216.0;
-const BOUNCE: f32 = MAX_LABEL / 8.0;
+// The dock reserves a chat column. A scoped title can use its width without moving the rail.
+const MAX_CAPTION: f32 = CHAT_WIDTH - RAIL;
+const BOUNCE: f32 = MAX_CAPTION / 8.0;
 const TAB_GLIDE: rune::Curve = rune::Curve::tween(0.17, rune::Easing::cubic(0.16, 0.8, 0.25, 1.0));
 pub(crate) const TAB_OVERLAP: f32 = 18.0;
-pub(crate) const TAB_REACH: f32 = MAX_LABEL + 2.0 * LABEL_PAD + BOUNCE;
+pub(crate) const TAB_REACH: f32 = MAX_CAPTION + BOUNCE;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Menu {
@@ -439,7 +440,7 @@ pub(super) fn measure(s: &State, width: f32, height: f32, top: f32, narrow: bool
         // Ignore a top gap saved by the desktop without overwriting its layout.
         panel.top = top;
     }
-    let mut space = Space::measured(
+    let space = Space::measured(
         width,
         height,
         top,
@@ -448,24 +449,6 @@ pub(super) fn measure(s: &State, width: f32, height: f32, top: f32, narrow: bool
         pv.and_then(|p| p.second).or(dock.layout.second),
     );
     dock.space.set(space);
-    if !narrow && !dock.collapsed {
-        let marker = !dock.fresh.is_empty()
-            || s.islands.iter().chain(&s.replies.pins).any(|i| {
-                !i["kind"].is_null()
-                    && connector_widget::visible(s, i)
-                    && i["id"].as_str().is_some_and(|id| {
-                        !id.is_empty()
-                            && !matches!(id, BOT | COLLAB | SPACE | USAGE)
-                            && (connector_widget::kind(i).is_some()
-                                || (i["kind"] == "mail" && mail_unread_count(s, id) > 0))
-                    })
-            })
-            || sidebar::rail_has_badge(s, !columns(s).iter().any(|c| c.contains(&BOT)));
-        if marker {
-            space.rail = RAIL;
-            dock.space.set(space);
-        }
-    }
 }
 
 pub(super) fn rail_width(s: &State) -> f32 {
@@ -1897,10 +1880,11 @@ fn desktop_mark(
     if placeholder {
         (cue.radius(radius::XS).fill(k.c.text_base.alpha(0.08)), None)
     } else {
-        let x = if rail_width(s) == STEP {
-            STEP - side - 2.
+        // A team account already occupies the lower right corner.
+        let x = if item.connector.is_some_and(connector_widget::team) {
+            3.0
         } else {
-            COLUMN - side
+            RAIL - side - 3.0
         };
         (
             icon(),
@@ -1937,22 +1921,31 @@ fn linked_tab(k: &Kit, rail: f32) -> El {
         .matched_motion(TAB_GLIDE)
 }
 
-fn open_tab(k: &Kit) -> El {
-    abs_el("open-pane", [0.0, 6.0, 3.0, 20.0])
-        .radius(radius::PILL)
-        .fill(if k.is_increased_contrast() {
-            k.c.border_focus
-        } else {
-            k.c.bg_accent
-        })
-        .inert()
+fn open_tab(key: El, k: &Kit) -> El {
+    key.child(
+        abs_el("open-tint", [0., 1., RAIL - 3., STEP - 2.])
+            .corners([0., radius::MD, radius::MD, 0.])
+            .fill(k.c.bg_accent.alpha(0.11))
+            .paint_order(-1)
+            .inert(),
+    )
+    .child(
+        abs_el("open-pane", [0.0, 6.0, 3.0, 20.0])
+            .corners([0., radius::PILL, radius::PILL, 0.])
+            .fill(if k.is_increased_contrast() {
+                k.c.border_focus
+            } else {
+                k.c.bg_accent
+            })
+            .inert(),
+    )
 }
 
 pub(super) fn mark_open(s: &State, k: &Kit, key: El, id: &str) -> El {
     if (columns(s).iter().any(|c| c.contains(&id)) || glance::active(s, id))
         && glance::linked(s) != Some(id)
     {
-        key.child(open_tab(k))
+        open_tab(key, k)
     } else {
         key
     }
@@ -2033,7 +2026,6 @@ pub(super) fn rail_key(
     key: &str,
     name: &str,
     mark: El,
-    corner: Option<El>,
     markers: impl IntoIterator<Item = El>,
 ) -> El {
     let shortcut = match key {
@@ -2050,7 +2042,10 @@ pub(super) fn rail_key(
     let expanded = active == Some(key) && (narrow(s) || !glance::shown(s));
     let style = font(k, 12.0, 500.0);
     let reach = if expanded {
-        measure_width(s, name, style).ceil().min(MAX_LABEL) + 2.0 * LABEL_PAD
+        let space = s.island_dock.space.get();
+        // At high UI zoom the minimum panel width can squeeze the chat column.
+        let room = (space.width - space.panel.right - space.rail - BOUNCE).clamp(0., MAX_CAPTION);
+        (measure_width(s, name, style).ceil() + 2.0 * LABEL_PAD).min(room)
     } else {
         0.0
     };
@@ -2060,7 +2055,7 @@ pub(super) fn rail_key(
         Spring::from_motion(0.21, 0.08),
         s.motion.reduced_motion(),
     );
-    let (compact, width) = (rail == STEP, rail + reach);
+    let width = rail + reach;
     let spring = if expanded {
         open
     } else if active.is_none() {
@@ -2111,24 +2106,15 @@ pub(super) fn rail_key(
                 })),
         )
         .child(
-            abs_el(
-                "glyph",
-                [0.0, 0.0, if compact { rail } else { COLUMN }, STEP],
-            )
-            .pl(if compact { 0. } else { 4. })
-            .center()
-            .child(
-                mark.group_scale(1.25)
-                    .group_focus_within(key)
-                    .group_motion(Spring::from_motion(0.19, 0.38), close),
-            )
-            .children(corner),
-        )
-        .children((!compact).then(|| {
-            abs_el("marker", [COLUMN, 0.0, COLUMN, STEP])
+            abs_el("glyph", [0.0, 0.0, rail, STEP])
                 .center()
-                .children(markers)
-        }))
+                .child(
+                    mark.group_scale(1.10)
+                        .group_focus_within(key)
+                        .group_motion(Spring::from_motion(0.19, 0.38), close),
+                )
+                .children(markers),
+        )
         .child(
             row()
                 .key("caption")
@@ -2398,6 +2384,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 sync(s);
             },
         )
+        .w(RAIL)
         .focus_return("island-shelf")
         .on_mount(|_: &mut State, tx| {
             if tx.focus_visible() && tx.focused().is_none() {
@@ -2406,11 +2393,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         })
         .help(tr("恢复挂件"));
         if let Some((words, marks)) = sidebar::hidden_news(s, k) {
-            restore = restore
-                .a11y_value(words)
-                .w(RAIL)
-                .pr(COLUMN - 4.0)
-                .child(abs_el("marker", [COLUMN, 0.0, COLUMN, STEP]).child(marks));
+            restore = restore.a11y_value(words).child(marks);
         }
         return theme::surface(restore, s, k, 200);
     }
@@ -2473,7 +2456,12 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                     .sum(),
             )
         } else {
-            shelf_badge(s, &id, k, BadgeStyle::Rail)
+            let badge = shelf_badge(s, &id, k, BadgeStyle::Rail);
+            if !narrow && id != BOT && !item.mail {
+                badge.map(super::badge::bookmark_dot)
+            } else {
+                badge
+            }
         }
         .or_else(|| {
             s.island_dock
@@ -2487,6 +2475,17 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 || members.iter().any(|m| snap.is_open(m.id) || f(s, m.id))
         };
         let (open, away) = (any_state(glance::active), any_state(glance::fixed));
+        let name = match item.connector {
+            Some(kind) if !narrow => {
+                let scope = if connector_widget::team(kind) {
+                    tr("团队")
+                } else {
+                    tr("个人")
+                };
+                format!("{}\u{2003}{scope}", item.name)
+            }
+            _ => item.name.clone(),
+        };
         let value = [
             if id == BOT {
                 sidebar::news_words(s)
@@ -2548,35 +2547,31 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             };
             theme::focus_ring(k, btn, radius::MD)
         } else {
-            let scope = team.or_else(|| {
-                item.connector.map(|_| {
-                    rune::icon(&icons::USER, 13.0)
-                        .role("img")
-                        .label(tr("个人连接器"))
-                })
+            let team = team.map(|icon| {
+                // Leave a point of clearance around the mark where it meets the app icon.
+                const TEAM_ICON: f32 = 11.;
+                abs_el("team", [RAIL - 16., STEP - 15., 13., 13.])
+                    .center()
+                    .radius(radius::PILL)
+                    .fill(theme::sheet(s, k))
+                    .inert()
+                    .child(icon.size(TEAM_ICON, TEAM_ICON))
             });
-            let badge = badge.map(|b| {
-                if scope.is_some() {
-                    super::badge::bookmark_dot(b)
-                } else {
-                    b
-                }
-            });
-            let (mark, corner) = desktop_mark(s, k, item, 15.0, initials.remove(item.id));
+            let (mark, initial) = desktop_mark(s, k, item, 16.0, initials.remove(item.id));
+            let caption = value
+                .as_ref()
+                .filter(|_| expanded_tab(s) == Some(&key_name))
+                .map(|v| format!("{name}\u{2003}{v}"));
             rail_key(
                 s,
                 k,
                 &key_name,
-                &item.name,
+                caption.as_deref().unwrap_or(&name),
                 returning(s, &id, mark, away, Some(&snap)),
-                corner,
-                scope
-                    .map(|m| m.color(k.c.text_muted))
-                    .into_iter()
-                    .chain(badge),
+                initial.into_iter().chain(team).chain(badge),
             )
         }
-        .label(item.name.clone());
+        .label(name);
         if let Some(v) = value {
             key = key.a11y_value(v);
         }
@@ -2586,18 +2581,15 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             key = if narrow {
                 key.fill(k.c.bg_accent.alpha(0.12))
             } else {
-                key.child(open_tab(k))
+                open_tab(key, k)
             };
         }
         if grouped.is_some() {
             key = key.child(
-                abs_el(
-                    "stack-mark",
-                    [if rail == STEP { 9.5 } else { 5.0 }, STEP - 4.0, 13.0, 2.0],
-                )
-                .radius(radius::PILL)
-                .fill(k.c.text_muted)
-                .inert(),
+                abs_el("stack-mark", [(rail - 13.0) / 2.0, STEP - 4.0, 13.0, 2.0])
+                    .radius(radius::PILL)
+                    .fill(k.c.text_muted)
+                    .inert(),
             );
         }
         if !narrow || !matches!(item.id, BOT | SPACE) {
@@ -2659,13 +2651,12 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             [k.c.icon_base, k.c.text_accent],
             false,
         ),
-        None,
         [],
     )
     .label(tr("新建挂件"))
     .on_press(once(open_new_widget))
     .on_secondary_press(|s, _, _| open_layouts(s));
-    let div = if rail == STEP { 6. } else { 10. };
+    let div = 9.0;
     let mut footer = Some(
         col()
             .key("island-shortcuts")
@@ -5019,7 +5010,7 @@ mod tests {
         assert_eq!(rect(&mut rt, "island-shelf")[0], 356.0);
         assert_eq!(rect(&mut rt, "chat-surface")[0], 366.0);
         let shortcuts = rect(&mut rt, "owner-bar");
-        assert_eq!((shortcuts[0], shortcuts[2]), (356.0, STEP));
+        assert_eq!((shortcuts[0], shortcuts[2]), (356.0, RAIL));
         rt.pointer_up(x + 70.0, y);
         rt.frame(0.0);
         assert_eq!(rt.state.island_dock.panel.right, 356.0);
@@ -5145,7 +5136,7 @@ mod tests {
                 .unwrap()
                 .0;
             let [left, top, ..] = rt.presented(&format!("island-bookmark-{id}")).unwrap().0;
-            assert!(icon[0] >= left && icon[0] + icon[2] <= left + COLUMN);
+            assert!(icon[0] >= left && icon[0] + icon[2] <= left + RAIL);
             assert!(icon[1] >= top && icon[1] + icon[3] <= top + STEP);
         }
         for id in ["mine", "team", "g"] {
@@ -5209,7 +5200,7 @@ mod tests {
     }
 
     #[test]
-    fn desktop_rail_reclaims_the_empty_marker_column_and_restores_it_on_demand() {
+    fn desktop_bookmarks_and_shortcuts_stay_centered_as_alerts_and_connectors_change() {
         let mut s = workbench();
         s.bots = vec![
             json!({"id":"chat","unread":true}),
@@ -5219,30 +5210,32 @@ mod tests {
         s.islands
             .push(json!({"id":"git","kind":"github","name":"GitHub"}));
         let mut rt = Runtime::new(s, crate::view::view, (1180., 800.), Env::new(false, 1.));
-        let check = |rt: &mut Runtime<State>, width: f32| {
+        let check = |rt: &mut Runtime<State>| {
             rt.frame(0.);
             rt.settle_all();
             rt.frame(0.);
             let [left, _, w, _] = rt.presented("island-shelf").unwrap().0;
-            assert_eq!(w, width);
+            assert_eq!(w, 40.0);
             for key in [
                 "island-bookmark-one",
                 "island-add",
                 "settings-entry",
                 "usage-entry",
             ] {
-                let [x, _, w, _] = rt.presented(key).unwrap().0;
-                assert_eq!((x, w), (left, width), "{key}");
+                let [x, y, w, h] = rt.presented(key).unwrap().0;
+                assert_eq!((x, w, h), (left, RAIL, STEP), "{key}");
                 let glyph = rt.presented(&format!("{key}/face/glyph")).unwrap().0;
-                assert_eq!(glyph[2], if width == STEP { STEP } else { COLUMN });
+                assert_eq!(glyph, [left, y, w, h], "{key}");
             }
         };
         // The open Bot pane and a developer-only bookmark have no slots on this rail.
-        check(&mut rt, STEP);
+        check(&mut rt);
+        assert!(rt.find("island-bookmark-git").is_none());
         rt.update(|s, _| s.developer = true);
-        check(&mut rt, RAIL);
+        check(&mut rt);
+        assert!(rt.find("island-bookmark-git").is_some());
         rt.update(|s, _| s.developer = false);
-        check(&mut rt, STEP);
+        check(&mut rt);
         let read_mail = |s: &mut State, seen| {
             s.mail
                 .boxes
@@ -5262,30 +5255,30 @@ mod tests {
                 );
         };
         rt.update(|s, _| read_mail(s, false));
-        check(&mut rt, RAIL);
+        check(&mut rt);
         assert!(rt.find("island-badge-pinned").is_some());
         rt.update(|s, _| read_mail(s, true));
-        check(&mut rt, STEP);
+        check(&mut rt);
         rt.update(|s, _| s.bots[1]["unread"] = json!(true));
-        check(&mut rt, RAIL);
+        check(&mut rt);
         assert!(rt.find("island-badge-collaboration").is_some());
         rt.update(|s, _| s.bots[1]["unread"] = json!(false));
-        check(&mut rt, STEP);
+        check(&mut rt);
         rt.update(|s, _| {
             s.island_dock.fresh.insert("one".into());
         });
-        check(&mut rt, RAIL);
+        check(&mut rt);
         assert!(rt.find("island-badge-one").is_some());
         rt.update(|s, _| s.island_dock.fresh.clear());
-        check(&mut rt, STEP);
+        check(&mut rt);
         rt.update(|s, _| s.island_dock.layout.columns.clear());
-        check(&mut rt, RAIL);
+        check(&mut rt);
         rt.update(|s, _| s.bots[0]["unread"] = json!(false));
-        check(&mut rt, STEP);
+        check(&mut rt);
     }
 
     #[test]
-    fn desktop_bookmark_reserves_both_columns_and_fits_the_shaped_name() {
+    fn desktop_bookmarks_keep_only_the_team_corner_and_fit_the_scoped_caption() {
         let mut s = workbench();
         s.developer = true;
         s.islands = vec![
@@ -5313,18 +5306,17 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let markers = scopes(&rt);
-        assert_eq!(markers.len(), 3);
-        assert!(
-            markers
-                .iter()
-                .all(|r| r[0] >= rail[0] + COLUMN && r[0] + r[2] <= right)
-        );
+        let [_, top, ..] = rt.presented("island-bookmark-shared").unwrap().0;
+        assert_eq!(markers.len(), 1);
+        let [mx, my, mw, mh] = markers[0];
+        assert!(mx >= rail[0] + RAIL / 2.0 && mx + mw <= right);
+        assert!(my >= top + STEP / 2.0 && my + mh <= top + STEP);
         for item in rt.state.islands.clone() {
             let key = format!("island-bookmark-{}", item["id"].as_str().unwrap());
             let name = item["name"].as_str().unwrap();
             let glyph = format!("{key}/face/glyph");
             let before = rt.presented(&glyph).unwrap().0;
-            assert_eq!((before[0], before[2]), (rail[0], COLUMN));
+            assert_eq!((before[0], before[2]), (rail[0], RAIL));
             let (x, y) = rt.find(&key).unwrap();
             dwell(&mut rt, x, y);
             rt.settle_all();
@@ -5334,7 +5326,25 @@ mod tests {
                 .presented(&format!("{key}/face/caption/title"))
                 .unwrap()
                 .0;
-            let text_width = rune::text::measure(name, &[], style, None).0;
+            let title = match item["kind"].as_str() {
+                Some("github" | "notion") => format!("{name}\u{2003}{}", tr("个人")),
+                Some("team-github") => format!("{name}\u{2003}{}", tr("团队")),
+                _ => name.to_owned(),
+            };
+            let label = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.path.ends_with(&format!("{key}/face/caption/title")))
+                .unwrap();
+            assert_eq!(label.text.as_deref(), Some(title.as_str()));
+            assert!(!label.text_cut);
+            let button = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(&key))
+                .unwrap();
+            assert_eq!(button.label.as_deref(), Some(title.as_str()));
+            let text_width = rune::text::measure(&title, &[], style, None).0;
             let start = caption[0] - right;
             let end = left + width - caption[0] - text_width;
             assert!(
@@ -5345,6 +5355,64 @@ mod tests {
             assert_eq!(scopes(&rt), markers);
             assert_eq!(rt.presented("island-shelf").unwrap().0, rail);
         }
+    }
+
+    #[test]
+    fn clicking_either_corner_of_a_team_bookmark_opens_only_that_account() {
+        for corner in ["team", "island-badge-shared"] {
+            let mut s = workbench();
+            s.developer = true;
+            s.islands = vec![
+                json!({"id":"mine","kind":"github","name":"GitHub"}),
+                json!({"id":"shared","kind":"team-github","name":"GitHub"}),
+            ];
+            s.island_dock.fresh.insert("shared".into());
+            let mut rt = Runtime::new(s, crate::view::view, (1180., 800.), Env::new(false, 1.));
+            rt.frame(0.);
+            let glyph = |id| format!("island-bookmark-{id}/face/glyph");
+            let (mine, shared) = (glyph("mine"), glyph("shared"));
+            assert!(rt.find(&format!("{mine}/team")).is_none());
+            let [x, y, w, h] = rt.presented(&shared).unwrap().0;
+            let team = rt.presented(&format!("{shared}/team")).unwrap().0;
+            let alert = rt.presented("island-badge-shared").unwrap().0;
+            assert!(alert[1] + alert[3] <= team[1]);
+            for r in [team, alert] {
+                assert!(r[0] >= x + w / 2. && r[0] + r[2] <= x + w);
+                assert!(r[1] >= y && r[1] + r[3] <= y + h);
+            }
+            let (x, y) = rt.find(&format!("{shared}/{corner}")).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+            assert!(is_shown(&rt.state, "shared"));
+            assert!(!is_shown(&rt.state, "mine"));
+            assert!(!glance::shown(&rt.state));
+            let (x, y) = rt.find(&mine).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+            assert!(is_shown(&rt.state, "mine"));
+        }
+    }
+
+    #[test]
+    fn long_bookmark_captions_stay_on_screen_at_maximum_desktop_zoom() {
+        let mut s = workbench();
+        s.ui_size = crate::model::UI_SIZE_MAX;
+        s.font_size = 18.;
+        s.islands[0]["name"] =
+            json!("Workshop schedule and travel plans for the international design conference");
+        let mut rt = Runtime::new(s, crate::view::view, (761., 600.), Env::new(false, 1.));
+        rt.frame(0.);
+        let key = "island-bookmark-one";
+        let rail = rt.presented("island-shelf").unwrap().0;
+        let (x, y) = rt.find(key).unwrap();
+        dwell(&mut rt, x, y);
+        rt.settle_all();
+        rt.frame(0.);
+        let [left, _, width, _] = rt.presented(key).unwrap().0;
+        assert!(width > rail[2] && left + width <= 761., "{left} + {width}");
+        assert_eq!(rt.presented("island-shelf").unwrap().0, rail);
     }
 
     #[test]
@@ -5371,11 +5439,11 @@ mod tests {
                 assert!(tabs.next().is_none(), "two glass tabs (reduced {reduced})");
                 first
             };
-            let width = |rt: &Runtime<State>| tab(rt).map_or(STEP, |[x, _, w, _]| x + w - rail[0]);
+            let width = |rt: &Runtime<State>| tab(rt).map_or(RAIL, |[x, _, w, _]| x + w - rail[0]);
             let (x, y) = rt.find(key).unwrap();
             dwell(&mut rt, x, y);
             let target = rt.presented(key).unwrap().0[2];
-            assert!(target > STEP && target < STEP + TAB_REACH - BOUNCE);
+            assert!(target > RAIL && target < RAIL + TAB_REACH - BOUNCE);
             if reduced {
                 assert!(rt.presented("island-bookmark-one/face/caption").unwrap().0[2] > 0.0);
             }
@@ -5384,7 +5452,7 @@ mod tests {
                 assert_eq!(width(&rt), target);
             } else {
                 assert!(
-                    STEP < width(&rt) && width(&rt) < target,
+                    RAIL < width(&rt) && width(&rt) < target,
                     "width {}",
                     width(&rt)
                 );
@@ -5424,14 +5492,14 @@ mod tests {
             rt.frame(0.05);
             if !reduced {
                 assert!(
-                    STEP < width(&rt) && width(&rt) < next,
+                    RAIL < width(&rt) && width(&rt) < next,
                     "width {}",
                     width(&rt)
                 );
             }
             rt.settle_all();
             rt.frame(0.0);
-            assert_eq!(width(&rt), STEP);
+            assert_eq!(width(&rt), RAIL);
             assert_eq!(rt.presented("island-shelf").unwrap().0, rail);
         }
     }
@@ -5526,7 +5594,7 @@ mod tests {
             let pinned = positions(&rt);
             let shelf = rt.presented("island-shelf").unwrap().0;
             for [x, y, w, h] in pinned {
-                assert_eq!((x, w, h), (shelf[0], STEP, STEP));
+                assert_eq!((x, w, h), (shelf[0], RAIL, STEP));
                 assert!(y + h <= shelf[1] + shelf[3] && y + h < height);
             }
             assert!(pinned.windows(2).all(|p| p[0][1] + STEP <= p[1][1]));
@@ -5582,6 +5650,7 @@ mod tests {
         for (pending, unread, group, count, spoken) in [
             (0, false, 0, None, None),
             (0, true, 0, None, Some(tr("未读"))),
+            (42, false, 0, Some("42"), waiting("42")),
             (135, true, 0, Some("99+"), waiting("135")),
             (0, false, 2, Some("2"), waiting("2")),
             (1, true, 2, Some("3"), waiting("3")),
@@ -5597,7 +5666,7 @@ mod tests {
             rt.frame(0.0);
             assert_eq!(spoken_value(&rt, key), spoken);
             let [x, y, w, h] = rt.presented(key).unwrap().0;
-            assert_eq!((w, h), (if spoken.is_some() { RAIL } else { STEP }, STEP));
+            assert_eq!((w, h), (RAIL, STEP));
             let marks = (rt.elements().into_iter())
                 .filter(|e| e.path.contains(&format!("{key}/marker/")) && e.role == "status")
                 .collect::<Vec<_>>();
@@ -5607,8 +5676,9 @@ mod tests {
             );
             assert_eq!(marks.iter().find_map(|e| e.text.as_deref()), count);
             for mark in &marks {
+                assert!(!mark.text_cut, "{count:?}");
                 let [left, top, width, height] = mark.rect;
-                assert!(left >= x + COLUMN && left + width <= x + w);
+                assert!(left + width / 2. > x + w / 2. && left + width <= x + w);
                 assert!(top >= y && top + height <= y + h);
             }
             // The number belongs to the key: a press on it brings the widgets back.
@@ -5744,7 +5814,7 @@ mod tests {
 
     #[test]
     fn desktop_bookmark_opens_from_its_flyout_even_on_a_scrolling_shelf() {
-        let long = "Long calendar title that cannot fit on a bookmark";
+        let long = "Workshop schedule and travel plans for the international design conference";
         for (count, title, help_title) in [
             (0, "日历", None),
             (36, "日历", None),
@@ -5762,7 +5832,7 @@ mod tests {
             let bounds = |rt: &mut Runtime<State>, key| rt.presented(key).unwrap().0;
             let [left, top, width, height] = bounds(&mut rt, key);
             let shelf = bounds(&mut rt, "island-shelf");
-            assert_eq!((left, width), (shelf[0], STEP));
+            assert_eq!((left, width), (shelf[0], RAIL));
             assert_eq!(shelf[2], width);
             let y = top + height * 0.5;
             let move_to = |rt: &mut Runtime<State>, x| {
@@ -5772,11 +5842,8 @@ mod tests {
             };
             move_to(&mut rt, left + 18.0);
             let expanded = bounds(&mut rt, key)[2];
-            assert_eq!(
-                expanded == STEP + MAX_LABEL + 2.0 * LABEL_PAD,
-                help_title.is_some()
-            );
-            assert!(expanded > STEP);
+            assert_eq!(expanded == RAIL + MAX_CAPTION, help_title.is_some());
+            assert!(expanded > RAIL);
             assert_eq!(bounds(&mut rt, "island-shelf"), shelf);
             assert_eq!(bounds(&mut rt, "island-bookmark-two")[2], width);
             // Dwell near the far edge long enough to reveal an overlay scroll bar.
@@ -5840,10 +5907,10 @@ mod tests {
                     let title = format!("{}/face/caption/title", button.key.unwrap());
                     assert_eq!(
                         button.rect[2],
-                        STEP + rt.presented(&title).unwrap().0[2] + 2.0 * LABEL_PAD
+                        RAIL + rt.presented(&title).unwrap().0[2] + 2.0 * LABEL_PAD
                     );
                 } else {
-                    assert_eq!(button.rect[2], STEP);
+                    assert_eq!(button.rect[2], RAIL);
                 }
             }
         }
@@ -7054,7 +7121,7 @@ mod tests {
             assert_eq!(mark.label, Some(tr("新")));
             assert_eq!(spoken_value(&rt, "island-bookmark-tides"), mark.label);
             let [x, _, w, _] = rt.presented("island-bookmark-tides").unwrap().0;
-            let start = if open == BOT { x + COLUMN } else { x };
+            let start = if open == BOT { x + RAIL / 2. } else { x };
             assert!(mark.rect[0] >= start && mark.rect[0] + mark.rect[2] <= x + w);
             assert_ne!(badge(&rt, "fixture-mail").unwrap().label, mark.label);
             let mail = spoken_value(&rt, "island-bookmark-fixture-mail");
@@ -7260,20 +7327,22 @@ mod tests {
         );
         let rail = rt.presented("island-shelf").unwrap().0;
         assert!(
-            count.rect[0] >= rail[0] + COLUMN && count.rect[0] + count.rect[2] <= rail[0] + RAIL
+            count.rect[0] + count.rect[2] / 2. > rail[0] + RAIL / 2.
+                && count.rect[0] + count.rect[2] <= rail[0] + RAIL
         );
         let (x, y) = rt.find("sidebar-restore").unwrap();
         let unread = |rt: &Runtime<State>| {
             rt.elements()
                 .into_iter()
                 .find(|e| {
-                    e.path.contains("sidebar-restore/face/marker/") && e.label == Some(tr("未读"))
+                    e.path.contains("sidebar-restore/face/glyph/marker/")
+                        && e.label == Some(tr("未读"))
                 })
                 .unwrap()
                 .rect
         };
         let dot = unread(&rt);
-        assert_eq!(dot, [rail[0] + 40.0, y - STEP / 2.0 + 3.0, 5.0, 5.0]);
+        assert_eq!(dot, [rail[0] + RAIL - 11.0, y - STEP / 2.0 + 4.0, 5.0, 5.0]);
         assert!(dot[1] + dot[3] <= count.rect[1]);
         dwell(&mut rt, x, y);
         rt.settle_all();
@@ -7299,11 +7368,14 @@ mod tests {
         for id in ["mail-1", "gh-1", "cal-1"] {
             let badge = format!("island-badge-{id}");
             let before = rt.presented(&badge).unwrap().0;
-            assert!(before[0] >= rail[0] + COLUMN && before[0] + before[2] <= rail[0] + RAIL);
+            assert!(before[0] >= rail[0] + RAIL / 2. && before[0] + before[2] <= rail[0] + RAIL);
             let key = format!("island-bookmark-{id}");
             let (x, y) = rt.find(&key).unwrap();
             if id != "mail-1" {
-                assert_eq!(before, [rail[0] + 40.0, y - STEP / 2.0 + 3.0, 5.0, 5.0]);
+                assert_eq!(
+                    before,
+                    [rail[0] + RAIL - 11.0, y - STEP / 2.0 + 4.0, 5.0, 5.0]
+                );
             }
             dwell(&mut rt, x, y);
             rt.settle_all();

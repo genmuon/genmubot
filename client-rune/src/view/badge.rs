@@ -58,44 +58,45 @@ pub fn badge(words: impl Into<String>, tone: Tone, k: &Kit) -> El {
     e
 }
 
-/// Keep alerts clear of the scope icon and the count in the rail's second column.
+/// Keep the alert anchored to the icon even when its caption opens.
 pub(super) fn bookmark_dot(dot: El) -> El {
-    dot.size(5.0, 5.0).absolute(16.0, 3.0)
+    dot.size(5., 5.).pin(None, Some(4.), Some(6.), None)
 }
 
-/// The desktop rail's fixed second column fits a plain count up to 99+.
 pub(super) fn bookmark_count(count: u64, rail: bool, k: &Kit) -> El {
-    let (label, size) = if count > 99 {
-        ("99+".to_owned(), 10.0)
+    let label = if count > 99 {
+        "99+".to_owned()
     } else {
-        (count.to_string(), 12.0)
+        count.to_string()
     };
     if !rail {
         return badge(label, Tone::Iris, k);
     }
-    let style = crate::theme::ui(line(k, 12.0).min(size), 600.0);
+    // The 13pt corner leaves the centre of the app icon clear. Only 99+ needs smaller type.
+    const DIGITS: f32 = 10.;
+    const CAPPED: f32 = 9.;
+    let (width, size) = match count {
+        0..=9 => (13., DIGITS),
+        10..=99 => (17., DIGITS),
+        _ => (21., CAPPED),
+    };
     text(label)
-        .font(crate::theme::tnum(style))
-        .color(k.c.text_accent)
         .role("status")
+        .font(crate::theme::tnum(crate::theme::ui(size, 650.)))
+        .align(rune::Align::Center)
+        .align_y(rune::Align::Center)
+        .color(k.c.submit_fg)
+        .size(width, 13.)
+        .radius(crate::theme::radius::PILL)
+        .fill(k.c.bg_accent)
+        .pin(None, Some(1.), Some(2.), None)
 }
 
-/// A widget not opened yet. On the rail the word takes a count's place and type. In a language
-/// where it is wider than "99+", and would touch the icon or the rim, a dot says it.
 pub(super) fn bookmark_new(rail: bool, k: &Kit) -> El {
-    let word = tr("新");
-    if !rail {
-        return badge(word, Tone::Iris, k);
-    }
-    let style = |size| crate::theme::ui(line(k, 12.0).min(size), 600.0);
-    let fits = |size: &f32| rune::text::measure(&word, &[], style(*size), None).0 <= 20.0;
-    match [12.0, 10.0].into_iter().find(fits) {
-        Some(size) => text(word.clone())
-            .font(style(size))
-            .color(k.c.text_accent)
-            .role("status")
-            .label(word),
-        None => dot(word, k),
+    if rail {
+        bookmark_dot(dot(tr("新"), k))
+    } else {
+        badge(tr("新"), Tone::Iris, k)
     }
 }
 
