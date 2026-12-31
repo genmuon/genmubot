@@ -32,17 +32,18 @@ const COMPACT_ICONS: usize = 5;
 const CHECK_TICK: f32 = 10.0;
 
 fn featured_apps(all: &[Value], limit: usize) -> Vec<&Value> {
+    let eligible = || all.iter().filter(|item| item["policy"] != "closed");
     let mut picked = Vec::with_capacity(limit.min(all.len()));
     for id in FEATURED {
         if picked.len() >= limit {
             break;
         }
-        if let Some(item) = all.iter().find(|item| item["id"] == *id) {
+        if let Some(item) = eligible().find(|item| item["id"] == *id) {
             picked.push(item);
         }
     }
     if picked.len() < limit {
-        for item in all {
+        for item in eligible() {
             if picked.len() >= limit {
                 break;
             }

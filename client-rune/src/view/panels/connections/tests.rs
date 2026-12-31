@@ -2091,3 +2091,30 @@ fn connections_banner_shows_live_featured_icons_and_opens_detail_on_press() {
         Some("github")
     );
 }
+
+#[test]
+fn connections_banner_skips_closed_apps_but_keeps_disconnect_available() {
+    let mut s = state("github");
+    select(&mut s, None);
+    for app in s.boot["connectors"].as_array_mut().unwrap() {
+        if app["id"] != "notion" {
+            app["policy"] = json!("closed");
+        }
+    }
+    let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(rt.find("connection-banner-app-notion").is_some());
+    assert!(rt.find("connection-banner-app-github").is_none());
+    assert!(rt.find("connection-banner-app-google_play").is_none());
+
+    for app in rt.state.boot["connectors"].as_array_mut().unwrap() {
+        app["policy"] = json!("closed");
+    }
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(rt.find("connection-banner").is_none());
+    tap(&mut rt, "connection-on-google_play");
+    tap(&mut rt, "connection-more-trigger");
+    assert!(rt.find("connection-disconnect").is_some());
+}
