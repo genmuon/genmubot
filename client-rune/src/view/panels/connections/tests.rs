@@ -887,6 +887,29 @@ fn developer_oauth_setup_shows_each_providers_fields_and_trusted_login() {
 }
 
 #[test]
+fn a_retired_app_can_be_found_and_disconnected_but_not_reconnected() {
+    let mut s = state("github");
+    select(&mut s, None);
+    s.boot["connectors"].as_array_mut().unwrap().push(json!({
+        "id":"hostinger", "name":"Hostinger", "status":"retired", "policy":"closed"
+    }));
+    s.edits.insert(SEARCH.into(), TextEdit::new("hosting"));
+    let mut rt = Runtime::new(s, crate::view::view, (390.0, 780.0), Env::new(false, 1.0));
+    for _ in 0..4 {
+        rt.frame(0.0);
+    }
+    tap(&mut rt, "connection-hostinger");
+    tap(&mut rt, "connection-more-trigger");
+    assert!(rt.find("connection-primary").is_none());
+    assert!(rt.find("connection-verify").is_none());
+    tap(&mut rt, "connection-disconnect");
+    tap(&mut rt, "connection-disconnect-confirm");
+    let write = take_write(&mut rt.state);
+    assert_eq!(write.scope.kind, Kind::Disconnect);
+    assert_eq!(write.scope.id, "hostinger");
+}
+
+#[test]
 fn an_app_the_company_has_not_opened_only_disconnects() {
     let mut s = state("apple");
     s.boot["connectors"][3]["policy"] = json!("closed");

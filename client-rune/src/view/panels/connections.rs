@@ -1451,6 +1451,7 @@ fn status(item: &Value) -> String {
             || tr("已连接"),
             |account| format!("{}\u{2003}{account}", tr("已连接")),
         ),
+        Some("retired") => tr("已停用"),
         Some("configured_unverified") => tr("已保存，未通过验证"),
         _ => tr("未连接"),
     }
@@ -1486,7 +1487,8 @@ fn app_card(item: &Value, key: String, k: &Kit) -> El {
             .flatten()
     } else {
         // Most apps are not connected yet: only one that needs a look says how it stands.
-        (item["status"] == "configured_unverified").then(|| status(item))
+        (item["status"] == "configured_unverified" || item["status"] == "retired")
+            .then(|| status(item))
     };
     let title = copy(name.clone(), k).max_lines(1);
     let words = match &caption {
@@ -1536,6 +1538,9 @@ fn app_card(item: &Value, key: String, k: &Kit) -> El {
 /// a Bot never gets one the company has not opened, and asks every time for one set so.
 fn policy(item: &Value, k: &Kit) -> Option<El> {
     use crate::view::badge::{Tone, badge};
+    if item["status"] == "retired" {
+        return None;
+    }
     let words = match item["policy"].as_str()? {
         "closed" => "公司未开放",
         "ask" => "每次都问",
@@ -2140,7 +2145,7 @@ fn bot_permission(s: &State, k: &Kit, connector: &Value) -> Option<El> {
 fn menu_reconnect(s: &State, item: &Value) -> bool {
     let editing = keyed(s, item) || typed(s) || (oauth_client(item) && s.connections.disclosure);
     let settled = is_stdio(item) || (item["status"] == "connected" && item["custom"].is_string());
-    item["status"] != "disconnected" && !editing && !settled
+    item["status"] != "disconnected" && item["status"] != "retired" && !editing && !settled
 }
 
 fn detail(s: &State, k: &Kit, item: &Value) -> El {
@@ -2198,6 +2203,7 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
     use crate::view::badge::{Tone, badge};
     let standing = match item["status"].as_str() {
         Some("connected") => note("已连接", k),
+        Some("retired") => badge(status(item), Tone::Plain, k),
         Some("configured_unverified") => badge(tr("已保存，未通过验证"), Tone::Warning, k),
         _ => note("未连接", k),
     };

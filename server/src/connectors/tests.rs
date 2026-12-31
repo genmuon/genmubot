@@ -1712,177 +1712,6 @@ async fn a_long_tool_list_reaches_a_bot_as_names_and_it_asks_for_the_few_it_need
     assert_eq!(picked, json!({"tools": [long[7]]}));
 }
 #[tokio::test]
-async fn only_verified_hostinger_operations_run_without_approval() {
-    use crate::runner::Access;
-
-    let db = crate::Connection::open_in_memory().unwrap();
-    crate::init_db(&db).unwrap();
-    db.execute(
-        "INSERT INTO bots(id,name,provider,project) VALUES('b','bot','codex','/tmp')",
-        [],
-    )
-    .unwrap();
-    db.execute(
-        "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','p','running','k')",
-        [],
-    )
-    .unwrap();
-    let mut app = crate::app(db);
-    app.connectors = std::sync::Arc::new(hub());
-    let hub = &app.connectors;
-    let custom = hub.register(
-        "custom-000000000997",
-        "Self-hosted",
-        Some("https://mcp.example/mcp"),
-    );
-    let tools = vec![
-        json!({"name":"search","annotations":{"readOnlyHint":true}}),
-        json!({"name":"execute","annotations":{"readOnlyHint":false}}),
-        json!({"name":"multi-execute","annotations":{"readOnlyHint":false}}),
-        json!({"name":"other"}),
-    ];
-    let cache = |id, tools: Vec<Value>| {
-        hub.tools
-            .lock()
-            .unwrap()
-            .insert(id, (tools.into(), Instant::now() + Duration::from_secs(60)));
-    };
-    for id in ["hostinger", "notion", custom.id] {
-        cache(id, tools.clone());
-        signed_in(hub, id);
-    }
-    let run = |access| {
-        crate::bot_tools::executor(
-            app.clone(),
-            "b".into(),
-            "t".into(),
-            access,
-            Some(vec!["hostinger".into(), "notion".into(), custom.id.into()]),
-            true,
-            None,
-        )
-    };
-    let write_bot = run(Access::Workspace);
-    let read_bot = run(Access::ReadOnly);
-    let read = "fixture_get";
-    let list = "fixture_list";
-    let write = "fixture_update";
-    let unknown = "fixture_unknown";
-    let single = json!({"operation":read,"params":{"id":7}});
-    let batch =
-        json!({"steps":[{"operation":list},{"operation":read,"params":{"id":"$steps.0.0.id"}}]});
-    let mixed = json!({"operation":write,"steps":[{"operation":read}]});
-    let search_result = |ops: Value| json!({"content":[{"type":"text","text":ops.to_string()}]});
-    let catalog = search_result(json!([
-        {"operation":read,"readOnly":true,"destructive":false},
-        {"operation":list,"readOnly":true,"destructive":false},
-        {"operation":write,"readOnly":false,"destructive":true}
-    ]));
-    let mut tool_error = catalog.clone();
-    tool_error["isError"] = json!(true);
-    let done = json!({"content":[{"type":"text","text":"fixture read result"}]});
-    let lookup = |query| json!({"name":"search","arguments":{"query":query,"limit":20}});
-    let protocol_error =
-        json!({"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"fixture lookup failed"}});
-    let invalid_hint = search_result(json!([{"operation":read,"readOnly":"true"}]));
-    let look = |query| (lookup(query), rpc(2, catalog.clone()));
-    // A read-only bot checks each operation both at authorization and before calling it.
-    let traffic = [
-        look(read),
-        look(read),
-        (
-            json!({"name":"execute","arguments":single}),
-            rpc(2, done.clone()),
-        ),
-        look(read),
-        look(list),
-        look(read),
-        look(list),
-        (
-            json!({"name":"multi-execute","arguments":batch}),
-            rpc(2, done),
-        ),
-        look(read),
-        look(write),
-        look(unknown),
-        (lookup(read), rpc(2, tool_error)),
-        (lookup(read), protocol_error.to_string()),
-        (lookup(read), rpc(2, invalid_hint)),
-    ];
-    let replies = traffic.iter().flat_map(|(_, reply)| {
-        [
-            (MCP_HELLO.0, rpc(1, json!({}))),
-            ("202 Accepted", String::new()),
-            ("200 OK", reply.clone()),
-        ]
-    });
-    let mut seen = mock(hub, replies.collect()).await;
-    let call = |id: &str, tool: &str, arguments: &Value| json!({"connector":id,"tool":tool,"arguments":arguments});
-    let hostinger = |tool, arguments: &Value| call("hostinger", tool, arguments);
-    let pending = |arguments: Value| {
-        let call = write_bot("connector_call".into(), arguments.clone());
-        async move {
-            let result = call.await.unwrap();
-            assert_eq!(result["status"], "pending_approval", "{arguments}");
-        }
-    };
-    for arguments in [
-        call("notion", "execute", &single),
-        call(custom.id, "execute", &single),
-        hostinger("other", &single),
-        hostinger("execute", &mixed),
-        hostinger("multi-execute", &mixed),
-        hostinger("execute", &json!({"operation":read,"steps":null})),
-        hostinger("execute", &json!({"operation":read,"params":[]})),
-        hostinger("execute", &json!({})),
-        hostinger("multi-execute", &json!({"steps":[]})),
-        hostinger("multi-execute", &json!({"steps":[{"operation":read},42]})),
-        hostinger(
-            "multi-execute",
-            &json!({"steps":[{"operation":read,"unknown":true}]}),
-        ),
-    ] {
-        pending(arguments).await;
-    }
-    assert!(
-        read_bot("connector_call".into(), hostinger("execute", &mixed))
-            .await
-            .unwrap_err()
-            .contains("只读权限")
-    );
-    for (tool, arguments) in [("execute", &single), ("multi-execute", &batch)] {
-        let result = read_bot("connector_call".into(), hostinger(tool, arguments))
-            .await
-            .unwrap();
-        assert_eq!(result["status"], 200);
-        assert_eq!(result["data"]["content"][0]["text"], "fixture read result");
-    }
-    let batch_with_write = json!({"steps":[{"operation":read},{"operation":write}]});
-    pending(hostinger("multi-execute", &batch_with_write)).await;
-    pending(hostinger("execute", &json!({"operation":unknown}))).await;
-    for _ in 0..3 {
-        pending(hostinger("execute", &single)).await;
-    }
-    // A generic annotation cannot waive operation verification for Hostinger's execute.
-    cache(
-        "hostinger",
-        vec![json!({"name":"execute","annotations":{"readOnlyHint":true}})],
-    );
-    pending(hostinger("execute", &single)).await;
-    hub.forget(custom.id);
-
-    for (expected, _) in traffic {
-        seen.try_recv().unwrap(); // initialize
-        seen.try_recv().unwrap(); // notifications/initialized
-        let raw = seen.try_recv().unwrap();
-        let (_, body) = raw.split_once("\r\n\r\n").unwrap();
-        let rpc: Value = serde_json::from_str(body).unwrap();
-        assert_eq!(rpc["method"], "tools/call");
-        assert_eq!(rpc["params"], expected);
-    }
-    assert!(seen.try_recv().is_err());
-}
-#[tokio::test]
 async fn an_mcp_read_runs_for_every_tier_and_any_other_call_needs_write_access_and_the_owner() {
     use crate::runner::Access;
     for access in [Access::ReadOnly, Access::Workspace, Access::Full] {
@@ -3952,6 +3781,105 @@ async fn company_connector_late_probe_never_restores_or_overwrites_local_state()
 }
 
 #[tokio::test]
+async fn a_retired_connector_can_only_be_disconnected() {
+    let mut a = app_with_a_bot();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("credentials");
+    let store = Store::open(path.clone()).unwrap();
+    for id in ["hostinger", "github", "unrelated"] {
+        store
+            .update(id, |entry| {
+                entry
+                    .fields
+                    .insert("access_token".into(), "private-value".into());
+            })
+            .unwrap();
+    }
+    drop(store);
+    a.connectors = Arc::new(Hub::new(Store::open(path.clone()).unwrap()));
+    a.db().execute_batch(
+        r#"INSERT INTO bot_metadata(bot_id,connectors) VALUES('b','["github","hostinger"]');
+           INSERT INTO connector_grants VALUES('b','hostinger','order','m'),('b','github','search','m');"#,
+    ).unwrap();
+    let catalog = a.connectors.catalog(&a);
+    let rows = catalog.as_array().unwrap();
+    assert!(rows.iter().all(|c| c["id"] != "unrelated"));
+    let old = rows.iter().find(|c| c["id"] == "hostinger").unwrap();
+    assert_eq!(old["status"], "retired");
+    assert_eq!(old["policy"], "closed");
+    assert!(!old.to_string().contains("private-value"));
+    assert!(!a.connectors.exists("hostinger"));
+    assert!(!a.connectors.is_connected(&a, "hostinger"));
+    assert!(a.connectors.connector("hostinger").is_err());
+    assert!(a.connectors.disconnect("unrelated").is_err());
+    let (status, gone) = send(
+        &a,
+        "DELETE",
+        "/api/connectors/hostinger/credentials",
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        (status, gone),
+        (200, json!({"id":"hostinger","removed":true}))
+    );
+    let saved = Store::open(path).unwrap();
+    assert!(saved.get("hostinger").is_none());
+    assert!(saved.get("github").is_some() && saved.get("unrelated").is_some());
+    assert!(!a
+        .connectors
+        .catalog(&a)
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["id"] == "hostinger"));
+    let c = a.db();
+    let ids: String = c
+        .query_row(
+            "SELECT connectors FROM bot_metadata WHERE bot_id='b'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ids, r#"["github"]"#);
+    assert_eq!(
+        crate::approvals::grants(&c, "b").unwrap(),
+        vec![json!({"connector":"github","tool":"search"})]
+    );
+}
+
+#[tokio::test]
+async fn retired_connector_selections_never_expand_or_block_bot_access() {
+    let a = app_with_a_bot();
+    a.db()
+        .execute_batch(
+            r#"INSERT INTO bot_metadata(bot_id,connectors) VALUES('b','["hostinger","github"]');"#,
+        )
+        .unwrap();
+    let selected = || crate::bot_config::run_settings(&a.db(), "b").unwrap().1;
+    assert_eq!(selected(), Some(vec!["github".to_owned()]));
+    let (status, bot) = send(
+        &a,
+        "PATCH",
+        "/api/bots/b",
+        json!({"connectors":["hostinger"]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{bot}");
+    assert_eq!(bot["connectors"], json!([]));
+    assert_eq!(selected(), Some(vec![]));
+    let (status, _) = send(
+        &a,
+        "PATCH",
+        "/api/bots/b",
+        json!({"connectors":["hostinger","unknown"]}),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(selected(), Some(vec![]));
+}
+
+#[tokio::test]
 async fn removing_an_added_server_takes_it_off_every_bot() {
     let a = app_with_a_bot();
     let refused = send(
@@ -5110,7 +5038,7 @@ async fn mcp_is_read_distrusts_added_servers_and_requires_strict_bool_hint_exhau
 
     let builtin_mcp = CONNECTORS
         .iter()
-        .find(|c| c.auth == Auth::Mcp && c.id != "hostinger")
+        .find(|c| c.auth == Auth::Mcp)
         .expect("at least one built-in MCP connector exists");
     signed_in(&h, builtin_mcp.id);
 

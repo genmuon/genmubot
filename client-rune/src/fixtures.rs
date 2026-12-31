@@ -2856,9 +2856,8 @@ pub fn connections(s: &mut State) {
         app("figma", "Figma", "设计"),
         app("stripe", "Stripe", "商务"),
         app("posthog", "PostHog", "数据"),
-        app("klaviyo", "Klaviyo", "营销"),
-        app("mercury", "Mercury", "财务"),
-        app("exa", "Exa", "搜索"),
+        app("ahrefs", "Ahrefs", "营销"),
+        app("freee", "freee", "财务"),
         app("apple", "App Store Connect", "发布"),
     ];
     // A few already in, as an owner's list has them.
