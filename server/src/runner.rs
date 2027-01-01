@@ -982,11 +982,7 @@ fn os_sandbox_writes<'a>(
         state_dirs.retain(|dir| dir != &home.join(".cache") && dir != &home.join("Library/Caches"));
     }
     let write_project = launch.access != Access::ReadOnly;
-    let shared = if write_project {
-        walls.writable().map(PathBuf::as_path).collect()
-    } else {
-        Vec::new()
-    };
+    let shared = walls.sandbox_shares(write_project, isolated_home.is_some());
     let mut readable_files: Vec<&Path> = if provider == "gemini" || api_sessions_dir.is_some() {
         Vec::new()
     } else {
@@ -1446,6 +1442,17 @@ fn shared_project(launch: &Launch<'_>) -> Option<PathBuf> {
 }
 
 impl Walls {
+    fn sandbox_shares(&self, write_project: bool, isolated: bool) -> Vec<&Path> {
+        if write_project {
+            self.writable().map(PathBuf::as_path).collect()
+        } else if isolated {
+            // The isolated home hides even the owner's shared projects. Re-expose them read-only.
+            self.shared.as_deref().into_iter().collect()
+        } else {
+            Vec::new()
+        }
+    }
+
     async fn prepare(
         &mut self,
         launch: &Launch<'_>,

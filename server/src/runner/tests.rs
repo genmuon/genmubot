@@ -2337,6 +2337,22 @@ async fn a_key_the_vendor_refuses_is_told_apart_from_other_failures() {
 }
 
 #[test]
+fn isolated_read_only_turns_mount_only_the_authorized_shared_project() {
+    let shared = Path::new("/space/Projects");
+    let work = Path::new("/space/conversation/work");
+    let mut walls = Walls {
+        shared: Some(shared.to_owned()),
+        work: Some(work.to_owned()),
+        ..Walls::default()
+    };
+    assert_eq!(walls.sandbox_shares(false, true), [shared]);
+    assert!(walls.sandbox_shares(false, false).is_empty());
+    assert_eq!(walls.sandbox_shares(true, true), [shared, work]);
+    walls.shared = None;
+    assert!(walls.sandbox_shares(false, true).is_empty());
+}
+
+#[test]
 fn the_shared_projects_folder_is_writable_below_full_and_not_when_read_only() {
     let a = crate::solo_app();
     let walls = Walls {
@@ -5526,16 +5542,18 @@ async fn isolated_linux_provider_launch_rules_and_scoped_tool_calls() {
         "echo"
     );
 
-    for provider in [
-        "codex",
-        "claude",
-        "opencode",
-        "gemini",
-        "antigravity",
-        "cursor",
-        "api",
+    for (provider, access) in [
+        ("codex", Access::Full),
+        ("claude", Access::Full),
+        ("opencode", Access::Full),
+        ("gemini", Access::Full),
+        ("antigravity", Access::Full),
+        ("cursor", Access::Full),
+        ("api", Access::Full),
+        ("api", Access::ReadOnly),
     ] {
         let mut launch = account_launch(&a, &choice, provider, None, None);
+        launch.access = access;
         launch.bot_id = Some("one");
         launch.data = &data;
         launch.workspaces = &bots;
@@ -5545,7 +5563,12 @@ async fn isolated_linux_provider_launch_rules_and_scoped_tool_calls() {
         } else {
             local_vault::boundary(true, provider, launch.access, false).unwrap()
         };
-        let mut walls = Walls::default();
+        let shared = shared_project(&launch).unwrap();
+        std::fs::write(shared.join("input"), "shared").unwrap();
+        let mut walls = Walls {
+            shared: Some(shared.clone()),
+            ..Walls::default()
+        };
         assert!(walls
             .prepare(
                 &launch,
@@ -5592,17 +5615,25 @@ async fn isolated_linux_provider_launch_rules_and_scoped_tool_calls() {
             test ! -e "$HOME/.cache/private"
             test ! -e "$vault"
             echo ok > "$HOME/.cache/local"
-            echo ok > "$project/result"
+            test "$(cat "$shared/input")" = shared
+            if [ "$read_only" = true ]; then
+                if touch "$shared/new" 2>/dev/null; then exit 1; fi
+                if touch "$project/new" 2>/dev/null; then exit 1; fi
+            else
+                echo ok > "$project/result"
+            fi
         "#
                 ])
                 .env("HOME", &home)
                 .env("project", &project)
+                .env("shared", &shared)
+                .env("read_only", (access == Access::ReadOnly).to_string())
                 .env("vault", &vault)
                 .env("sibling", &sibling)
                 .status()
                 .unwrap()
                 .success(),
-            "{provider}"
+            "{provider} {access:?}"
         );
         assert!(!home.join(".cache/local").exists());
     }
