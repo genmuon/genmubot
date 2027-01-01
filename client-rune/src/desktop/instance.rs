@@ -324,19 +324,27 @@ fn lock_path(profile: &Path) -> io::Result<PathBuf> {
     let mut parent = profile.clone();
     for part in [".genmubot", "app"] {
         parent.push(part);
-        match fs::symlink_metadata(&parent) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
-            Ok(_) => return Err(io::Error::other("instance directory must not be a link")),
+        let metadata = match fs::symlink_metadata(&parent) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 #[cfg(unix)]
-                {
+                let result = {
                     use std::os::unix::fs::DirBuilderExt;
-                    fs::DirBuilder::new().mode(0o700).create(&parent)?;
-                }
+                    fs::DirBuilder::new().mode(0o700).create(&parent)
+                };
                 #[cfg(not(unix))]
-                fs::create_dir(&parent)?;
+                let result = fs::create_dir(&parent);
+                if let Err(e) = result
+                    && e.kind() != io::ErrorKind::AlreadyExists
+                {
+                    return Err(e);
+                }
+                // A concurrent launch may have created this component. Inspect it either way.
+                fs::symlink_metadata(&parent)?
             }
-            Err(e) => return Err(e),
+            result => result?,
+        };
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err(io::Error::other("instance directory must not be a link"));
         }
         if !parent.canonicalize()?.starts_with(&profile) {
             return Err(io::Error::other("instance directory escaped its profile"));
@@ -344,7 +352,6 @@ fn lock_path(profile: &Path) -> io::Result<PathBuf> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let metadata = fs::metadata(&parent)?;
             // SAFETY: `geteuid` takes no arguments and cannot fail.
             if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
                 return Err(io::Error::other(
