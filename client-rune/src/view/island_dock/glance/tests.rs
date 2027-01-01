@@ -648,7 +648,9 @@ fn a_fast_double_click_on_a_bookmark_counts_once() {
     for (key, id) in [("island-bookmark-space", SPACE), ("usage-entry", USAGE)] {
         let mut rt = screen(fixtures::shelf, 1180., 780.);
         rt.poll = Some(crate::view::poll_motion);
-        let (x, y) = rt.find(key).unwrap();
+        // The right half overlaps the folder row or range button after opening.
+        let [left, top, width, height] = rect(&rt, key);
+        let (x, y) = (left + width * 0.75, top + height / 2.);
         for _ in 0..2 {
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
@@ -660,7 +662,6 @@ fn a_fast_double_click_on_a_bookmark_counts_once() {
         assert_eq!(rt.state.usage.days, 30);
         // The page answers again once that press would be another click.
         rt.frame(1.);
-        let (x, y) = rt.find("usage-range-7").unwrap_or((x, y));
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.);
@@ -1746,8 +1747,8 @@ fn a_straight_move_into_an_open_list_may_brush_the_next_bookmark() {
     let (x, y) = rt.find(INBOX).unwrap();
     let (to_x, to_y) = rt.find(&format!("glance-member-{last}")).unwrap();
     let [left, top, width, height] = rect(&rt, PULLS);
-    // 150 points a second.
-    let steps = ((to_x - x).hypot(to_y - y) / 2.5).ceil();
+    // Cross the narrower rail slowly enough to trigger a normal hover.
+    let steps = ((to_x - x).hypot(to_y - y) * 60. / 100.).ceil();
     let mut brushed = Duration::ZERO;
     for step in 1..=steps as usize {
         let part = step as f32 / steps;
@@ -1759,7 +1760,7 @@ fn a_straight_move_into_an_open_list_may_brush_the_next_bookmark() {
         advance(&mut rt, 1);
         assert!(shown(&rt.state), "{px} {py}");
     }
-    assert!(brushed > TAB_DWELL, "{brushed:?}");
+    assert!(brushed > TAB_DWELL && brushed < PASS_DWELL, "{brushed:?}");
     advance(&mut rt, 30);
     assert_eq!(rt.state.island_dock.glance.stack.as_deref(), Some("mail"));
     // The way back does not close it either.
@@ -2406,7 +2407,14 @@ fn a_bookmark_says_its_name_its_count_and_whether_it_is_open() {
         });
         settle(&mut rt);
         for (key, words) in [
-            (PULLS, format!("GitHub, 有 PR 待审阅{open}")),
+            (
+                PULLS,
+                if narrow(&rt.state) {
+                    format!("GitHub, 有 PR 待审阅{open}")
+                } else {
+                    format!("GitHub\u{2003}个人, 有 PR 待审阅{open}")
+                },
+            ),
             (INBOX, format!("工作邮箱, 1 封未读邮件{closed}")),
             ("island-bookmark-space", format!("资料空间{closed}")),
             (

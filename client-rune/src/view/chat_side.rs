@@ -2736,11 +2736,11 @@ mod tests {
         // Logical width 600pt (e.g. 780px physical width at 130% UI zoom) keeps the left resize
         // edge inside the window.
         super::island_dock::measure(&s, 600.0, 720.0, 10.0, false);
-        assert_eq!(width(&s), 538.0); // 32pt rail, 20pt gutter and 10pt grip.
+        assert_eq!(width(&s), 530.0); // 40pt rail, 20pt gutter and 10pt grip.
         s.islands
             .push(json!({"id":"git","name":"GitHub","kind":"github"}));
         super::island_dock::measure(&s, 600.0, 720.0, 10.0, false);
-        assert_eq!(width(&s), 522.0); // Same clearance with a 48pt rail.
+        assert_eq!(width(&s), 530.0); // Adding a connector leaves the chat in place.
         super::island_dock::measure(&s, 1440.0, 900.0, 10.0, false);
         assert_eq!(width(&s), 640.0);
 

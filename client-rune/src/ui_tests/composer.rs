@@ -1932,7 +1932,7 @@ fn desktop_bookmark_hover_keeps_the_reply_and_composer_in_place() {
         );
         let key = "island-bookmark-notes";
         let resting = rect(&rt, key);
-        assert!((resting[2] - 32.0 * zoom).abs() < 1.0, "{resting:?}");
+        assert!((resting[2] - 40.0 * zoom).abs() < 1.0, "{resting:?}");
         assert!(resting[0] + resting[2] <= reply[0]);
 
         hover(&mut rt, key);

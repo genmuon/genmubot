@@ -59,7 +59,7 @@ impl Space {
                 .clamp(MIN_WIDTH, MAX_WIDTH),
             beside,
             narrow,
-            rail: super::STEP,
+            rail: if narrow { super::STEP } else { super::RAIL },
             rows: (avail_h / (MIN_HEIGHT + PANEL_GAP)).floor().max(1.0) as usize,
         }
     }

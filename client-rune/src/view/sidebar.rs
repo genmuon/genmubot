@@ -105,7 +105,7 @@ fn rail_glyph(k: &Kit, icon: &'static rune::Icon, selected: bool) -> El {
     } else {
         k.c.icon_base
     };
-    icons::hover_glyph(icon, 15., 1.8, [ink, k.c.text_accent], selected)
+    icons::hover_glyph(icon, 16., 1.8, [ink, k.c.text_accent], selected)
 }
 
 fn toggle_company(s: &mut State) {
@@ -150,7 +150,7 @@ fn team_key(s: &State, k: &Kit, size: f32) -> Option<El> {
     });
     if !compact {
         return Some(
-            rail_key(s, k, key, &name, rail_glyph(k, icon, selected), None, badge)
+            rail_key(s, k, key, &name, rail_glyph(k, icon, selected), badge)
                 .label(name)
                 .disabled(!s.ready)
                 .on_press(island_dock::once(toggle_company)),
@@ -366,18 +366,6 @@ pub(super) fn add_menu(s: &State) -> super::menu::Menu {
 
 pub(super) fn listed_room(bot: &Value) -> bool {
     bot["members"].is_array() && bot["deleted"] != true && bot["hidden"] != true
-}
-
-pub(super) fn rail_has_badge(s: &State, show_bots: bool) -> bool {
-    company_entry(s).is_some_and(|company| company.waiting_count(s) > 0)
-        || s.work_bots().any(|bot| {
-            let visible = if bot["members"].is_array() {
-                listed_room(bot)
-            } else {
-                show_bots
-            };
-            visible && (bot["unread"] == true || pending_count(bot) > 0)
-        })
 }
 
 fn collaboration_news(s: &State) -> News {
@@ -2899,13 +2887,19 @@ fn attention_dot(news: News, k: &Kit) -> Option<El> {
 
 fn bookmark_marks(news: &News, k: &Kit) -> Option<El> {
     (news.pending > 0 || news.unread).then(|| {
-        el().w_full()
+        el().key("marker")
+            .absolute(0., 0.)
+            .w_full()
             .h_full()
-            .center()
             .children((news.pending > 0).then(|| {
                 let label =
                     genmubot_client_core::i18n::t("{0} 项等你处理", &[&news.pending.to_string()]);
-                super::badge::bookmark_count(news.pending, true, k).label(label)
+                let count = super::badge::bookmark_count(news.pending, true, k).label(label);
+                if news.unread {
+                    count.pin(None, None, Some(2.), Some(1.))
+                } else {
+                    count
+                }
             }))
             .children(unread_dot(news.unread, k).map(super::badge::bookmark_dot))
     })
@@ -3113,7 +3107,6 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
             "settings-entry",
             &me,
             avatar.on_hover_change(hover),
-            None,
             [],
         )
     } else {
@@ -3163,7 +3156,6 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
                 "cli-upgrade",
                 short.as_deref().unwrap_or(&title),
                 rail_glyph(k, &icons::DOWNLOAD, false),
-                None,
                 [],
             );
             if short.is_some() {
@@ -3205,7 +3197,7 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
             } else {
                 rail_glyph(k, icon, selected)
             };
-            let key = rail_key(s, k, key, &name, mark, None, [])
+            let key = rail_key(s, k, key, &name, mark, [])
                 .label(name)
                 .disabled(off);
             if dockable {
@@ -3435,7 +3427,7 @@ mod tests {
             assert!(groups.hidden.is_empty() && groups.pinned.is_empty());
             let status = news(&s);
             assert!(!status.unread && !status.working && status.pending == 0);
-            assert!(!rail_has_badge(&s, true));
+            assert!(news_words(&s).is_none());
         }
     }
 
