@@ -484,6 +484,44 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_first_launches_share_the_lock_path() {
+        for _ in 0..8 {
+            let home = tempfile::tempdir().unwrap();
+            let start = std::sync::Barrier::new(2);
+            let launch = || {
+                start.wait();
+                lock_path(home.path()).unwrap()
+            };
+            thread::scope(|scope| {
+                let other = scope.spawn(launch);
+                assert_eq!(launch(), other.join().unwrap());
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn instance_directories_cannot_be_links_or_writable_by_others() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let home = tempfile::tempdir().unwrap();
+        let target = home.path().join("target");
+        fs::create_dir(&target).unwrap();
+        for dir in [
+            home.path().join(".genmubot"),
+            home.path().join(".genmubot/app"),
+        ] {
+            symlink(&target, &dir).unwrap();
+            assert!(lock_path(home.path()).is_err());
+            fs::remove_file(&dir).unwrap();
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(lock_path(home.path()).is_err());
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(lock_path(home.path()).is_ok());
+    }
+
+    #[test]
     fn second_launch_wakes_only_the_same_profile() {
         let first_home = tempfile::tempdir().unwrap();
         let other_home = tempfile::tempdir().unwrap();
