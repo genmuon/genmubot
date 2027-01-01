@@ -174,7 +174,7 @@ fn new_token() -> String {
 }
 
 async fn loopback() -> Result<(tokio::net::TcpListener, String), String> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let listener = tokio::net::TcpListener::bind((crate::auxiliary_loopback(), 0))
         .await
         .map_err(|_| "Cannot bind tool capability listener")?;
     let host = listener
@@ -808,7 +808,8 @@ fn validate_endpoint(endpoint: &str) -> Result<(), String> {
     }
     let url = reqwest::Url::parse(endpoint).map_err(|_| "Invalid tool endpoint")?;
     if url.scheme() != "http"
-        || url.host_str() != Some("127.0.0.1")
+        || !(url.host_str() == Some("127.0.0.1")
+            || (cfg!(target_os = "linux") && url.host_str() == Some("127.0.0.2")))
         || url.port().is_none()
         || url.path() != "/"
         || url.query().is_some()
@@ -1258,6 +1259,8 @@ pub(crate) mod tests {
             "https://evil.test",
             "http://localhost:123",
             "http://127.0.0.1:123/?q=x",
+            "http://127.0.0.3:41000",
+            "http://127.0.0.2:41000/other",
             "http://127.0.0.1:123/other",
             "http://u:p@127.0.0.1:123",
         ] {

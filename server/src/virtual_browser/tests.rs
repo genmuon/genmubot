@@ -1692,3 +1692,160 @@ async fn owner_screenshot_does_not_spawn_bot_close_guards_takeover_and_status_pr
 
     manager.shutdown_all().await;
 }
+
+#[test]
+fn profile_storage_upgrades_in_place_and_is_bound_to_the_bot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let profiles = tmp.path().join(BROWSER_PROFILES_DIR);
+    let first = profiles.join("first");
+    let other = profiles.join("other");
+    ensure_private_dir(&first).unwrap();
+    ensure_private_dir(&other).unwrap();
+    let old = BotStorageSnapshot {
+        cookies: vec![json!({"domain":"example.org","value":"synthetic-cookie"})],
+        saved_at_ms: 42,
+    };
+    let path = first.join(STORAGE_FILE_NAME);
+    let legacy = first.join("storage.json");
+    std::fs::write(&legacy, serde_json::to_vec(&old).unwrap()).unwrap();
+    assert_eq!(load_bot_storage(&first).unwrap(), Some(old));
+    assert!(!legacy.exists());
+    let mut bytes = std::fs::read(&path).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("synthetic-cookie"));
+    std::fs::write(other.join(STORAGE_FILE_NAME), &bytes).unwrap();
+    assert!(load_bot_storage(&other).is_err());
+    std::fs::copy(first.join("storage.key"), other.join("storage.key")).unwrap();
+    assert!(load_bot_storage(&other).is_err());
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(load_bot_storage(&first).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn private_pipe_frames_fragmented_json_and_rejects_incomplete_replies() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    let (from_browser, mut replies) = tokio::io::duplex(16);
+    let (mut commands, to_browser) = tokio::io::duplex(256);
+    let client = CdpClient::over_pipe(from_browser, to_browser);
+    let browser = tokio::spawn(async move {
+        let mut input = BufReader::new(&mut commands);
+        let mut frame = Vec::new();
+        input.read_until(0, &mut frame).await.unwrap();
+        assert_eq!(frame.pop(), Some(0));
+        let msg: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(msg["method"], "Browser.getVersion");
+        let reply = json!({"id": msg["id"], "result":{"version":"test"}}).to_string();
+        replies.write_all(reply.as_bytes()).await.unwrap();
+        replies.write_all(&[0]).await.unwrap();
+        frame.clear();
+        input.read_until(0, &mut frame).await.unwrap();
+        replies.write_all(b"{").await.unwrap();
+    });
+    let answer = client
+        .send("Browser.getVersion", json!({}), None)
+        .await
+        .unwrap();
+    assert_eq!(answer["version"], "test");
+    assert!(matches!(
+        client.send("Browser.close", json!({}), None).await,
+        Err(CdpError::Closed)
+    ));
+    browser.await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires an unprivileged Linux account, installed browser and isolated workspaces"]
+async fn isolated_linux_browser_takeover_and_handback() {
+    assert!(crate::isolate_workspaces());
+    let root = tempfile::tempdir().unwrap();
+    let manager = VirtualSurfaceManager::new(VirtualSurfaceConfig::new(root.path()));
+    let storage = BotStorageSnapshot {
+        cookies: vec![
+            json!({"domain":"example.org", "name":"session","value":"fixture","path":"/"}),
+        ],
+        saved_at_ms: 1,
+    };
+    save_bot_storage(&manager.bot_profile_dir("one").unwrap(), &storage).unwrap();
+    let a = manager.ensure_surface("one").await.unwrap();
+    let b = manager.ensure_surface("two").await.unwrap();
+    let first = manager
+        .inner
+        .existing_surface_entry("one")
+        .unwrap()
+        .unwrap();
+    let second = manager
+        .inner
+        .existing_surface_entry("two")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        first.session.export_storage().await.unwrap().cookies[0]["value"],
+        "fixture"
+    );
+    assert!(second
+        .session
+        .export_storage()
+        .await
+        .unwrap()
+        .cookies
+        .is_empty());
+    assert_ne!(a.browser_context_id, b.browser_context_id);
+    let click = || SurfaceInput::Click {
+        x: 0.5,
+        y: 0.25,
+        right: false,
+        button: None,
+        count: 1,
+        display: None,
+    };
+    let bot_click = |id| manager.execute_bot_command(id, SurfaceCmd::Input { input: click() });
+    bot_click("one").await.unwrap();
+    let frame = bridge::handle_screen(&manager, "one", None, false)
+        .await
+        .unwrap();
+    assert!(frame["image"]
+        .as_str()
+        .is_some_and(|bytes| !bytes.is_empty()));
+    assert_eq!(frame["held"], false);
+    assert_eq!(
+        bridge::handle_screen_input(&manager, "one", click()).await,
+        Err(SurfaceError::TakeoverRequired)
+    );
+    let take = bridge::handle_control(&manager, "one", true).await.unwrap();
+    assert_eq!(take["control"], "human");
+    bridge::handle_screen_input(&manager, "one", click())
+        .await
+        .unwrap();
+    assert_eq!(bot_click("one").await, Err(SurfaceError::TakeoverActive));
+    bot_click("two").await.unwrap();
+    let release = bridge::handle_control(&manager, "one", false)
+        .await
+        .unwrap();
+    assert_eq!(release["control"], "bot");
+    bot_click("one").await.unwrap();
+    // Advance only the activity clock. Leave the real browser and transport running.
+    *manager.inner.last_activity.lock().unwrap() =
+        Instant::now() - Duration::from_secs(IDLE_BROWSER_SECS + 1);
+    manager.inner.maybe_reap_idle().await;
+    assert!(!manager.is_browser_running());
+    let profile = manager.bot_profile_dir("one").unwrap();
+    assert_eq!(
+        load_bot_storage(&profile).unwrap().unwrap().cookies[0]["value"],
+        "fixture"
+    );
+    assert!(!profile.join("storage.json").exists());
+    // Reopen a new browser process, not just the saved file.
+    manager.ensure_surface("one").await.unwrap();
+    let restored = manager
+        .inner
+        .existing_surface_entry("one")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        restored.session.export_storage().await.unwrap().cookies[0]["value"],
+        "fixture"
+    );
+    manager.shutdown_all().await;
+}

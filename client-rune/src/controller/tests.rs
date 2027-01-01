@@ -3368,6 +3368,36 @@ mod localization_tests {
     use super::*;
 
     #[test]
+    #[ignore = "changes the process language; run localization_tests serially"]
+    fn compact_notice_translates_on_display_and_clears_after_language_change() {
+        use genmubot_client_core::i18n;
+        let (mut state, _commands, _events) = connected();
+        state.selected = Some("alpha".into());
+        state.thread = Some("original".into());
+        let scope = crate::composition::Scope::new(
+            state.backend_session.unwrap(),
+            "alpha",
+            Some("original"),
+        );
+        let saved = i18n::current();
+        i18n::set_language("en");
+        apply_thread_compact(
+            &mut state,
+            scope,
+            Ok(json!({"in_place":true,"task_id":"compact-1"})),
+        );
+        let displayed = || i18n::t_server(state.notice.as_deref().unwrap_or_default());
+        let english = displayed();
+        i18n::set_language("zh");
+        let chinese = displayed();
+        state.clear_compact_notice();
+        i18n::set_language(saved);
+        assert!(!english.is_empty() && english != chinese);
+        assert_eq!(chinese, State::COMPACT_NOTICE);
+        assert!(state.notice.is_none() && state.pending_compact_task.is_none());
+    }
+
+    #[test]
     #[ignore = "compares notices across process-wide language changes; run with localization_tests -- --ignored --test-threads=1"]
     fn a_run_end_raises_each_budget_alert_once_a_day() {
         let (mut state, commands, _events) = connected();
@@ -4883,6 +4913,26 @@ fn thread_fork_switches_to_new_thread_and_posts_to_fork_endpoint() {
 }
 
 #[test]
+fn compact_notice_belongs_to_the_chat_that_requested_it() {
+    let (mut state, _commands, _events) = connected();
+    state.selected = Some("alpha".into());
+    state.thread = Some("original".into());
+    let scope =
+        crate::composition::Scope::new(state.backend_session.unwrap(), "alpha", Some("original"));
+    let reply = json!({"in_place":true,"task_id":"compact-1"});
+    apply_thread_compact(&mut state, scope.clone(), Ok(reply.clone()));
+    assert_eq!(state.notice.as_deref(), Some("正在压缩上下文…"));
+    state.select_thread(Some("other".into()));
+    assert!(state.notice.is_none() && state.pending_compact_task.is_none());
+    state.notice = Some("other update".into());
+    apply_thread_compact(&mut state, scope, Ok(reply));
+    assert!(state.pending_compact_task.is_none());
+    assert_eq!(state.notice.as_deref(), Some("other update"));
+    state.clear_compact_notice();
+    assert_eq!(state.notice.as_deref(), Some("other update"));
+}
+
+#[test]
 fn in_place_thread_compact_stays_on_same_thread_rereads_dev_context_and_posts_compact_endpoint() {
     use crate::composition::Scope;
 
@@ -4973,10 +5023,7 @@ fn in_place_thread_compact_stays_on_same_thread_rereads_dev_context_and_posts_co
         state.panel_cache.contains_key(&ctx_path),
         "dev-context cache must not be prematurely evicted before compaction finishes"
     );
-    assert_eq!(
-        state.notice.as_deref(),
-        Some(crate::theme::tr("正在压缩上下文…").as_str())
-    );
+    assert_eq!(state.notice.as_deref(), Some(State::COMPACT_NOTICE));
 
     // Background / fast-fallback completion (without polling running=true first) reads ctx_path
     // again once the completed compact message arrives in apply_prepared_chat.
@@ -5098,10 +5145,7 @@ fn in_place_thread_compact_stays_on_same_thread_rereads_dev_context_and_posts_co
             )
         })),
     );
-    assert_eq!(
-        state.notice.as_deref(),
-        Some(crate::theme::tr("正在压缩上下文…").as_str())
-    );
+    assert_eq!(state.notice.as_deref(), Some(State::COMPACT_NOTICE));
     let stale_view = state.chat_view;
     apply_fixture_chat(
         &mut state,
@@ -5118,7 +5162,7 @@ fn in_place_thread_compact_stays_on_same_thread_rereads_dev_context_and_posts_co
     );
     assert_eq!(
         state.notice.as_deref(),
-        Some(crate::theme::tr("正在压缩上下文…").as_str()),
+        Some(State::COMPACT_NOTICE),
         "stale poll before the compact task appears must not clear the notice prematurely"
     );
     let fail_view = state.chat_view;

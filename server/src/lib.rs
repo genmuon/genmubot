@@ -77,6 +77,23 @@ pub mod sync_hub;
 pub mod task_context;
 pub mod time_util;
 pub mod tool_proxy;
+
+/// An administrator can require a filesystem boundary even for full-access bots.
+/// Only the Linux runner currently supports this additional boundary.
+pub(crate) fn isolate_workspaces() -> bool {
+    cfg!(target_os = "linux")
+        && std::env::var_os("GENMUBOT_ISOLATE_WORKSPACES").is_some_and(|v| v == "1")
+}
+
+/// Keep capability and filtered egress listeners separate from the application port.
+pub(crate) fn auxiliary_loopback() -> std::net::Ipv4Addr {
+    if isolate_workspaces() {
+        std::net::Ipv4Addr::new(127, 0, 0, 2)
+    } else {
+        std::net::Ipv4Addr::LOCALHOST
+    }
+}
+
 mod turn_engine;
 #[path = "../../shared/turn_failure.rs"]
 mod turn_failure;

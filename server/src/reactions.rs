@@ -215,7 +215,7 @@ pub(crate) async fn quick(a: &App, bot: &str, prompt: &str, kind: Quick) -> Resu
     }
     a.admit_unqueued().map_err(|error| error.1)?;
     let fail = |e: rusqlite::Error| e.to_string();
-    let (provider, project, choice, company, access, lowered) = {
+    let (provider, project, choice, company, access, lowered, managed) = {
         let c = a.read_db();
         let (provider, project) = c
             .query_row(
@@ -235,6 +235,11 @@ pub(crate) async fn quick(a: &App, bot: &str, prompt: &str, kind: Quick) -> Resu
         let own = bot_config::run_settings(&c, bot).map_err(fail)?.0;
         let (access, lowered) = unwatched(&provider, own, std::env::consts::OS)
             .ok_or("Windows 上只有用 Codex 的 Bot 能整理记忆。")?;
+        let managed = if crate::isolate_workspaces() {
+            bot_config::managed_project(a, &c, bot, &project)
+        } else {
+            None
+        };
         (
             provider,
             project,
@@ -242,6 +247,7 @@ pub(crate) async fn quick(a: &App, bot: &str, prompt: &str, kind: Quick) -> Resu
             company.is_some(),
             access,
             lowered,
+            managed,
         )
     };
     // After the lock: Codex's model list is read from its cache file, which can be megabytes.
@@ -288,7 +294,7 @@ pub(crate) async fn quick(a: &App, bot: &str, prompt: &str, kind: Quick) -> Resu
             lease: Some(&lease),
             redact: vec![lease.config().token.clone()],
             vault_keys: Default::default(),
-            managed_project: None,
+            managed_project: managed.as_deref(),
             review: isolated,
             plan_mode: false,
             compact_mode: compact || lowered,

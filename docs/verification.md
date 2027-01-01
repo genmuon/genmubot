@@ -72,3 +72,14 @@ scripted model replies, take a few seconds:
 ```sh
 python3 scripts/eval-runtime.py "$SERVER" --runs 1 --require-trace
 ```
+
+## 5. Linux workspace and browser checks
+
+Use a disposable non-root Linux account with Bubblewrap, user namespaces and a supported browser. Allow the test account to reach the tool listener on `127.0.0.2`. Keep the normal test suite on the default profile. Run these extra checks separately after building the server tests.
+
+```sh
+GENMUBOT_ISOLATE_WORKSPACES=1 cargo test --locked -p genmubot-server --lib -- \
+  --ignored --test-threads=1 isolated_linux
+```
+
+These checks use temporary workspaces and a local tool fixture. They cover concurrent mounts, provider launch rules, browser takeover, handback and idle shutdown without signing in to a provider.

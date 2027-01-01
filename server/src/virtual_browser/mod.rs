@@ -20,7 +20,6 @@ pub use cdp::{
 pub use types::{SurfaceCmd, SurfaceReplyPayload};
 
 use std::collections::HashMap;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -38,7 +37,7 @@ pub const TAKEOVER_LEASE_SECS: u64 = 30;
 pub const BROWSER_PATH_ENV: &str = "GENMUBOT_BROWSER_PATH";
 const BROWSER_PROFILES_DIR: &str = "browser-profiles";
 const SHARED_HOST_PROFILE: &str = "_shared_host";
-const STORAGE_FILE_NAME: &str = "storage.json";
+const STORAGE_FILE_NAME: &str = "storage.bin";
 const BROWSER_LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
 const PERSIST_STORAGE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -842,7 +841,10 @@ impl VirtualSurfaceInner {
         // Restore persisted login cookies/storage if present on disk.
         match load_bot_storage(&profile_dir) {
             Ok(Some(snapshot)) => {
-                let _ = session.restore_storage(&snapshot).await;
+                if let Err(error) = session.restore_storage(&snapshot).await {
+                    let _ = session.close().await;
+                    return Err(error.into());
+                }
             }
             Ok(None) => {}
             Err(err) => {
@@ -1256,9 +1258,31 @@ async fn launch_shared_browser(
         SurfaceError::BrowserLaunch(format!("failed to start SSRF egress proxy: {e}"))
     })?;
 
-    let mut cmd = Command::new(binary);
+    let private = crate::isolate_workspaces();
+    let mut cmd = if private {
+        // Remap the child's stdin/stdout to Chromium's pipe descriptors. The binary
+        // and its arguments are positional parameters, never shell source.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            r#"exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#,
+            "browser",
+        ])
+        .arg(binary)
+        .arg("--remote-debugging-pipe")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        cmd
+    } else {
+        let mut cmd = Command::new(binary);
+        cmd.arg("--remote-debugging-port=0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        cmd
+    };
     cmd.arg("--headless=new")
-        .arg("--remote-debugging-port=0")
         .arg(format!("--user-data-dir={}", user_data_dir.display()))
         .arg(format!("--proxy-server={}", proxy.proxy_url()))
         .arg("--proxy-bypass-list=<-loopback>")
@@ -1274,18 +1298,24 @@ async fn launch_shared_browser(
             viewport.width, viewport.height
         ))
         .arg("about:blank")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
         .kill_on_drop(true);
 
     let mut child = cmd
         .spawn()
         .map_err(|e| SurfaceError::BrowserLaunch(format!("{}: {e}", binary.display())))?;
 
-    let stderr = child.stderr.take().unwrap();
     let connected = async {
-        let ws_url = discover_devtools_ws_url(stderr, user_data_dir).await?;
+        if private {
+            let client =
+                CdpClient::over_pipe(child.stdout.take().unwrap(), child.stdin.take().unwrap());
+            // The pipe is already connected. Allow a cold start on a busy host the
+            // usual bounded CDP reply window instead of racing two different timers.
+            client
+                .send("Browser.getVersion", serde_json::json!({}), None)
+                .await?;
+            return Ok(client);
+        }
+        let ws_url = discover_devtools_ws_url(child.stderr.take().unwrap(), user_data_dir).await?;
         Ok(CdpClient::connect(&ws_url).await?)
     };
     let client = match connected.await {
@@ -1369,6 +1399,9 @@ fn validate_bot_id(bot_id: &str) -> Result<(), SurfaceError> {
 
 fn ensure_private_dir(dir: &Path) -> Result<(), SurfaceError> {
     std::fs::create_dir_all(dir)?;
+    if !std::fs::symlink_metadata(dir)?.is_dir() {
+        return Err(SurfaceError::Io("invalid browser profile directory".into()));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1377,34 +1410,52 @@ fn ensure_private_dir(dir: &Path) -> Result<(), SurfaceError> {
     Ok(())
 }
 
+fn storage_domain(profile_dir: &Path) -> Result<String, SurfaceError> {
+    let id = profile_dir
+        .file_name()
+        .and_then(|id| id.to_str())
+        .ok_or_else(profile_error)?;
+    validate_bot_id(id)?;
+    Ok(format!("browser-profile/v1/{id}"))
+}
+
+fn profile_error() -> SurfaceError {
+    SurfaceError::Io("browser profile unavailable".into())
+}
+
 fn load_bot_storage(profile_dir: &Path) -> Result<Option<BotStorageSnapshot>, SurfaceError> {
     let path = profile_dir.join(STORAGE_FILE_NAME);
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = match options.open(&path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err.into()),
+    let legacy = profile_dir.join("storage.json");
+    let snapshot = if let Some(mut bytes) = crate::vault::read_private(&path)? {
+        let contents = crate::vault::open_payload(&path, &storage_domain(profile_dir)?, &mut bytes)
+            .map_err(|_| profile_error())?;
+        serde_json::from_slice(contents).map_err(|_| profile_error())?
+    } else if let Some(bytes) = crate::vault::read_private(&legacy)? {
+        let old = serde_json::from_slice(&bytes).map_err(|_| profile_error())?;
+        save_bot_storage(profile_dir, &old)?;
+        old
+    } else {
+        return Ok(None);
     };
-    let snapshot: BotStorageSnapshot =
-        serde_json::from_reader(file).map_err(|e| SurfaceError::Io(e.to_string()))?;
+    // Only clean up legacy state after a successful, authenticated read or durable upgrade.
+    match std::fs::remove_file(legacy) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     Ok(Some(snapshot))
 }
 
 fn save_bot_storage(profile_dir: &Path, snapshot: &BotStorageSnapshot) -> Result<(), SurfaceError> {
     ensure_private_dir(profile_dir)?;
-    let bytes = serde_json::to_vec_pretty(snapshot).map_err(|e| SurfaceError::Io(e.to_string()))?;
-    // Readable by its owner only, and gone again if any step fails.
-    let mut part = tempfile::NamedTempFile::new_in(profile_dir)?;
-    part.write_all(&bytes)?;
-    part.as_file().sync_all()?;
-    part.persist(profile_dir.join(STORAGE_FILE_NAME))
+    let path = profile_dir.join(STORAGE_FILE_NAME);
+    let bytes = serde_json::to_vec(snapshot).map_err(|_| profile_error())?;
+    crate::vault::prepare_sealed(&path, &storage_domain(profile_dir)?, bytes)
+        .map_err(|_| profile_error())?
+        .persist(&path)
         .map_err(|e| e.error)?;
+    #[cfg(unix)]
+    std::fs::File::open(profile_dir)?.sync_all()?;
     Ok(())
 }
 

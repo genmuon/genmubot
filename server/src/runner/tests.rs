@@ -2337,6 +2337,22 @@ async fn a_key_the_vendor_refuses_is_told_apart_from_other_failures() {
 }
 
 #[test]
+fn isolated_read_only_turns_mount_only_the_authorized_shared_project() {
+    let shared = Path::new("/space/Projects");
+    let work = Path::new("/space/conversation/work");
+    let mut walls = Walls {
+        shared: Some(shared.to_owned()),
+        work: Some(work.to_owned()),
+        ..Walls::default()
+    };
+    assert_eq!(walls.sandbox_shares(false, true), [shared]);
+    assert!(walls.sandbox_shares(false, false).is_empty());
+    assert_eq!(walls.sandbox_shares(true, true), [shared, work]);
+    walls.shared = None;
+    assert!(walls.sandbox_shares(false, true).is_empty());
+}
+
+#[test]
 fn the_shared_projects_folder_is_writable_below_full_and_not_when_read_only() {
     let a = crate::solo_app();
     let walls = Walls {
@@ -4592,7 +4608,8 @@ fn rendered_sandbox_profiles_isolate_opencode_and_claude_readonly() {
             None,
             None,
             Some(bwrap_writes),
-        );
+        )
+        .unwrap();
         let bwrap_strs: Vec<String> = bwrap_args
             .iter()
             .map(|s| s.to_string_lossy().into_owned())
@@ -4646,7 +4663,8 @@ fn rendered_sandbox_profiles_isolate_opencode_and_claude_readonly() {
                 None,
                 None,
                 Some(sb_writes),
-            );
+            )
+            .unwrap();
             let profile_arg = sb_args
                 .windows(2)
                 .find(|w| w[0] == "-p")
@@ -5412,6 +5430,7 @@ fn codex_on_linux_reads_its_keys_outside_every_closed_folder() {
         let program = PathBuf::from("codex");
         let own = Some((keys.as_path(), view));
         let writes = Some(local_vault::Writes {
+            isolated_home: None,
             state_dirs: Vec::new(),
             state_prefixes: Vec::new(),
             project: &project,
@@ -5421,7 +5440,8 @@ fn codex_on_linux_reads_its_keys_outside_every_closed_folder() {
             readable_files: Vec::new(),
             api_ports: Vec::new(),
         });
-        let (_, args) = local_vault::command(bubblewrap, program, Some(&root), own, None, writes);
+        let (_, args) =
+            local_vault::command(bubblewrap, program, Some(&root), own, None, writes).unwrap();
         let mount = ["--ro-bind".as_ref(), keys.as_os_str(), view.as_os_str()];
         assert!(args.windows(3).any(|args| args == mount), "{args:?}");
     }
@@ -5485,4 +5505,136 @@ fn protected_paths_stabilizes_walls_hash_workspace_digest_caches_and_launch_erro
     );
     assert!(!other.starts_with("Cannot launch "));
     assert!(other.contains("启动 codex 失败"));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires isolated Linux with Bubblewrap and user namespaces"]
+async fn isolated_linux_provider_launch_rules_and_scoped_tool_calls() {
+    assert!(crate::isolate_workspaces());
+    let temporary = tempfile::tempdir().unwrap();
+    let home = temporary.path().canonicalize().unwrap();
+    let data = home.join(".genmubot/data");
+    let vault = data.join("vault-runs");
+    let bots = home.join("Genmubot/Bots");
+    let project = bots.join("one");
+    let sibling = bots.join("two");
+    let sessions = data.join("api-sessions/one");
+    for dir in [&vault, &project, &sibling, &sessions, &home.join(".cache")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(home.join(".cache/private"), "fixture").unwrap();
+    let mut a = crate::solo_app();
+    a.profile = std::sync::Arc::new(crate::service::Profile {
+        home: home.clone(),
+        codex: home.join(".codex"),
+        claude: home.join(".claude"),
+        history: None,
+    });
+    let choice = ModelChoice::default();
+    let lease = crate::tool_proxy::fixture_lease(None).await;
+    assert_eq!(
+        lease
+            .config()
+            .call("echo", serde_json::json!({}))
+            .await
+            .unwrap()["tool"],
+        "echo"
+    );
+
+    for (provider, access) in [
+        ("codex", Access::Full),
+        ("claude", Access::Full),
+        ("opencode", Access::Full),
+        ("gemini", Access::Full),
+        ("antigravity", Access::Full),
+        ("cursor", Access::Full),
+        ("api", Access::Full),
+        ("api", Access::ReadOnly),
+    ] {
+        let mut launch = account_launch(&a, &choice, provider, None, None);
+        launch.access = access;
+        launch.bot_id = Some("one");
+        launch.data = &data;
+        launch.workspaces = &bots;
+        launch.managed_project = Some(&project);
+        let boundary = if provider == "api" {
+            local_vault::api_bridge_boundary(true, launch.access).unwrap()
+        } else {
+            local_vault::boundary(true, provider, launch.access, false).unwrap()
+        };
+        let shared = shared_project(&launch).unwrap();
+        std::fs::write(shared.join("input"), "shared").unwrap();
+        let mut walls = Walls {
+            shared: Some(shared.clone()),
+            ..Walls::default()
+        };
+        assert!(walls
+            .prepare(
+                &launch,
+                &sibling,
+                Some(&vault),
+                boundary,
+                false,
+                provider == "api"
+            )
+            .await
+            .is_err());
+        walls
+            .prepare(
+                &launch,
+                &project,
+                Some(&vault),
+                boundary,
+                false,
+                provider == "api",
+            )
+            .await
+            .unwrap();
+        let writes = os_sandbox_writes(
+            &launch,
+            provider,
+            boundary,
+            &project,
+            &walls,
+            None,
+            None,
+            (provider == "api").then_some(&sessions),
+            (provider == "gemini").then_some(&sessions),
+        );
+        let (program, args) =
+            local_vault::command(boundary, "/bin/sh".into(), Some(&vault), None, None, writes)
+                .unwrap();
+        assert!(
+            std::process::Command::new(program)
+                .args(args)
+                .args([
+                    "-ec",
+                    r#"
+            test ! -e "$sibling"
+            test ! -e "$HOME/.cache/private"
+            test ! -e "$vault"
+            echo ok > "$HOME/.cache/local"
+            test "$(cat "$shared/input")" = shared
+            if [ "$read_only" = true ]; then
+                if touch "$shared/new" 2>/dev/null; then exit 1; fi
+                if touch "$project/new" 2>/dev/null; then exit 1; fi
+            else
+                echo ok > "$project/result"
+            fi
+        "#
+                ])
+                .env("HOME", &home)
+                .env("project", &project)
+                .env("shared", &shared)
+                .env("read_only", (access == Access::ReadOnly).to_string())
+                .env("vault", &vault)
+                .env("sibling", &sibling)
+                .status()
+                .unwrap()
+                .success(),
+            "{provider} {access:?}"
+        );
+        assert!(!home.join(".cache/local").exists());
+    }
 }
