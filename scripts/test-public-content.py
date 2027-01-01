@@ -101,6 +101,7 @@ class PublicContent(unittest.TestCase):
             file = Path(temp) / "app"
             for magic, literal in (
                 (b"\xcf\xfa\xed\xfe", cli), (b"\x7fELF", table), (b"\x7fELF", shell),
+                (b"\xcf\xfa\xed\xfe", shell.replace(b"-c", b"pipefail-c")),
                 (b"\x7fELF", table.replace(b"xoxb-", b"")),
             ):
                 binary = magic + b"\x00 "

@@ -39,9 +39,14 @@ TOKEN_NAMES = (
     b"github_pat_" b"GITHUB_TOKEN" b"glpat-" b"GITLAB_TOKEN"
 )
 SLACK_AND_CLOUD = b"SLACK_TOKEN" b"xoxp-" b"AWS_ACCESS_KEY_ID" b"GOOGLE_API_KEY" b"ya29"
-COMPILED_LITERALS = {
+LOGOUT_PIPEFAIL, LOGOUT_COMMAND = (
     b"sk-" b"logout" b"-o" b"pipefail" b"CODEX_NON_INTERACTIVE",
     b"sk-" b"logout" b"-o" b"-c" b"CODEX_NON_INTERACTIVE",
+)
+COMPILED_LITERALS = {
+    LOGOUT_PIPEFAIL,
+    LOGOUT_COMMAND,
+    LOGOUT_PIPEFAIL.replace(b"pipefail", b"pipefail-c"),
     TOKEN_NAMES + b"xoxb-" + SLACK_AND_CLOUD,
     TOKEN_NAMES + SLACK_AND_CLOUD,
 }
