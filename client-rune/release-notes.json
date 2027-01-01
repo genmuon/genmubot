@@ -1,6 +1,7 @@
 {
   "next": [],
   "dates": {
+    "1.0.30": "2027-01-02",
     "1.0.29": "2027-01-01",
     "1.0.27": "2026-12-31",
     "1.0.26": "2026-12-30",
@@ -31,6 +32,26 @@
     "1.0.1": "2026-12-11",
     "1.0.0": "2026-12-11"
   },
+  "1.0.30": [
+    {
+      "kind": "improvement",
+      "zh": "桌面启动：修复了首次使用时连续两次打开应用可能导致启动失败的问题。",
+      "zh-Hant": "桌面版啟動：修正首次使用時連續開啟兩次應用程式可能導致啟動失敗的問題。",
+      "en": "Desktop startup: Fixed a launch failure that could occur when you opened the app twice in quick succession for the first time.",
+      "ja": "デスクトップ版の起動：初回起動時にアプリを続けて2回開くと、起動に失敗することがある問題を修正しました。",
+      "ko": "데스크톱 앱 실행: 처음 사용할 때 앱을 연달아 두 번 열면 실행에 실패할 수 있던 문제를 수정했습니다.",
+      "de": "Desktop-Start: Die App konnte beim ersten Start fehlschlagen, wenn sie zweimal kurz hintereinander geöffnet wurde. Dieser Fehler wurde behoben.",
+      "es": "Inicio de la aplicación de escritorio: Corregimos un fallo que podía impedir el primer inicio al abrir la aplicación dos veces seguidas.",
+      "fr": "Démarrage sur ordinateur: Nous avons corrigé un problème qui pouvait empêcher le premier démarrage si vous ouvriez l’application deux fois de suite.",
+      "id": "Aplikasi desktop: Kami memperbaiki masalah yang bisa menggagalkan peluncuran pertama jika Anda membuka aplikasi dua kali berturut-turut.",
+      "it": "Avvio su desktop: Risolto un problema che poteva impedire il primo avvio se si apriva l’app due volte di seguito.",
+      "nl": "Desktopapp: Een probleem waardoor de app bij het eerste gebruik soms niet startte als je hem twee keer snel achter elkaar opende, is opgelost.",
+      "pl": "Aplikacja komputerowa: Usunięto błąd, który mógł uniemożliwić pierwsze uruchomienie aplikacji po jej dwukrotnym otwarciu w krótkim odstępie czasu.",
+      "pt": "Inicialização no computador: Corrigimos uma falha que podia impedir a primeira inicialização ao abrir o aplicativo duas vezes seguidas.",
+      "ru": "Запуск на компьютере: Исправлена ошибка, из-за которой приложение могло не запуститься при первом использовании, если открыть его дважды подряд.",
+      "tr": "Masaüstü uygulaması: İlk kullanımda uygulamayı art arda iki kez açtığınızda başlatmayı engelleyebilen bir sorun giderildi."
+    }
+  ],
   "1.0.29": [
     {
       "kind": "improvement",
